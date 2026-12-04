@@ -3503,14 +3503,19 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         }
         parsed = parseResult.data;
       }
-      if (sparkOverrideProject) {
-        parsed.override_project_slug = sparkOverrideProject;
-      }
-      if (sparkOverrideSprint) {
-        parsed.override_sprint = sparkOverrideSprint;
-      }
-      if (sparkOverrideAssignee) {
-        parsed.override_assignee = sparkOverrideAssignee;
+      // Multi-project batch payloads carry their own project_slug per batch; the single-project
+      // property overrides do not apply to them.
+      const isBatchPayload = Array.isArray(parsed?.batches);
+      if (!isBatchPayload) {
+        if (sparkOverrideProject) {
+          parsed.override_project_slug = sparkOverrideProject;
+        }
+        if (sparkOverrideSprint) {
+          parsed.override_sprint = sparkOverrideSprint;
+        }
+        if (sparkOverrideAssignee) {
+          parsed.override_assignee = sparkOverrideAssignee;
+        }
       }
       const res = await apiFetch('/api/v1/items/ingest', {
         method: 'POST',
@@ -3518,7 +3523,12 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       });
       const data = await res.json();
       setIngestResponse(data);
-      if (data.success) {
+      if (Array.isArray(data.results)) {
+        // Multi-project batch response (200 / 207 / 400): refresh if any batch succeeded
+        const okItems = data.results.flatMap((r: any) => (r?.ok && Array.isArray(r.items) ? r.items : []));
+        setLastIngestedItemIds(okItems.map((it: any) => it.id).filter(Boolean));
+        if (data.results.some((r: any) => r?.ok)) fetchData();
+      } else if (data.success) {
         if (Array.isArray(data.items)) {
           setLastIngestedItemIds(data.items.map((it: any) => it.id).filter(Boolean));
         } else {

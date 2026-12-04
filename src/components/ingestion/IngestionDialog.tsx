@@ -51,6 +51,40 @@ export interface IngestionDialogProps {
   onRefresh?: () => void;
 }
 
+export type IngestPayloadMode = 'single' | 'batch' | 'unknown';
+
+export interface BatchPreviewGroup {
+  projectSlug: string;
+  itemCount: number;
+  overrideCapacity: boolean;
+  overrideSchema: boolean;
+  valid: boolean;
+}
+
+/** Detects whether a parsed ingest payload is single-project or multi-project `batches`. */
+export function detectIngestMode(data: any): IngestPayloadMode {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return 'unknown';
+  if (Array.isArray(data.batches)) return 'batch';
+  if (data.project_slug !== undefined || Array.isArray(data.items)) return 'single';
+  return 'unknown';
+}
+
+/** Builds the grouped per-project preview; per-batch override flags win over top-level defaults. */
+export function buildBatchPreview(data: any): BatchPreviewGroup[] {
+  if (!Array.isArray(data?.batches)) return [];
+  return data.batches.map((b: any) => {
+    const projectSlug = typeof b?.project_slug === 'string' ? b.project_slug : '';
+    const itemCount = Array.isArray(b?.items) ? b.items.length : 0;
+    return {
+      projectSlug,
+      itemCount,
+      overrideCapacity: Boolean(b?.override_capacity ?? data.override_capacity ?? false),
+      overrideSchema: Boolean(b?.override_schema ?? data.override_schema ?? false),
+      valid: projectSlug.trim().length > 0 && itemCount > 0,
+    };
+  });
+}
+
 export function IngestionDialog(props: IngestionDialogProps) {
   const {
     isReadOnly,
@@ -80,6 +114,20 @@ export function IngestionDialog(props: IngestionDialogProps) {
   } = props;
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  // Auto-detect single-project vs multi-project `batches` payloads for the preview
+  const { payloadMode, batchPreview } = useMemo(() => {
+    const trimmed = sparkPayload?.trim();
+    if (!trimmed || !trimmed.startsWith('{')) {
+      return { payloadMode: 'unknown' as IngestPayloadMode, batchPreview: [] as BatchPreviewGroup[] };
+    }
+    const parsed = parseResilientJson(sparkPayload);
+    if (!parsed.success) {
+      return { payloadMode: 'unknown' as IngestPayloadMode, batchPreview: [] as BatchPreviewGroup[] };
+    }
+    return { payloadMode: detectIngestMode(parsed.data), batchPreview: buildBatchPreview(parsed.data) };
+  }, [sparkPayload]);
+  const batchResults: any[] | null = Array.isArray(ingestResponse?.results) ? ingestResponse.results : null;
   const sparkPayloadRef = useRef(sparkPayload);
   useEffect(() => {
     sparkPayloadRef.current = sparkPayload;
@@ -467,6 +515,59 @@ export function IngestionDialog(props: IngestionDialogProps) {
           </div>
         )}
 
+        {payloadMode === 'batch' && (
+          <div
+            className="p-3 rounded-lg bg-slate-950/60 border border-cyan-500/30 space-y-2"
+            data-testid="batch-preview"
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-cyan-300">
+                Multi-App Batch Preview
+              </span>
+              <span className="text-[10px] text-slate-400" data-testid="batch-preview-totals">
+                {batchPreview.length} batch{batchPreview.length !== 1 ? 'es' : ''} &middot;{' '}
+                {batchPreview.reduce((s, g) => s + g.itemCount, 0)} items
+              </span>
+            </div>
+            <p className="text-[10px] text-slate-500">
+              Property overrides above apply to single-project payloads only; each batch targets its own project.
+            </p>
+            <ul className="space-y-1.5">
+              {batchPreview.map((g, idx) => (
+                <li
+                  key={`${g.projectSlug}-${idx}`}
+                  className="flex flex-wrap items-center gap-2 text-xs"
+                  data-testid="batch-preview-group"
+                >
+                  <span
+                    className={`px-2 py-0.5 rounded font-mono border ${
+                      g.valid
+                        ? 'bg-cyan-950/60 border-cyan-700/50 text-cyan-200'
+                        : 'bg-red-950/60 border-red-700/50 text-red-200'
+                    }`}
+                    data-testid="batch-project-badge"
+                  >
+                    {g.projectSlug || '(missing project_slug)'}
+                  </span>
+                  <span className="text-slate-300">
+                    {g.itemCount} item{g.itemCount !== 1 ? 's' : ''}
+                  </span>
+                  {g.overrideCapacity && (
+                    <span className="px-1.5 py-0.5 rounded bg-amber-950/60 border border-amber-600/40 text-amber-200 text-[10px]">
+                      override_capacity
+                    </span>
+                  )}
+                  {g.overrideSchema && (
+                    <span className="px-1.5 py-0.5 rounded bg-amber-950/60 border border-amber-600/40 text-amber-200 text-[10px]">
+                      override_schema
+                    </span>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
         <textarea
           ref={textareaRef}
           rows={16}
@@ -541,10 +642,47 @@ export function IngestionDialog(props: IngestionDialogProps) {
           </div>
         )}
 
+        {batchResults && (
+          <div className="space-y-2" data-testid="batch-results">
+            {ingestResponse?.summary && (
+              <div className="text-xs text-slate-300" data-testid="batch-results-summary">
+                {ingestResponse.summary.succeeded_batches}/{ingestResponse.summary.total_batches} batches succeeded &middot;{' '}
+                {ingestResponse.summary.created} created &middot; {ingestResponse.summary.updated} updated &middot;{' '}
+                {ingestResponse.summary.failed_items} failed item{ingestResponse.summary.failed_items !== 1 ? 's' : ''}
+              </div>
+            )}
+            {batchResults.map((r: any, idx: number) => (
+              <div
+                key={`${r?.project_slug}-${idx}`}
+                className={`p-2.5 rounded-lg border text-xs space-y-1 ${
+                  r?.ok ? 'bg-emerald-950/40 border-emerald-600/40' : 'bg-red-950/40 border-red-600/40'
+                }`}
+                data-testid="batch-result-row"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="font-mono text-slate-100">{r?.project_slug || '(missing project_slug)'}</span>
+                  <span className={r?.ok ? 'text-emerald-300' : 'text-red-300'}>{r?.ok ? 'Succeeded' : 'Failed'}</span>
+                </div>
+                {r?.ok && (
+                  <div className="text-slate-300">
+                    {r.created} created &middot; {r.updated} updated
+                  </div>
+                )}
+                {Array.isArray(r?.errors) &&
+                  r.errors.map((e: any, ei: number) => (
+                    <div key={ei} className="text-red-300">
+                      {typeof e === 'string' ? e : e?.message}
+                    </div>
+                  ))}
+              </div>
+            ))}
+          </div>
+        )}
+
         <div className="h-[380px] p-4 rounded-lg bg-slate-950 border border-slate-800 overflow-auto font-mono text-xs text-slate-300">
           {ingestResponse ? (
             <pre
-              className={`leading-relaxed ${ingestResponse.error ? 'text-red-400' : 'text-emerald-400'}`}
+              className={`leading-relaxed ${ingestResponse.error || ingestResponse.ok === false ? 'text-red-400' : 'text-emerald-400'}`}
               data-testid="ingest-response-pre"
             >
               {JSON.stringify(ingestResponse, null, 2)}
