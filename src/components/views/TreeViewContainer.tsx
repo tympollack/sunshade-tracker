@@ -36,6 +36,10 @@ export interface TreeViewContainerProps {
   projectSettings: ProjectSettings;
   isReadOnly: boolean;
   loading: boolean;
+  isLoadingSession?: boolean;
+  isLoadingSchema?: boolean;
+  isLoadingItems?: boolean;
+  isHydrated?: boolean;
   items: WorkItem[];
   treeItems: WorkItemNode[];
   isTreeRootOver: boolean;
@@ -88,6 +92,9 @@ export function TreeViewContainer(props: TreeViewContainerProps) {
     projectSettings,
     isReadOnly,
     loading,
+    isLoadingSession = false,
+    isLoadingSchema = false,
+    isLoadingItems = false,
     items,
     treeItems,
     isTreeRootOver,
@@ -326,7 +333,7 @@ export function TreeViewContainer(props: TreeViewContainerProps) {
       <div className="pt-2 max-w-full overflow-x-auto custom-scrollbar pb-2 touch-pan-x touch-pan-y touch-pinch-zoom md:overflow-x-clip" data-testid="tree-scroll-container">
         <div className="space-y-3 min-w-[600px] md:min-w-0 w-full">
           {/* Root Drop Zone for unnesting */}
-          {!isReadOnly && (
+          {!loading && !isLoadingSession && !isReadOnly && (
             <div
               onDragOver={(e) => {
                 e.preventDefault();
@@ -410,7 +417,7 @@ export function TreeViewContainer(props: TreeViewContainerProps) {
                     isLastChild={idx === group.nodes.length - 1}
                     ancestorRails={[]}
                     getStatusColor={getStatusColor}
-                    deviations={deviations}
+                    deviations={!loading && !isLoadingSchema && !isLoadingItems ? deviations : []}
                     onOpenReconciliation={(dev) => onOpenReconciliation(dev)}
                     statuses={getItemStatuses(rootNode)}
                     hierarchy={getItemHierarchy(rootNode)}
@@ -420,12 +427,15 @@ export function TreeViewContainer(props: TreeViewContainerProps) {
                     pointMode={pointMode}
                     members={workspaceMembers.map((m) => ({ id: m.user_id, name: m.full_name }))}
                     isImmutable={(it) =>
-                      isReadOnly ||
-                      isItemImmutableDueToCompletedSprint(
-                        it,
-                        getItemProjectSettings(it),
-                        availableSprintDefs
-                      )
+                      (!isLoadingSession && isReadOnly) ||
+                      (!loading &&
+                        !isLoadingSchema &&
+                        !isLoadingItems &&
+                        isItemImmutableDueToCompletedSprint(
+                          it,
+                          getItemProjectSettings(it),
+                          availableSprintDefs
+                        ))
                     }
                     collapsedNodeIds={collapsedTreeNodes}
                     onToggleCollapse={handleToggleCollapseTreeNode}

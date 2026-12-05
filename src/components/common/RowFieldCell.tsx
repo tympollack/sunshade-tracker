@@ -38,38 +38,8 @@ export const RowFieldCell: React.FC<RowFieldCellProps> = ({
   column,
   allProjects = [],
   projectSettings,
-  isImmutable = false,
-  onUpdateSprint,
-  availableSprints = [],
-  currentSprintName,
 }) => {
   const widthClass = getColumnTrackWidthClass(column.width, column.key);
-
-  // Interactive sprint reassignment select when handler is wired (Table/Sprint rows)
-  if (column.key === 'sprint' && onUpdateSprint) {
-    return (
-      <div
-        className={`${widthClass} shrink-0 flex items-center justify-end`}
-        data-testid={`row-cell-sprint-${item.id}`}
-      >
-        <select
-          value={currentSprintName || item.metadata?.sprint || '__none__'}
-          onChange={(e) => onUpdateSprint(item.id, e.target.value)}
-          disabled={isImmutable}
-          className="w-full bg-slate-950 border border-slate-800 rounded py-0.5 px-1.5 text-xs text-emerald-400 font-medium focus:outline-none cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed max-w-[130px] truncate shrink-0"
-          title={isImmutable ? 'Item is locked in a closed sprint' : 'Move to another sprint or backlog'}
-          data-testid={`sprint-reassign-select-${item.id}`}
-        >
-          <option value="__none__">Backlog (Unassigned)</option>
-          {availableSprints.map((s) => (
-            <option key={s} value={s}>
-              {s}
-            </option>
-          ))}
-        </select>
-      </div>
-    );
-  }
 
   // GitHub PR & Commit badges
   if (column.key === 'github') {

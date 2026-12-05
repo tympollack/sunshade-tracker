@@ -34,6 +34,7 @@ export interface WorkItemModalProps {
   workspaceMembers?: { full_name: string; email?: string }[];
   tenantSlug?: string;
   isReadOnly?: boolean;
+  isHydrated?: boolean;
   isAllProjects?: boolean;
   projects?: ProjectInfo[];
   onSelectItem?: (item: WorkItem) => void;
@@ -53,6 +54,7 @@ export function WorkItemModal(props: WorkItemModalProps) {
     workspaceMembers = [],
     tenantSlug,
     isReadOnly = false,
+    isHydrated = true,
     isAllProjects = false,
     projects = [],
     onSelectItem,
@@ -82,6 +84,7 @@ export function WorkItemModal(props: WorkItemModalProps) {
     workspaceMembers,
     tenantSlug,
     isReadOnly,
+    isHydrated,
     isAllProjects,
     projects,
     onSave: props.onSave,

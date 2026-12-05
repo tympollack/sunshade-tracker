@@ -43,6 +43,7 @@ import { bulkReassignProjects } from '@/app/actions/trackerActions';
 import { saveModalItem } from '@/lib/save-modal-item';
 import { parseResilientJson } from '@/lib/jsonSanitizer';
 import { useTabSync } from '@/hooks/useTabSync';
+import { resolveWorkspaceHydrationState } from '@/hooks/useWorkspaceHydration';
 import { broadcastItemMutation } from '@/lib/sync-channel';
 import { normalizeAssignee } from '@/lib/assignee-utils';
 import { WorkspaceShell } from '@/components/layout/WorkspaceShell';
@@ -68,6 +69,10 @@ import {
   syncOptimisticMutationToCache,
 } from '@/context/ProjectDataContext';
 import { resolveTargetSprint, UUID_REGEX } from '@/lib/sprint-resolver';
+import {
+  expandMutableSprintMoveItems,
+  validateSprintMoveIntake,
+} from '@/lib/sprint-move-plan';
 import { validateTransitionGuards, formatGuardRejectionMessage } from '@/lib/automation/guardEvaluator';
 import { GuardRejectionToast } from '@/components/board/TransitionGuardFeedback';
 import { useAutoCollapsedTreeNodes, useAutoCollapsedSprints } from '@/hooks/useAutoCollapseState';
@@ -172,6 +177,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
               latestAt: lastSyncedAtRef.current || new Date().toISOString(),
               tenantSlug,
               isPartial: cur?.isPartial ?? false,
+              hasSchema: cur?.hasSchema ?? false,
             },
             undefined,
             tenantSlug
@@ -457,7 +463,17 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   const sprintComparator = useMemo(() => createItemComparator(sprintSortBy, allProjects), [sprintSortBy, allProjects]);
 
   const [allWorkspaces, setAllWorkspaces] = useState<any[]>([]);
-  const [loading, setLoading] = useState<boolean>(() => !initialCache && !isAllProjects);
+  const [loading, setLoading] = useState<boolean>(() => !initialCache || isOverviewSlug);
+  const [sessionLoadedTenant, setSessionLoadedTenant] = useState<string | null>(null);
+  const [schemaLoadedKey, setSchemaLoadedKey] = useState<string | null>(() =>
+    !isOverviewSlug && initialCache && !initialCache.isPartial && initialCache.hasSchema
+      ? `${tenantSlug}:${projectSlug}`
+      : null
+  );
+  const [itemsLoadedKey, setItemsLoadedKey] = useState<string | null>(() =>
+    !isOverviewSlug && initialCache ? `${tenantSlug}:${projectSlug}` : null
+  );
+  const fetchSeqRef = useRef(0);
 
   // Purge client project cache if active session tenant changes to prevent cross-account leaks
   useEffect(() => {
@@ -477,15 +493,25 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
 
   // Synchronize state immediately if projectSlug changes to a cached project
   useEffect(() => {
-    const cached = getProjectCache(projectSlug, tenantSlug);
+    const cached = !isOverviewSlug ? getProjectCache(projectSlug, tenantSlug) : undefined;
     if (cached) {
       _setItems(cached.items);
       _setProjectSettings(cached.settings);
       projectSettingsRef.current = cached.settings;
       lastSyncedAtRef.current = cached.latestAt;
       setLoading(false);
+      setItemsLoadedKey(`${tenantSlug}:${projectSlug}`);
+      if (!cached.isPartial && cached.hasSchema) {
+        setSchemaLoadedKey(`${tenantSlug}:${projectSlug}`);
+      } else {
+        setSchemaLoadedKey(null);
+      }
+    } else {
+      setLoading(true);
+      setItemsLoadedKey(null);
+      setSchemaLoadedKey(null);
     }
-  }, [projectSlug, tenantSlug]);
+  }, [projectSlug, tenantSlug, isOverviewSlug]);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [fetchError, setFetchError] = useState<string | null>(null);
 
@@ -547,8 +573,26 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   const [isArchiveModalOpen, setIsArchiveModalOpen] = useState(false);
   const [isArchiving, setIsArchiving] = useState(false);
 
-  // Read-only guest mode
-  const isReadOnly = !loading && (currentUser === null || tenantInfo?.role === 'viewer');
+  // Explicit workspace hydration readiness gate (BUG-TRK-PREHYDRATION-LOCK-DEVIATION-BANNER)
+  const {
+    isLoadingSession,
+    isLoadingSchema,
+    isLoadingItems,
+    isHydrated,
+    isReadOnly,
+    canEvaluateDeviations,
+  } = resolveWorkspaceHydrationState({
+    tenantSlug,
+    projectSlug,
+    isAllProjects,
+    sessionLoadedTenant,
+    schemaLoadedKey,
+    itemsLoadedKey,
+    initialCache,
+    currentUser,
+    tenantRole: tenantInfo?.role,
+    fetchError,
+  });
 
   const handleArchiveCurrentProject = async () => {
     const proj = allProjects.find((p) => p.slug === projectSlug);
@@ -736,10 +780,11 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     [sprintSelectedStatuses, effectiveSprintStatuses, sprintSelectedLevels, effectiveSprintLevels, sprintComparator]
   );
 
-  // Detect schema deviations
+  // Detect schema deviations only once both schema and items have hydrated for the active project
   const deviations = useMemo(() => {
+    if (!canEvaluateDeviations) return [];
     return detectSchemaDeviations(items, projectSettings, allProjects, isAllProjects);
-  }, [items, projectSettings, allProjects, isAllProjects]);
+  }, [canEvaluateDeviations, items, projectSettings, allProjects, isAllProjects]);
 
   const [isReconciliationModalOpen, setIsReconciliationModalOpen] = useState(false);
   const [dismissedBoardDeviationBanner, setDismissedBoardDeviationBanner] = useState(false);
@@ -1153,37 +1198,44 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   );
 
   const fetchTenantInfo = useCallback(async () => {
-    const res = await apiFetch('/api/v1/tenants/me');
-    if (res.ok) {
-      const data = await res.json();
-      if (data.user) {
-        setCurrentUser(data.user);
-      }
-      setAllWorkspaces(data.workspaces || []);
-      const currentWs = (data.workspaces || []).find((w: any) => w.slug === tenantSlug);
-      const ws = currentWs || data.primary_workspace;
-      if (ws) {
-        setTenantInfo({
-          id: ws.id,
-          slug: ws.slug,
-          name: ws.name,
-          tier: ws.tier,
-          api_key_preview: ws.api_key_preview,
-          role: ws.role,
-          settings: ws.settings || {},
-          metadata: ws.metadata || {},
-        });
-        setAllProjects(ws.projects || []);
-        if (ws.members) {
-          setWorkspaceMembers(ws.members);
+    try {
+      const res = await apiFetch('/api/v1/tenants/me');
+      if (res.ok) {
+        const data = await res.json();
+        setCurrentUser(data.user || null);
+        setAllWorkspaces(data.workspaces || []);
+        const currentWs = (data.workspaces || []).find((w: any) => w.slug === tenantSlug);
+        const ws = currentWs || data.primary_workspace;
+        if (ws) {
+          setTenantInfo({
+            id: ws.id,
+            slug: ws.slug,
+            name: ws.name,
+            tier: ws.tier,
+            api_key_preview: ws.api_key_preview,
+            role: ws.role,
+            settings: ws.settings || {},
+            metadata: ws.metadata || {},
+          });
+          setAllProjects(ws.projects || []);
+          if (ws.members) {
+            setWorkspaceMembers(ws.members);
+          }
         }
+      } else {
+        setCurrentUser(null);
       }
+      setSessionLoadedTenant(tenantSlug);
+    } catch {
+      // Keep session loading state guarded on transient network error
     }
   }, [apiFetch, tenantSlug]);
 
   const fetchData = useCallback(async () => {
-    const cached = getProjectCache(projectSlug, tenantSlug);
-    if (!cached && !isAllProjects) {
+    const seq = ++fetchSeqRef.current;
+    const activeKey = `${tenantSlug}:${projectSlug}`;
+    const cached = !isOverviewSlug ? getProjectCache(projectSlug, tenantSlug) : undefined;
+    if (!cached || isAllProjects) {
       setLoading(true);
     }
     setIsRefreshing(true);
@@ -1213,12 +1265,12 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         apiFetch(sprintsUrl),
       ]);
 
+      if (fetchSeqRef.current !== seq) return;
+
       // 1. Process Tenant Info
       if (tenantRes.ok) {
         const tData = await tenantRes.json();
-        if (tData.user) {
-          setCurrentUser(tData.user);
-        }
+        setCurrentUser(tData.user || null);
         setAllWorkspaces(tData.workspaces || []);
         const currentWs = (tData.workspaces || []).find((w: any) => w.slug === tenantSlug);
         const ws = currentWs || tData.primary_workspace;
@@ -1240,7 +1292,10 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
             setWorkspaceMembers(ws.members);
           }
         }
+      } else {
+        setCurrentUser(null);
       }
+      setSessionLoadedTenant(tenantSlug);
 
       // 2. Process Projects List & Schema Settings
       let sProjects: ProjectInfo[] = [];
@@ -1259,12 +1314,19 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         targetProjectId = allProjectsRef.current.find((p) => p.slug === projectSlug)?.id;
       }
 
-      if (isAllProjects && sProjects.length > 0) {
-        setSelectedSchemaProjectSlug((prev) => prev || sProjects[0].slug);
-        const portfolioSettings = mergeProjectSettings(sProjects);
-        setProjectSettings(normalizeProjectSettings(portfolioSettings));
-        setLoadedProjectSlug(projectSlug);
-      } else if (!isAllProjects) {
+      let schemaResolved = false;
+      if (isAllProjects) {
+        if (projectsRes.ok) {
+          if (sProjects.length > 0) {
+            setSelectedSchemaProjectSlug((prev) => prev || sProjects[0].slug);
+            const portfolioSettings = mergeProjectSettings(sProjects);
+            setProjectSettings(normalizeProjectSettings(portfolioSettings));
+          }
+          setLoadedProjectSlug(projectSlug);
+          setSchemaLoadedKey(activeKey);
+          schemaResolved = true;
+        }
+      } else {
         let loadedSettings: ProjectSettings | null = null;
         if (detailRes && detailRes.ok) {
           const detail = await detailRes.json();
@@ -1301,13 +1363,18 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
             });
           }
         }
-        setLoadedProjectSlug(projectSlug);
+        if (loadedSettings || (detailRes && detailRes.ok) || projectsRes.ok) {
+          setLoadedProjectSlug(projectSlug);
+          setSchemaLoadedKey(activeKey);
+          schemaResolved = true;
+        }
       }
 
       // 3. Process Work Items
       if (itemsRes.ok) {
         const iData = await itemsRes.json();
         setItems(iData.items || []);
+        setItemsLoadedKey(activeKey);
         if (iData.latest_at) {
           lastSyncedAtRef.current = iData.latest_at;
         }
@@ -1319,6 +1386,8 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
               settings: projectSettingsRef.current || DEFAULT_PROJECT_SETTINGS,
               latestAt: iData.latest_at || new Date().toISOString(),
               tenantSlug,
+              isPartial: false,
+              hasSchema: schemaResolved,
             },
             targetProjectId,
             tenantSlug
@@ -1363,7 +1432,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       setLoading(false);
       setIsRefreshing(false);
     }
-  }, [apiFetch, tenantSlug, projectSlug, isAllProjects]);
+  }, [apiFetch, tenantSlug, projectSlug, isAllProjects, isOverviewSlug]);
 
   const loadColdArchive = useCallback(async () => {
     if (isLoadingColdArchive) return;
@@ -1817,91 +1886,45 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     }
   };
 
-  const handleUpdateItemSprint = async (itemId: string, newSprint: string | null) => {
+  const handleUpdateItemSprint = async (itemId: string, newSprint: string | null): Promise<boolean> => {
     const item = items.find((it) => it.id === itemId);
-    if (!item) return;
+    if (!item) return false;
 
-    if (isItemImmutableDueToCompletedSprint(item, projectSettings, availableSprintDefs)) {
+    const itemProjectSettings = getItemProjectSettings(item);
+    if (isItemImmutableDueToCompletedSprint(item, itemProjectSettings, availableSprintDefs)) {
       setBulkToast('Completed items in closed sprints are immutable.');
       setTimeout(() => setBulkToast(null), 3000);
-      return;
+      return false;
     }
 
     const descendantIds = getDescendantIds(items, itemId);
     const targetIds = [itemId, ...descendantIds];
     const targetIdSet = new Set(targetIds);
 
-    // Intercept with SprintGuardrailModal or validation if moving into an active sprint
-    if (newSprint && newSprint !== '__none__') {
-      const sprintDefs = projectSettings?.sprint_settings?.sprints || [];
-      const targetSprintDef = sprintDefs.find(
-        (s: any) => s.name === newSprint || s.id === newSprint
-      );
+    const isMovingToBacklog = !newSprint || newSprint === '__none__';
+    const targetSprintName = isMovingToBacklog ? null : newSprint;
 
-      if (targetSprintDef && isSprintActive(targetSprintDef)) {
-        const allEnteringItems = items.filter((it) => targetIdSet.has(it.id));
-        const enteringPoints = calculateSprintLeafPoints(allEnteringItems, projectSettings);
-        const existingSprintItems = items.filter(
-          (it) => !targetIdSet.has(it.id) && (it.metadata?.sprint === newSprint || it.metadata?.sprint_id === targetSprintDef.id)
-        );
+    if (targetSprintName) {
+      const enteringItems = items.filter((it) => targetIdSet.has(it.id));
+      const validation = validateSprintMoveIntake({
+        itemsToMove: enteringItems,
+        allItems: items,
+        targetSprintName,
+        resolveTargetSprint: resolveTargetSprintCallback,
+        getProjectSettings: getItemProjectSettings,
+      });
 
-        const metricConfig = getWorkMetricConfig(projectSettings);
-        const incomingItemForValidation = {
-          ...item,
-          metadata: {
-            ...item.metadata,
-            story_points: enteringPoints,
-            [metricConfig.field_key]: enteringPoints,
-          },
-        };
-
-        const metricRules =
-          projectSettings?.sprint_metrics ||
-          projectSettings?.metric_rules ||
-          projectSettings?.sprint_settings?.metric_rules ||
-          projectSettings?.sprint_settings?.sprint_metrics ||
-          projectSettings?.sprint_settings?.metrics;
-
-        try {
-          validateSprintIntakePure({
-            sprint: targetSprintDef,
-            currentSprintItems: existingSprintItems,
-            incomingItem: incomingItemForValidation,
-            rules: metricRules,
-            options: {
-              metricKey: metricConfig.field_key,
-            },
-          });
-        } catch (err: any) {
-          if (err instanceof SprintGuardrailError || err.code) {
-            if (err.code === 'SCOPE_OVERFLOW') {
-              const currentActivePoints = calculateSprintLeafPoints(existingSprintItems, projectSettings);
-              const committedPoints = targetSprintDef.committed_points ?? (targetSprintDef as any).metadata?.committed_points ?? 0;
-              const remainingCapacity = Math.max(0, committedPoints - currentActivePoints);
-              const requiredEjection = err.required_ejection_points || Math.max(1, enteringPoints - remainingCapacity);
-
-              setGuardrailBarrierData({
-                incomingItem: item,
-                sprintName: newSprint,
-                requiredEjectionPoints: requiredEjection,
-                availableUnstartedItems: existingSprintItems.filter((it) =>
-                  isUnstartedStatus(it.status, metricRules?.unstarted_statuses)
-                ),
-              });
-              return;
-            } else {
-              setBulkToast(err.message || 'Item rejected by sprint guardrail policy.');
-              setTimeout(() => setBulkToast(null), 4000);
-              return;
-            }
-          }
-          throw err;
+      if (!validation.ok) {
+        if (validation.overflow) {
+          setGuardrailBarrierData(validation.overflow);
+        } else {
+          setBulkToast(validation.error || 'Item rejected by sprint guardrail policy.');
+          setTimeout(() => setBulkToast(null), 4000);
         }
+        return false;
       }
     }
 
-    const isMovingToBacklog = !newSprint || newSprint === '__none__';
-    const targetSprintName = isMovingToBacklog ? null : newSprint;
     const { targetSprintDef, targetSprintId, isTargetActive } = resolveTargetSprintCallback(
       targetSprintName,
       item.project_id
@@ -1943,7 +1966,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         const errJson = await res.json().catch(() => ({}));
         setBulkToast(errJson.error || 'Failed to update sprint');
         setTimeout(() => setBulkToast(null), 4000);
-        return;
+        return false;
       }
 
       const patchData = await res.json().catch(() => ({}));
@@ -1990,9 +2013,11 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
           return it;
         })
       );
+      return true;
     } catch (err: any) {
       setBulkToast(err?.message || 'Network error updating sprint');
       setTimeout(() => setBulkToast(null), 4000);
+      return false;
     }
   };
 
@@ -2708,25 +2733,76 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
 
   const handleBulkMoveSprint = async (targetSprint: string | null) => {
     const selectedList = items.filter((it) => selectedItemIds.has(it.id));
-    const mutableItems = selectedList.filter(
-      (it) => !isItemImmutableDueToCompletedSprint(it, projectSettings, availableSprintDefs)
+    const mutableSelected = selectedList.filter(
+      (it) => !isItemImmutableDueToCompletedSprint(it, getItemProjectSettings(it), availableSprintDefs)
     );
-    if (mutableItems.length === 0) {
+    if (mutableSelected.length === 0) {
       if (selectedList.length > 0) {
         setBulkToast('Completed items in completed sprints are locked and cannot be moved.');
         setTimeout(() => setBulkToast(null), 3500);
       }
       return;
     }
-    if (mutableItems.length < selectedList.length) {
+    if (mutableSelected.length < selectedList.length) {
       setBulkToast(
-        `Moving ${mutableItems.length} items. Skipped ${selectedList.length - mutableItems.length} locked items.`
+        `Moving ${mutableSelected.length} items. Skipped ${selectedList.length - mutableSelected.length} locked items.`
       );
       setTimeout(() => setBulkToast(null), 3500);
     }
 
+    // Reuse single-item preflight + SprintGuardrailModal swap + server descendant cascade when 1 item is selected
+    if (mutableSelected.length === 1) {
+      setIsBulkApplying(true);
+      try {
+        const moved = await handleUpdateItemSprint(mutableSelected[0].id, targetSprint);
+        if (moved) {
+          setSelectedItemIds(new Set());
+          lastSelectedIdRef.current = null;
+          setBulkToast(
+            targetSprint && targetSprint !== '__none__'
+              ? `Moved "${mutableSelected[0].title}" to ${targetSprint}`
+              : `Moved "${mutableSelected[0].title}" to Backlog`
+          );
+          setTimeout(() => setBulkToast(null), 2500);
+          broadcastItemMutation({ type: 'ITEMS_REFRESH' });
+        }
+      } finally {
+        setIsBulkApplying(false);
+      }
+      return;
+    }
+
+    // Expand multi-select with mutable descendants so parent moves in flat view never strand child tasks
+    const mutableItems = expandMutableSprintMoveItems(
+      mutableSelected,
+      items,
+      getItemProjectSettings,
+      availableSprintDefs
+    );
+
     const isMovingToBacklog = !targetSprint || targetSprint === '__none__';
     const targetSprintName = isMovingToBacklog ? null : targetSprint;
+
+    if (targetSprintName) {
+      const validation = validateSprintMoveIntake({
+        itemsToMove: mutableItems,
+        allItems: items,
+        targetSprintName,
+        resolveTargetSprint: resolveTargetSprintCallback,
+        getProjectSettings: getItemProjectSettings,
+      });
+      if (!validation.ok) {
+        if (validation.overflow) {
+          setBulkToast(
+            `Sprint capacity exceeded for "${targetSprintName}": free ${validation.overflow.requiredEjectionPoints} pts or move a single item to swap.`
+          );
+        } else {
+          setBulkToast(validation.error || 'Items rejected by sprint guardrail policy.');
+        }
+        setTimeout(() => setBulkToast(null), 4500);
+        return;
+      }
+    }
 
     const targetProjectIds = new Set(mutableItems.map((it) => it.project_id).filter(Boolean));
     const isSingleProject = targetProjectIds.size === 1;
@@ -3865,6 +3941,10 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
             items={items}
             onSelectItem={(item) => selectDrawerItem(item)}
             loading={loading}
+            isLoadingSession={isLoadingSession}
+            isLoadingSchema={isLoadingSchema}
+            isLoadingItems={isLoadingItems}
+            isHydrated={isHydrated}
             currentUser={currentUser}
             tenantInfo={tenantInfo}
             onArchiveProject={() => setIsArchiveModalOpen(true)}
@@ -3949,7 +4029,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
           />
         }
         centerPane={
-          <div className="flex-1 flex flex-col w-full h-full min-h-0">
+          <div className="flex-1 flex flex-col w-full h-full min-h-0 min-w-0">
             {/* ── Error banner ── */}
             {fetchError && !loading && (
               <div className="px-6 py-2 bg-red-950/60 border-b border-red-800/40 flex items-center space-x-2 text-sm text-red-300 shrink-0">
@@ -3968,7 +4048,9 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
               className={
                 isKioskMode && activeTab === 'live'
                   ? 'flex-1 p-0 max-w-none h-[100dvh] w-full max-w-full overflow-x-hidden'
-                  : 'flex-1 p-3 sm:p-4 md:p-6 main-mobile-clearance max-w-[1700px] mx-auto w-full max-w-full overflow-x-clip'
+                  : activeTab === 'board'
+                  ? 'flex-1 p-2 sm:p-3 md:p-4 main-mobile-clearance max-w-[1700px] mx-auto w-full max-w-full min-w-0 overflow-x-clip'
+                  : 'flex-1 p-3 sm:p-4 md:p-6 main-mobile-clearance max-w-[1700px] mx-auto w-full max-w-full min-w-0 overflow-x-clip'
               }
             >
               <ProjectViewErrorBoundary onResetToDefault={handleResetSchemaToDefault}>
@@ -4018,6 +4100,10 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
                   }}
                   isReadOnly={isReadOnly}
                   loading={loading}
+                  isLoadingSession={isLoadingSession}
+                  isLoadingSchema={isLoadingSchema}
+                  isLoadingItems={isLoadingItems}
+                  isHydrated={isHydrated}
                   tenantSlug={tenantSlug}
                   projectSlug={projectSlug}
                   statusFilterOptions={statusFilterOptions}
@@ -4116,6 +4202,10 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
                   projectSettings={projectSettings}
                   isReadOnly={isReadOnly}
                   loading={loading}
+                  isLoadingSession={isLoadingSession}
+                  isLoadingSchema={isLoadingSchema}
+                  isLoadingItems={isLoadingItems}
+                  isHydrated={isHydrated}
                   items={items}
                   treeItems={treeItems}
                   isTreeRootOver={isTreeRootOver}
@@ -4150,6 +4240,11 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
                   items={items}
                   projectSettings={projectSettings}
                   isReadOnly={isReadOnly}
+                  loading={loading}
+                  isLoadingSession={isLoadingSession}
+                  isLoadingSchema={isLoadingSchema}
+                  isLoadingItems={isLoadingItems}
+                  isHydrated={isHydrated}
                   pointMode={pointMode}
                   handlePointModeChange={handlePointModeChange}
                   sprintViewMode={sprintViewMode}
@@ -4232,6 +4327,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
               {activeTab === 'schema' && (
                 <SchemaViewContainer
                   isReadOnly={isReadOnly}
+                  isLoadingSession={isLoadingSession}
                   isAllProjects={isAllProjects}
                   allProjects={allProjects}
                   selectedSchemaProjectSlug={selectedSchemaProjectSlug}
@@ -4317,6 +4413,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       {/* Project Modals Orchestrator */}
       <ProjectModals
         isReadOnly={isReadOnly}
+        isHydrated={isHydrated}
         tenantSlug={tenantSlug}
         projectSlug={projectSlug}
         items={items}

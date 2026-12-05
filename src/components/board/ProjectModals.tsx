@@ -16,6 +16,7 @@ import { useModalScrollLock } from '@/hooks/useModalScrollLock';
 
 export interface ProjectModalsProps {
   isReadOnly: boolean;
+  isHydrated?: boolean;
   tenantSlug: string;
   projectSlug: string;
   items: WorkItem[];
@@ -97,6 +98,7 @@ export interface ProjectModalsProps {
 export function ProjectModals(props: ProjectModalsProps) {
   const {
     isReadOnly,
+    isHydrated = true,
     tenantSlug,
     projectSlug,
     items,
@@ -194,6 +196,7 @@ export function ProjectModals(props: ProjectModalsProps) {
         workspaceMembers={workspaceMembers}
         tenantSlug={tenantSlug}
         isReadOnly={isReadOnly}
+        isHydrated={isHydrated}
         isAllProjects={isAllProjects}
         projects={allProjects}
         onSelectItem={(it) => setEditingItem(it)}

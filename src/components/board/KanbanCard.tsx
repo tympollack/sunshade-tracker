@@ -189,7 +189,7 @@ export const KanbanCard: React.FC<KanbanCardProps> = ({
         onDoubleClick={() => onEditItem?.(item)}
         data-testid={`kanban-card-${item.id}`}
         data-guard-rejected={isGuardRejected ? 'true' : undefined}
-        className={`w-full min-w-0 overflow-hidden relative p-2.5 rounded-lg border bg-slate-900/90 hover:bg-slate-900 cursor-pointer transition-all flex flex-col justify-between min-h-[76px] max-h-[88px] shadow-sm group hover:border-slate-700 ${
+        className={`w-full min-w-0 overflow-hidden relative p-2 rounded-lg border bg-slate-900/90 hover:bg-slate-900 cursor-pointer transition-all flex flex-col justify-between gap-1 min-h-[76px] max-h-[88px] shadow-sm group hover:border-slate-700 ${
           isCardImmutable || isReadOnly ? 'cursor-default' : 'cursor-grab active:cursor-grabbing'
         } ${
           isGuardRejected ? 'ring-2 ring-rose-500 border-rose-500/80 ' : ''
@@ -206,9 +206,12 @@ export const KanbanCard: React.FC<KanbanCardProps> = ({
         }`}
       >
         {/* Line 1: Identity & Points */}
-        <div className="flex items-center justify-between text-xs gap-2 min-w-0 w-full mb-2">
-          <div className="flex items-center gap-1.5 min-w-0 flex-1 flex-wrap sm:flex-nowrap">
-            <GripVertical className="w-3 h-3 text-slate-600 opacity-0 group-hover:opacity-100 transition-opacity shrink-0 ml-0" />
+        <div
+          data-testid={`kanban-card-header-${item.id}`}
+          className="flex items-center justify-between text-xs gap-1.5 min-w-0 w-full overflow-hidden"
+        >
+          <div className="flex items-center gap-1 min-w-0 flex-1 overflow-hidden">
+            <GripVertical className="hidden group-hover:block w-3 h-3 text-slate-600 shrink-0 ml-0" />
 
             {/* Static Level Badge */}
             <div className="relative inline-flex items-center shrink-0">
@@ -218,7 +221,7 @@ export const KanbanCard: React.FC<KanbanCardProps> = ({
                   color: lvlColor.hex,
                   borderColor: `${lvlColor.hex}50`,
                 }}
-                className="text-[10px] font-mono font-semibold rounded px-1.5 py-0.5 border shadow-sm shrink-0"
+                className="text-[10px] font-mono font-semibold rounded px-1.5 py-0.5 border shadow-sm shrink-0 whitespace-nowrap"
                 title={`Hierarchy level: ${itemHierarchy.find((h) => h.type === item.item_type)?.label || item.item_type}`}
               >
                 {itemHierarchy.find((h) => h.type === item.item_type)?.label || item.item_type}
@@ -230,21 +233,21 @@ export const KanbanCard: React.FC<KanbanCardProps> = ({
               <CopyableRefId
                 id={item.external_ref_id}
                 showHash
-                className="text-[10px] font-mono shrink-0 truncate max-w-[140px] text-slate-400"
+                className="text-[10px] font-mono min-w-0 shrink truncate max-w-[120px] text-slate-400"
               />
             ) : (
               <CopyableRefId
                 id={item.id}
                 displayId={item.id.slice(0, 8)}
                 showHash
-                className="text-[10px] font-mono shrink-0 text-slate-400"
+                className="text-[10px] font-mono min-w-0 shrink truncate text-slate-400"
                 title="Click to copy UUID"
               />
             )}
 
             {isAllProjects && (
               <span
-                className="text-[10px] px-1.5 py-0.5 rounded bg-blue-950/60 text-blue-300 border border-blue-800/50 font-sans truncate max-w-[80px] shrink-0"
+                className="text-[10px] px-1.5 py-0.5 rounded bg-blue-950/60 text-blue-300 border border-blue-800/50 font-sans truncate max-w-[72px] min-w-0 shrink"
                 title={allProjects.find((p) => p.id === item.project_id)?.name || item.project_id}
               >
                 {allProjects.find((p) => p.id === item.project_id)?.name || 'Project'}
@@ -252,7 +255,7 @@ export const KanbanCard: React.FC<KanbanCardProps> = ({
             )}
           </div>
 
-          <div className="flex items-center space-x-1 shrink-0 ml-auto">
+          <div className="flex items-center gap-1 shrink-0 ml-auto">
             {/* Dual Point Badge */}
             <PointBadge
               storyPoints={storyPoints}
@@ -365,19 +368,22 @@ export const KanbanCard: React.FC<KanbanCardProps> = ({
         </div>
 
         {/* Line 3: Context & Ownership */}
-        <div className="flex items-center text-[11px] text-slate-400 gap-2 min-w-0">
-          <div className="flex items-center space-x-1.5 min-w-0 truncate">
+        <div
+          data-testid={`kanban-card-footer-${item.id}`}
+          className="flex items-center text-[11px] text-slate-400 gap-1.5 min-w-0 w-full overflow-hidden"
+        >
+          <div className="flex items-center gap-1 min-w-0 flex-1 overflow-hidden">
             <User className="w-3 h-3 text-slate-500 shrink-0" />
-            <span className="font-mono truncate text-slate-400 max-w-[90px]">
+            <span className="font-mono truncate min-w-0 text-slate-400 max-w-[90px]">
               {item.assignee || 'unassigned'}
             </span>
             {item.metadata?.priority && (
-              <span className="text-[10px] text-slate-400 shrink-0">
+              <span className="text-[10px] text-slate-400 shrink-0 whitespace-nowrap">
                 · {String(item.metadata.priority)}
               </span>
             )}
             {effectiveChildCount > 0 && (
-              <span className="text-[10px] text-slate-500 font-mono shrink-0">
+              <span className="text-[10px] text-slate-500 font-mono shrink-0 whitespace-nowrap">
                 · ({effectiveChildCount} {effectiveChildCount === 1 ? 'task' : 'tasks'})
               </span>
             )}
@@ -406,7 +412,7 @@ export const KanbanCard: React.FC<KanbanCardProps> = ({
       onDoubleClick={() => onEditItem?.(item)}
       data-testid={`kanban-card-${item.id}`}
       data-guard-rejected={isGuardRejected ? 'true' : undefined}
-      className={`w-full min-w-0 overflow-hidden relative p-3.5 rounded-lg border border-slate-800 bg-slate-900/90 transition-all space-y-2.5 shadow-sm group hover:border-slate-700 max-h-[380px] overflow-y-auto overscroll-contain custom-scrollbar ${
+      className={`w-full min-w-0 overflow-hidden relative p-2.5 rounded-lg border border-slate-800 bg-slate-900/90 transition-all space-y-1.5 shadow-sm group hover:border-slate-700 max-h-[380px] overflow-y-auto overscroll-contain custom-scrollbar ${
         isCardImmutable || isReadOnly ? 'cursor-default' : 'cursor-grab active:cursor-grabbing'
       } ${
         isGuardRejected ? 'ring-2 ring-rose-500 border-rose-500/80 ' : ''
@@ -422,10 +428,13 @@ export const KanbanCard: React.FC<KanbanCardProps> = ({
           : 'border-slate-800/90'
       }`}
     >
-      {/* Card Top: Level Selector Badge, Reference ID, Dual Point Badge, Project Badge, Edit & Delete */}
-      <div className="flex items-center justify-between text-xs gap-2 min-w-0 w-full mb-2">
-        <div className="flex items-center gap-1.5 min-w-0 flex-1 flex-wrap sm:flex-nowrap">
-          <GripVertical className="w-3 h-3 text-slate-600 opacity-0 group-hover:opacity-100 transition-opacity shrink-0 ml-0" />
+      {/* Card Top: Level Selector Badge, Reference ID, Project Badge, Edit & Delete */}
+      <div
+        data-testid={`kanban-card-header-${item.id}`}
+        className="flex items-center justify-between text-xs gap-1.5 min-w-0 w-full overflow-hidden"
+      >
+        <div className="flex items-center gap-1 min-w-0 flex-1 overflow-hidden">
+          <GripVertical className="hidden group-hover:block w-3 h-3 text-slate-600 shrink-0 ml-0" />
 
           {/* Quick Level Selector */}
           <div className="relative inline-flex items-center shrink-0">
@@ -466,18 +475,77 @@ export const KanbanCard: React.FC<KanbanCardProps> = ({
             <CopyableRefId
               id={item.external_ref_id}
               showHash
-              className="text-[10px] font-mono shrink-0 truncate max-w-[140px]"
+              className="text-[10px] font-mono min-w-0 shrink truncate max-w-[120px]"
             />
           ) : (
             <CopyableRefId
               id={item.id}
               displayId={item.id.slice(0, 8)}
               showHash
-              className="text-[10px] font-mono shrink-0"
+              className="text-[10px] font-mono min-w-0 shrink truncate"
               title="Click to copy UUID"
             />
           )}
 
+          {isAllProjects && (
+            <span
+              className="text-[10px] px-1.5 py-0.5 rounded bg-blue-950/60 text-blue-300 border border-blue-800/50 font-sans truncate max-w-[80px] min-w-0 shrink"
+              title={allProjects.find((p) => p.id === item.project_id)?.name || item.project_id}
+            >
+              {allProjects.find((p) => p.id === item.project_id)?.name || 'Project'}
+            </span>
+          )}
+        </div>
+
+        {/* Dedicated non-shrinking action buttons track so narrow cards never clip Edit/Delete */}
+        <div
+          data-testid={`kanban-card-actions-${item.id}`}
+          className="flex items-center gap-1 shrink-0 ml-auto"
+        >
+          {onEditItem && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onEditItem(item);
+              }}
+              className="p-1 rounded text-slate-600 hover:text-white hover:bg-slate-900 transition-all opacity-0 group-hover:opacity-100 shrink-0"
+              title="Edit work item"
+              data-testid={`edit-item-btn-${item.id}`}
+            >
+              <Pencil className="w-3 h-3" />
+            </button>
+          )}
+          {!isCardImmutable && onDeleteItem && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onDeleteItem(item);
+              }}
+              className="p-1 rounded text-slate-600 hover:text-red-400 hover:bg-slate-900 transition-all opacity-0 group-hover:opacity-100 shrink-0"
+              title="Delete item"
+              data-testid={`delete-item-btn-${item.id}`}
+            >
+              <Trash2 className="w-3 h-3" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Wrapping Points, Yield, Flag & Lock Badges Track */}
+      {(storyPoints !== undefined ||
+        effectiveRollupPoints > 0 ||
+        item.metadata?.yield_amount !== undefined ||
+        item.metadata?.sp_yield !== undefined ||
+        isStalled ||
+        isAging ||
+        isReview ||
+        isCardImmutable) && (
+        <div
+          data-testid={`kanban-card-badges-${item.id}`}
+          className="flex flex-wrap items-center gap-1 min-w-0 w-full"
+        >
           {/* Dual Point Badge */}
           <PointBadge
             storyPoints={storyPoints}
@@ -502,18 +570,6 @@ export const KanbanCard: React.FC<KanbanCardProps> = ({
               className="shrink-0"
             />
           )}
-
-          {isAllProjects && (
-            <span
-              className="text-[10px] px-1.5 py-0.5 rounded bg-blue-950/60 text-blue-300 border border-blue-800/50 font-sans truncate max-w-[90px] shrink-0"
-              title={allProjects.find((p) => p.id === item.project_id)?.name || item.project_id}
-            >
-              {allProjects.find((p) => p.id === item.project_id)?.name || 'Project'}
-            </span>
-          )}
-        </div>
-
-        <div className="flex items-center space-x-1 shrink-0 ml-auto">
           {/* Compact Flag Badges (TASK-TRK-CARD-FLAG-BADGES & PR-82 review comment 3) */}
           {isStalled && (
             <span
@@ -567,36 +623,8 @@ export const KanbanCard: React.FC<KanbanCardProps> = ({
               <span>Locked</span>
             </span>
           )}
-          {onEditItem && (
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onEditItem(item);
-              }}
-              className="p-1 rounded text-slate-600 hover:text-white hover:bg-slate-900 transition-all opacity-0 group-hover:opacity-100"
-              title="Edit work item"
-              data-testid={`edit-item-btn-${item.id}`}
-            >
-              <Pencil className="w-3 h-3" />
-            </button>
-          )}
-          {!isCardImmutable && onDeleteItem && (
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onDeleteItem(item);
-              }}
-              className="p-1 rounded text-slate-600 hover:text-red-400 hover:bg-slate-900 transition-all opacity-0 group-hover:opacity-100"
-              title="Delete item"
-              data-testid={`delete-item-btn-${item.id}`}
-            >
-              <Trash2 className="w-3 h-3" />
-            </button>
-          )}
         </div>
-      </div>
+      )}
 
       {/* Card Title & Description Toggle */}
       <div className="flex items-start justify-between gap-1.5 min-w-0">
@@ -695,10 +723,13 @@ export const KanbanCard: React.FC<KanbanCardProps> = ({
       })()}
 
       {/* Card Bottom: Assignee, Timestamp & Quick Status Select */}
-      <div className="pt-2 border-t border-slate-900 flex items-center justify-between text-xs text-slate-400 gap-2">
-        <div className="flex items-center space-x-1.5 min-w-0 flex-1">
+      <div
+        data-testid={`kanban-card-footer-${item.id}`}
+        className="pt-1.5 border-t border-slate-900 flex items-center justify-between text-xs text-slate-400 gap-1.5 min-w-0 w-full overflow-hidden"
+      >
+        <div className="flex items-center gap-1 min-w-0 flex-1 overflow-hidden">
           <User className="w-3 h-3 text-slate-500 shrink-0" />
-          <span className="text-[11px] font-mono truncate text-slate-400 max-w-[100px]">
+          <span className="text-[11px] font-mono truncate min-w-0 text-slate-400 max-w-[100px]">
             {item.assignee || 'unassigned'}
           </span>
           {item.created_at && (
@@ -720,7 +751,7 @@ export const KanbanCard: React.FC<KanbanCardProps> = ({
             }}
             onClick={(e) => e.stopPropagation()}
             disabled={isCardImmutable || isReadOnly}
-            className="text-[10px] bg-slate-900 border border-slate-800 rounded px-1.5 py-0.5 text-slate-300 focus:outline-none hover:border-slate-700 cursor-pointer"
+            className="text-[10px] bg-slate-900 border border-slate-800 rounded px-1.5 py-0.5 text-slate-300 focus:outline-none hover:border-slate-700 cursor-pointer shrink-0 max-w-[116px] truncate"
           >
             {statuses.map((st) => (
               <option key={st.id} value={st.id}>

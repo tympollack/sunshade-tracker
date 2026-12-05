@@ -99,7 +99,7 @@ export const SprintItemRow: React.FC<SprintItemRowProps> = ({
   return (
     <div
       onDoubleClick={() => onEditItem(item)}
-      className={`p-3 transition-colors sprint-item-row flex flex-col md:flex-row md:flex-wrap md:items-center justify-between gap-1.5 md:gap-3 group min-w-0 w-full ${
+      className={`px-3 py-2 transition-colors sprint-item-row flex flex-col md:flex-row md:flex-wrap md:items-center justify-between gap-1.5 md:gap-2.5 group min-w-0 w-full ${
         stickyHeaderClass || 'relative'
       } ${
         isSelected
@@ -373,32 +373,6 @@ export const SprintItemRow: React.FC<SprintItemRowProps> = ({
                   onUpdateStatus={onUpdateStatus}
                   disabled={isImmutable}
                 />
-              </div>
-            );
-          }
-
-          if (col.key === 'sprint') {
-            return (
-              <div
-                key={col.key}
-                className={`${mdTrackWidth} shrink-0 flex items-center justify-end overflow-hidden`}
-                data-testid={`row-cell-sprint-${item.id}`}
-              >
-                <select
-                  value={currentSprintName || item.metadata?.sprint || '__none__'}
-                  onChange={(e) => onUpdateSprint?.(item.id, e.target.value)}
-                  disabled={isImmutable}
-                  className="bg-slate-950 border border-slate-800 rounded py-0.5 px-1.5 text-xs md:py-1 md:px-2 text-emerald-400 font-medium focus:outline-none cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed max-w-[130px] w-full truncate shrink-0"
-                  title={isImmutable ? 'Item is locked in a closed sprint' : 'Move to another sprint or backlog'}
-                  data-testid={`sprint-reassign-select-${item.id}`}
-                >
-                  <option value="__none__">Backlog (Unassigned)</option>
-                  {availableSprints.map((s) => (
-                    <option key={s} value={s}>
-                      {s}
-                    </option>
-                  ))}
-                </select>
               </div>
             );
           }

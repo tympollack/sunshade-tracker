@@ -148,9 +148,8 @@ describe('Always-visible row metadata and single-screen row fit', () => {
     const subtasksPill = screen.getByTestId('tree-child-count-badge');
     expect(subtasksPill).not.toHaveClass('md:opacity-0');
 
-    const sprintCell = screen.getByTestId('row-cell-sprint-sprint-row-1');
-    expect(sprintCell).not.toHaveClass('md:opacity-0');
-    expect(sprintCell).toHaveClass('overflow-hidden');
+    expect(screen.queryByTestId('sprint-reassign-select-sprint-row-1')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('row-cell-sprint-sprint-row-1')).not.toBeInTheDocument();
 
     const githubCell = screen.getByTestId('row-cell-github-sprint-row-1');
     expect(githubCell).not.toHaveClass('md:opacity-0');

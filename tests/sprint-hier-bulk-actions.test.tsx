@@ -84,9 +84,9 @@ describe('Sprint Hierarchy and Bulk Actions (TASK-TRK-SPRINT-HIER-BULK-ACTIONS)'
     expect(screen.getByTestId('immutable-lock-badge')).toBeDefined();
     expect(screen.getByTestId('immutable-lock-badge').textContent).toContain('Locked');
 
-    // Status glyph button and sprint select are disabled
+    // Status glyph button is disabled and redundant per-row sprint dropdown is omitted
     expect(screen.getByTestId('status-icon-btn-item-closed')).toBeDisabled();
-    expect(screen.getByTestId('sprint-reassign-select-item-closed')).toBeDisabled();
+    expect(screen.queryByTestId('sprint-reassign-select-item-closed')).not.toBeInTheDocument();
   });
 
   it('supports shift-click range selection across items in a pool', () => {
