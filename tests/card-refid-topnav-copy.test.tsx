@@ -275,16 +275,16 @@ describe('BUG-TRK-CARD-REFID-PILL-OVERLAP: Inline Flex Layout on Kanban Cards', 
       .join('\n');
 
     // Header flex container
-    expect(pageContent).toContain('flex items-center justify-between text-xs gap-2 min-w-0 w-full mb-2');
+    expect(pageContent).toContain('flex items-center justify-between text-xs gap-1.5 min-w-0 w-full overflow-hidden');
     // Left side flex container containing Grip, Selector, and Ref ID
-    expect(pageContent).toContain('flex items-center gap-1.5 min-w-0 flex-1 flex-wrap sm:flex-nowrap');
+    expect(pageContent).toContain('flex items-center gap-1 min-w-0 flex-1 overflow-hidden');
     // Quick Level Selector is shrink-0
     expect(pageContent).toContain('relative inline-flex items-center shrink-0');
-    // CopyableRefId follows selector with shrink-0
+    // CopyableRefId follows selector with min-w-0 truncation
     expect(pageContent).toContain('<CopyableRefId');
     expect(pageContent).toContain('id={item.external_ref_id}');
-    // Action buttons container on the right
-    expect(pageContent).toContain('flex items-center space-x-1 shrink-0 ml-auto');
+    // Action buttons & badges container on the right
+    expect(pageContent).toContain('flex items-center gap-1 shrink-0 ml-auto');
   });
 });
 

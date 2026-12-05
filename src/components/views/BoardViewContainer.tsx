@@ -252,7 +252,7 @@ export function BoardViewContainer(props: BoardViewContainerProps) {
   }, [displayedStatuses, completionSet]);
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-3 w-full min-w-0">
       {/* Schema Deviations Banner on Board */}
       {!loading && !isLoadingSchema && !isLoadingItems && hiddenBoardItems.length > 0 && !dismissedBoardDeviationBanner && (
         <div
@@ -361,8 +361,8 @@ export function BoardViewContainer(props: BoardViewContainerProps) {
           dataTestId="board-scroll-canvas"
           className={`board-scroll-container ${
             effectiveOrientation === 'stack'
-              ? 'flex flex-col items-stretch gap-4 overflow-x-hidden overflow-y-visible h-auto pb-4'
-              : `flex flex-col md:flex-row items-stretch gap-4 overflow-x-hidden md:overflow-x-auto pb-4 h-auto md:h-[calc(100dvh-var(--header-height)-var(--toolbar-height))] w-full overflow-y-visible md:overflow-y-hidden p-4 ${
+              ? 'flex flex-col items-stretch gap-3 overflow-x-hidden overflow-y-visible h-auto pb-3'
+              : `flex flex-col md:flex-row items-stretch gap-3 overflow-x-hidden md:overflow-x-auto pb-3 h-auto md:h-[calc(100dvh-var(--header-height)-var(--toolbar-height))] w-full min-w-0 overflow-y-visible md:overflow-y-hidden p-2 md:p-3 ${
                   boardHeightMode === 'compact'
                     ? 'h-auto md:h-[460px] md:min-h-[460px]'
                     : boardHeightMode === 'full'

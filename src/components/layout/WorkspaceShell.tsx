@@ -275,7 +275,7 @@ export function WorkspaceShell({
             </div>
 
             {/* Scrollable Tree Container */}
-            <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar flex flex-col">
+            <div className="flex-1 min-h-0 min-w-0 overflow-y-auto custom-scrollbar flex flex-col">
               {leftPane}
             </div>
 
@@ -314,7 +314,7 @@ export function WorkspaceShell({
           className="flex-1 min-w-0 flex flex-col overflow-hidden relative [container-type:inline-size] [container-name:central-stage]"
           style={{ containerType: 'inline-size', containerName: 'central-stage' }}
         >
-          <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar flex flex-col">
+          <div className="flex-1 min-h-0 min-w-0 overflow-y-auto custom-scrollbar flex flex-col">
             {centerPane}
           </div>
         </main>
@@ -327,7 +327,7 @@ export function WorkspaceShell({
               data-testid="workspace-rhn-docked"
               className="hidden lg:flex w-96 shrink-0 border-l border-slate-800 bg-slate-900/90 backdrop-blur-md flex-col overflow-hidden relative z-20"
             >
-              <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar flex flex-col">
+              <div className="flex-1 min-h-0 min-w-0 overflow-y-auto custom-scrollbar flex flex-col">
                 {rightPane}
               </div>
             </aside>
@@ -337,7 +337,7 @@ export function WorkspaceShell({
               data-testid="workspace-rhn-overlay"
               className="lg:hidden fixed inset-y-0 right-0 z-40 w-full sm:w-[420px] max-w-full bg-slate-900/95 border-l border-slate-800 shadow-2xl backdrop-blur-md flex flex-col overflow-hidden top-14 pointer-events-auto"
             >
-              <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar flex flex-col">
+              <div className="flex-1 min-h-0 min-w-0 overflow-y-auto custom-scrollbar flex flex-col">
                 {rightPane}
               </div>
             </div>
@@ -384,7 +384,7 @@ export function WorkspaceShell({
                   <X className="w-4 h-4" />
                 </button>
               </div>
-              <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar flex flex-col">
+              <div className="flex-1 min-h-0 min-w-0 overflow-y-auto custom-scrollbar flex flex-col">
                 {leftPane}
               </div>
             </div>

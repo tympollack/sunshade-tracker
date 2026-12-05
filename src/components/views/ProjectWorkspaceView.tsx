@@ -4018,7 +4018,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
           />
         }
         centerPane={
-          <div className="flex-1 flex flex-col w-full h-full min-h-0">
+          <div className="flex-1 flex flex-col w-full h-full min-h-0 min-w-0">
             {/* ── Error banner ── */}
             {fetchError && !loading && (
               <div className="px-6 py-2 bg-red-950/60 border-b border-red-800/40 flex items-center space-x-2 text-sm text-red-300 shrink-0">
@@ -4037,7 +4037,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
               className={
                 isKioskMode && activeTab === 'live'
                   ? 'flex-1 p-0 max-w-none h-[100dvh] w-full max-w-full overflow-x-hidden'
-                  : 'flex-1 p-3 sm:p-4 md:p-6 main-mobile-clearance max-w-[1700px] mx-auto w-full max-w-full overflow-x-clip'
+                  : 'flex-1 p-2 sm:p-3 md:p-4 main-mobile-clearance max-w-[1700px] mx-auto w-full max-w-full min-w-0 overflow-x-clip'
               }
             >
               <ProjectViewErrorBoundary onResetToDefault={handleResetSchemaToDefault}>
