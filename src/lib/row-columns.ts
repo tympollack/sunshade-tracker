@@ -42,7 +42,6 @@ export const DEFAULT_TABLE_COLUMN_KEYS: readonly string[] = [
   'points',
   'assignee',
   'status',
-  'sprint',
   'github',
 ];
 
