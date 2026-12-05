@@ -21,6 +21,8 @@ export interface UseProjectItemsResult {
   items: WorkItem[];
   setItems: React.Dispatch<React.SetStateAction<WorkItem[]>>;
   loading: boolean;
+  isLoadingItems: boolean;
+  isHydrated: boolean;
   isRefreshing: boolean;
   error: string | null;
   coldCount: number;
@@ -109,6 +111,7 @@ export function useProjectItems(options: UseProjectItemsOptions = {}): UseProjec
               latestAt: lastSyncedAtRef.current || new Date().toISOString(),
               tenantSlug,
               isPartial: cur?.isPartial ?? false,
+              hasSchema: cur?.hasSchema ?? false,
             },
             projectId && projectSlug ? (cacheKey === projectId ? projectSlug : projectId) : undefined,
             tenantSlug
@@ -173,6 +176,7 @@ export function useProjectItems(options: UseProjectItemsOptions = {}): UseProjec
                 latestAt: latest,
                 tenantSlug,
                 isPartial: false,
+                hasSchema: cur?.hasSchema ?? false,
               },
               projectId && projectSlug ? (cacheKey === projectId ? projectSlug : projectId) : undefined,
               tenantSlug
@@ -257,6 +261,7 @@ export function useProjectItems(options: UseProjectItemsOptions = {}): UseProjec
                   latestAt: newLatest,
                   tenantSlug,
                   isPartial: false,
+                  hasSchema: cur?.hasSchema ?? false,
                 },
                 projectId && projectSlug ? (cacheKey === projectId ? projectSlug : projectId) : undefined,
                 tenantSlug
@@ -323,6 +328,8 @@ export function useProjectItems(options: UseProjectItemsOptions = {}): UseProjec
     items,
     setItems,
     loading,
+    isLoadingItems: loading,
+    isHydrated: !loading,
     isRefreshing,
     error,
     coldCount,

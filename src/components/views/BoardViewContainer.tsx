@@ -27,6 +27,10 @@ export interface BoardViewContainerProps {
   onOpenReconciliation: () => void;
   isReadOnly: boolean;
   loading: boolean;
+  isLoadingSession?: boolean;
+  isLoadingSchema?: boolean;
+  isLoadingItems?: boolean;
+  isHydrated?: boolean;
   tenantSlug: string;
   projectSlug: string;
   // Filters
@@ -113,6 +117,9 @@ export function BoardViewContainer(props: BoardViewContainerProps) {
     onOpenReconciliation,
     isReadOnly,
     loading,
+    isLoadingSession = false,
+    isLoadingSchema = false,
+    isLoadingItems = false,
     tenantSlug,
     projectSlug,
     statusFilterOptions,
@@ -179,6 +186,7 @@ export function BoardViewContainer(props: BoardViewContainerProps) {
   } = props;
 
   const isEffectivelyReadOnly = isReadOnly || Boolean(activeTimelineSnapshot);
+  const canEvalLocks = !loading && !isLoadingSchema && !isLoadingItems;
 
   const [internalOrientation, setInternalOrientation] = React.useState<'columns' | 'stack'>(() => {
     if (typeof window !== 'undefined') {
@@ -246,7 +254,7 @@ export function BoardViewContainer(props: BoardViewContainerProps) {
   return (
     <div className="space-y-4">
       {/* Schema Deviations Banner on Board */}
-      {hiddenBoardItems.length > 0 && !dismissedBoardDeviationBanner && (
+      {!loading && !isLoadingSchema && !isLoadingItems && hiddenBoardItems.length > 0 && !dismissedBoardDeviationBanner && (
         <div
           className="p-3.5 rounded-xl bg-amber-950/40 border border-amber-500/40 text-amber-200 text-xs flex flex-wrap items-center justify-between gap-3 shadow-md"
           data-testid="board-deviation-banner"
@@ -281,8 +289,11 @@ export function BoardViewContainer(props: BoardViewContainerProps) {
       )}
 
       {/* Guest Read-Only Banner */}
-      {!loading && isReadOnly && (
-        <div className="p-4 rounded-xl bg-sky-950/20 border border-sky-800/30 flex flex-wrap items-center justify-between gap-3 text-xs text-sky-200">
+      {!loading && !isLoadingSession && isReadOnly && (
+        <div
+          data-testid="board-readonly-banner"
+          className="p-4 rounded-xl bg-sky-950/20 border border-sky-800/30 flex flex-wrap items-center justify-between gap-3 text-xs text-sky-200"
+        >
           <div className="flex items-center space-x-2.5">
             <Eye className="w-4 h-4 text-sky-400 shrink-0" />
             <span>
@@ -484,7 +495,9 @@ export function BoardViewContainer(props: BoardViewContainerProps) {
                     const isDragTarget =
                       dragOverTarget?.colId === col.id && dragOverTarget?.index === index;
                     const itemProjectSettings = getItemProjectSettings ? getItemProjectSettings(item) : projectSettings;
-                    const isCardImmutable = isItemImmutableDueToCompletedSprint(item, itemProjectSettings, availableSprintDefs);
+                    const isCardImmutable =
+                      canEvalLocks &&
+                      isItemImmutableDueToCompletedSprint(item, itemProjectSettings, availableSprintDefs);
 
                     return (
                       <div key={item.id} className="relative">
@@ -571,7 +584,10 @@ export function BoardViewContainer(props: BoardViewContainerProps) {
                       itemHierarchy={getItemHierarchy(item)}
                       allProjects={allProjects}
                       isAllProjects={isAllProjects}
-                      isCardImmutable={isItemImmutableDueToCompletedSprint(item, itemProjectSettings, availableSprintDefs)}
+                      isCardImmutable={
+                        canEvalLocks &&
+                        isItemImmutableDueToCompletedSprint(item, itemProjectSettings, availableSprintDefs)
+                      }
                       isReadOnly={isEffectivelyReadOnly}
                       isGuardRejected={Boolean(guardRejectedItemIds?.has(item.id))}
                       onEditItem={setEditingItem}

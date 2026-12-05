@@ -43,6 +43,7 @@ import { bulkReassignProjects } from '@/app/actions/trackerActions';
 import { saveModalItem } from '@/lib/save-modal-item';
 import { parseResilientJson } from '@/lib/jsonSanitizer';
 import { useTabSync } from '@/hooks/useTabSync';
+import { resolveWorkspaceHydrationState } from '@/hooks/useWorkspaceHydration';
 import { broadcastItemMutation } from '@/lib/sync-channel';
 import { normalizeAssignee } from '@/lib/assignee-utils';
 import { WorkspaceShell } from '@/components/layout/WorkspaceShell';
@@ -172,6 +173,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
               latestAt: lastSyncedAtRef.current || new Date().toISOString(),
               tenantSlug,
               isPartial: cur?.isPartial ?? false,
+              hasSchema: cur?.hasSchema ?? false,
             },
             undefined,
             tenantSlug
@@ -457,7 +459,17 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   const sprintComparator = useMemo(() => createItemComparator(sprintSortBy, allProjects), [sprintSortBy, allProjects]);
 
   const [allWorkspaces, setAllWorkspaces] = useState<any[]>([]);
-  const [loading, setLoading] = useState<boolean>(() => !initialCache && !isAllProjects);
+  const [loading, setLoading] = useState<boolean>(() => !initialCache || isOverviewSlug);
+  const [sessionLoadedTenant, setSessionLoadedTenant] = useState<string | null>(null);
+  const [schemaLoadedKey, setSchemaLoadedKey] = useState<string | null>(() =>
+    !isOverviewSlug && initialCache && !initialCache.isPartial && initialCache.hasSchema
+      ? `${tenantSlug}:${projectSlug}`
+      : null
+  );
+  const [itemsLoadedKey, setItemsLoadedKey] = useState<string | null>(() =>
+    !isOverviewSlug && initialCache ? `${tenantSlug}:${projectSlug}` : null
+  );
+  const fetchSeqRef = useRef(0);
 
   // Purge client project cache if active session tenant changes to prevent cross-account leaks
   useEffect(() => {
@@ -477,15 +489,25 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
 
   // Synchronize state immediately if projectSlug changes to a cached project
   useEffect(() => {
-    const cached = getProjectCache(projectSlug, tenantSlug);
+    const cached = !isOverviewSlug ? getProjectCache(projectSlug, tenantSlug) : undefined;
     if (cached) {
       _setItems(cached.items);
       _setProjectSettings(cached.settings);
       projectSettingsRef.current = cached.settings;
       lastSyncedAtRef.current = cached.latestAt;
       setLoading(false);
+      setItemsLoadedKey(`${tenantSlug}:${projectSlug}`);
+      if (!cached.isPartial && cached.hasSchema) {
+        setSchemaLoadedKey(`${tenantSlug}:${projectSlug}`);
+      } else {
+        setSchemaLoadedKey(null);
+      }
+    } else {
+      setLoading(true);
+      setItemsLoadedKey(null);
+      setSchemaLoadedKey(null);
     }
-  }, [projectSlug, tenantSlug]);
+  }, [projectSlug, tenantSlug, isOverviewSlug]);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [fetchError, setFetchError] = useState<string | null>(null);
 
@@ -547,8 +569,26 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   const [isArchiveModalOpen, setIsArchiveModalOpen] = useState(false);
   const [isArchiving, setIsArchiving] = useState(false);
 
-  // Read-only guest mode
-  const isReadOnly = !loading && (currentUser === null || tenantInfo?.role === 'viewer');
+  // Explicit workspace hydration readiness gate (BUG-TRK-PREHYDRATION-LOCK-DEVIATION-BANNER)
+  const {
+    isLoadingSession,
+    isLoadingSchema,
+    isLoadingItems,
+    isHydrated,
+    isReadOnly,
+    canEvaluateDeviations,
+  } = resolveWorkspaceHydrationState({
+    tenantSlug,
+    projectSlug,
+    isAllProjects,
+    sessionLoadedTenant,
+    schemaLoadedKey,
+    itemsLoadedKey,
+    initialCache,
+    currentUser,
+    tenantRole: tenantInfo?.role,
+    fetchError,
+  });
 
   const handleArchiveCurrentProject = async () => {
     const proj = allProjects.find((p) => p.slug === projectSlug);
@@ -736,10 +776,11 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     [sprintSelectedStatuses, effectiveSprintStatuses, sprintSelectedLevels, effectiveSprintLevels, sprintComparator]
   );
 
-  // Detect schema deviations
+  // Detect schema deviations only once both schema and items have hydrated for the active project
   const deviations = useMemo(() => {
+    if (!canEvaluateDeviations) return [];
     return detectSchemaDeviations(items, projectSettings, allProjects, isAllProjects);
-  }, [items, projectSettings, allProjects, isAllProjects]);
+  }, [canEvaluateDeviations, items, projectSettings, allProjects, isAllProjects]);
 
   const [isReconciliationModalOpen, setIsReconciliationModalOpen] = useState(false);
   const [dismissedBoardDeviationBanner, setDismissedBoardDeviationBanner] = useState(false);
@@ -1153,37 +1194,44 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   );
 
   const fetchTenantInfo = useCallback(async () => {
-    const res = await apiFetch('/api/v1/tenants/me');
-    if (res.ok) {
-      const data = await res.json();
-      if (data.user) {
-        setCurrentUser(data.user);
-      }
-      setAllWorkspaces(data.workspaces || []);
-      const currentWs = (data.workspaces || []).find((w: any) => w.slug === tenantSlug);
-      const ws = currentWs || data.primary_workspace;
-      if (ws) {
-        setTenantInfo({
-          id: ws.id,
-          slug: ws.slug,
-          name: ws.name,
-          tier: ws.tier,
-          api_key_preview: ws.api_key_preview,
-          role: ws.role,
-          settings: ws.settings || {},
-          metadata: ws.metadata || {},
-        });
-        setAllProjects(ws.projects || []);
-        if (ws.members) {
-          setWorkspaceMembers(ws.members);
+    try {
+      const res = await apiFetch('/api/v1/tenants/me');
+      if (res.ok) {
+        const data = await res.json();
+        setCurrentUser(data.user || null);
+        setAllWorkspaces(data.workspaces || []);
+        const currentWs = (data.workspaces || []).find((w: any) => w.slug === tenantSlug);
+        const ws = currentWs || data.primary_workspace;
+        if (ws) {
+          setTenantInfo({
+            id: ws.id,
+            slug: ws.slug,
+            name: ws.name,
+            tier: ws.tier,
+            api_key_preview: ws.api_key_preview,
+            role: ws.role,
+            settings: ws.settings || {},
+            metadata: ws.metadata || {},
+          });
+          setAllProjects(ws.projects || []);
+          if (ws.members) {
+            setWorkspaceMembers(ws.members);
+          }
         }
+      } else {
+        setCurrentUser(null);
       }
+      setSessionLoadedTenant(tenantSlug);
+    } catch {
+      // Keep session loading state guarded on transient network error
     }
   }, [apiFetch, tenantSlug]);
 
   const fetchData = useCallback(async () => {
-    const cached = getProjectCache(projectSlug, tenantSlug);
-    if (!cached && !isAllProjects) {
+    const seq = ++fetchSeqRef.current;
+    const activeKey = `${tenantSlug}:${projectSlug}`;
+    const cached = !isOverviewSlug ? getProjectCache(projectSlug, tenantSlug) : undefined;
+    if (!cached || isAllProjects) {
       setLoading(true);
     }
     setIsRefreshing(true);
@@ -1213,12 +1261,12 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         apiFetch(sprintsUrl),
       ]);
 
+      if (fetchSeqRef.current !== seq) return;
+
       // 1. Process Tenant Info
       if (tenantRes.ok) {
         const tData = await tenantRes.json();
-        if (tData.user) {
-          setCurrentUser(tData.user);
-        }
+        setCurrentUser(tData.user || null);
         setAllWorkspaces(tData.workspaces || []);
         const currentWs = (tData.workspaces || []).find((w: any) => w.slug === tenantSlug);
         const ws = currentWs || tData.primary_workspace;
@@ -1240,7 +1288,10 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
             setWorkspaceMembers(ws.members);
           }
         }
+      } else {
+        setCurrentUser(null);
       }
+      setSessionLoadedTenant(tenantSlug);
 
       // 2. Process Projects List & Schema Settings
       let sProjects: ProjectInfo[] = [];
@@ -1259,12 +1310,19 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         targetProjectId = allProjectsRef.current.find((p) => p.slug === projectSlug)?.id;
       }
 
-      if (isAllProjects && sProjects.length > 0) {
-        setSelectedSchemaProjectSlug((prev) => prev || sProjects[0].slug);
-        const portfolioSettings = mergeProjectSettings(sProjects);
-        setProjectSettings(normalizeProjectSettings(portfolioSettings));
-        setLoadedProjectSlug(projectSlug);
-      } else if (!isAllProjects) {
+      let schemaResolved = false;
+      if (isAllProjects) {
+        if (projectsRes.ok) {
+          if (sProjects.length > 0) {
+            setSelectedSchemaProjectSlug((prev) => prev || sProjects[0].slug);
+            const portfolioSettings = mergeProjectSettings(sProjects);
+            setProjectSettings(normalizeProjectSettings(portfolioSettings));
+          }
+          setLoadedProjectSlug(projectSlug);
+          setSchemaLoadedKey(activeKey);
+          schemaResolved = true;
+        }
+      } else {
         let loadedSettings: ProjectSettings | null = null;
         if (detailRes && detailRes.ok) {
           const detail = await detailRes.json();
@@ -1301,13 +1359,18 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
             });
           }
         }
-        setLoadedProjectSlug(projectSlug);
+        if (loadedSettings || (detailRes && detailRes.ok) || projectsRes.ok) {
+          setLoadedProjectSlug(projectSlug);
+          setSchemaLoadedKey(activeKey);
+          schemaResolved = true;
+        }
       }
 
       // 3. Process Work Items
       if (itemsRes.ok) {
         const iData = await itemsRes.json();
         setItems(iData.items || []);
+        setItemsLoadedKey(activeKey);
         if (iData.latest_at) {
           lastSyncedAtRef.current = iData.latest_at;
         }
@@ -1319,6 +1382,8 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
               settings: projectSettingsRef.current || DEFAULT_PROJECT_SETTINGS,
               latestAt: iData.latest_at || new Date().toISOString(),
               tenantSlug,
+              isPartial: false,
+              hasSchema: schemaResolved,
             },
             targetProjectId,
             tenantSlug
@@ -1363,7 +1428,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       setLoading(false);
       setIsRefreshing(false);
     }
-  }, [apiFetch, tenantSlug, projectSlug, isAllProjects]);
+  }, [apiFetch, tenantSlug, projectSlug, isAllProjects, isOverviewSlug]);
 
   const loadColdArchive = useCallback(async () => {
     if (isLoadingColdArchive) return;
@@ -3865,6 +3930,10 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
             items={items}
             onSelectItem={(item) => selectDrawerItem(item)}
             loading={loading}
+            isLoadingSession={isLoadingSession}
+            isLoadingSchema={isLoadingSchema}
+            isLoadingItems={isLoadingItems}
+            isHydrated={isHydrated}
             currentUser={currentUser}
             tenantInfo={tenantInfo}
             onArchiveProject={() => setIsArchiveModalOpen(true)}
@@ -4018,6 +4087,10 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
                   }}
                   isReadOnly={isReadOnly}
                   loading={loading}
+                  isLoadingSession={isLoadingSession}
+                  isLoadingSchema={isLoadingSchema}
+                  isLoadingItems={isLoadingItems}
+                  isHydrated={isHydrated}
                   tenantSlug={tenantSlug}
                   projectSlug={projectSlug}
                   statusFilterOptions={statusFilterOptions}
@@ -4116,6 +4189,10 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
                   projectSettings={projectSettings}
                   isReadOnly={isReadOnly}
                   loading={loading}
+                  isLoadingSession={isLoadingSession}
+                  isLoadingSchema={isLoadingSchema}
+                  isLoadingItems={isLoadingItems}
+                  isHydrated={isHydrated}
                   items={items}
                   treeItems={treeItems}
                   isTreeRootOver={isTreeRootOver}
@@ -4150,6 +4227,11 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
                   items={items}
                   projectSettings={projectSettings}
                   isReadOnly={isReadOnly}
+                  loading={loading}
+                  isLoadingSession={isLoadingSession}
+                  isLoadingSchema={isLoadingSchema}
+                  isLoadingItems={isLoadingItems}
+                  isHydrated={isHydrated}
                   pointMode={pointMode}
                   handlePointModeChange={handlePointModeChange}
                   sprintViewMode={sprintViewMode}
@@ -4232,6 +4314,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
               {activeTab === 'schema' && (
                 <SchemaViewContainer
                   isReadOnly={isReadOnly}
+                  isLoadingSession={isLoadingSession}
                   isAllProjects={isAllProjects}
                   allProjects={allProjects}
                   selectedSchemaProjectSlug={selectedSchemaProjectSlug}
@@ -4317,6 +4400,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       {/* Project Modals Orchestrator */}
       <ProjectModals
         isReadOnly={isReadOnly}
+        isHydrated={isHydrated}
         tenantSlug={tenantSlug}
         projectSlug={projectSlug}
         items={items}
