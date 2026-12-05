@@ -114,6 +114,68 @@ describe('POST /api/v1/items/ingest — batches envelope', () => {
     expect(json.results[1].errors).toHaveLength(1);
   });
 
+  it('reports items saved before a mid-batch write failure instead of discarding them', async () => {
+    const mockProject = { id: 'proj-1', tenant_id: mockTenant.id, slug: 'portfolio', settings: {} };
+    let upserts = 0;
+    vi.mocked(supabaseAdmin.from).mockImplementation((table: string) => {
+      if (table === 'tenants') {
+        return {
+          select: vi.fn(() => ({
+            eq: vi.fn(() => ({ single: vi.fn().mockResolvedValue({ data: mockTenant, error: null }) })),
+          })),
+        } as any;
+      }
+      if (table === 'projects') {
+        const chain: any = {};
+        chain.select = vi.fn(() => chain);
+        chain.eq = vi.fn(() => chain);
+        chain.is = vi.fn(() => chain);
+        chain.single = vi.fn().mockResolvedValue({ data: mockProject, error: null });
+        return chain;
+      }
+      if (table === 'work_items') {
+        return {
+          select: vi.fn(() => ({
+            eq: vi.fn(() => ({
+              order: vi.fn(() => ({
+                limit: vi.fn(() => ({ single: vi.fn().mockResolvedValue({ data: null, error: null }) })),
+              })),
+              in: vi.fn().mockResolvedValue({ data: [], error: null }),
+            })),
+          })),
+          upsert: vi.fn((payload: any) => {
+            upserts += 1;
+            const result =
+              upserts === 1
+                ? { data: { id: 'saved-1', ...payload }, error: null }
+                : { data: null, error: { message: 'write failed' } };
+            return { select: vi.fn(() => ({ single: vi.fn().mockResolvedValue(result) })) };
+          }),
+        } as any;
+      }
+      return {} as any;
+    });
+
+    const res = await post({
+      batches: [
+        {
+          project_slug: 'portfolio',
+          items: [
+            { external_ref_id: 'A-1', title: 'First' },
+            { external_ref_id: 'A-2', title: 'Second' },
+            { external_ref_id: 'A-3', title: 'Third' },
+          ],
+        },
+      ],
+    });
+    expect(res.status).toBe(400);
+    const json = await res.json();
+    expect(json.summary).toMatchObject({ created: 1, updated: 0, failed_items: 2, failed_batches: 1 });
+    expect(json.results[0]).toMatchObject({ ok: false, created: 1, updated: 0 });
+    expect(json.results[0].items.map((it: any) => it.id)).toEqual(['saved-1']);
+    expect(json.results[0].errors[0].message).toBe('write failed');
+  });
+
   it('rejects non-boolean override flags', async () => {
     const res = await post({ batches: [{ project_slug: 'a', items: [item(1)] }], override_capacity: 'yes' });
     expect(res.status).toBe(400);

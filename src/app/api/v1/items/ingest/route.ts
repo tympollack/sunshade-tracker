@@ -97,9 +97,19 @@ export async function POST(req: NextRequest) {
     for (const batch of batches) {
       const slug = isPlainObject(batch) && typeof batch.project_slug === 'string' ? batch.project_slug : '';
       const itemCount = isPlainObject(batch) && Array.isArray(batch.items) ? batch.items.length : 0;
-      const fail = (message: string, status?: number) => {
-        failedItems += itemCount;
-        results.push({ project_slug: slug, ok: false, created: 0, updated: 0, items: [], errors: [{ message, ...(status ? { status } : {}) }] });
+      const stats: IngestStats = { created: 0, updated: 0 };
+      // `savedItems` are rows written before the batch failed; they are reported so the
+      // caller can see them and avoid resubmitting (and duplicating) them.
+      const fail = (message: string, status?: number, savedItems: any[] = []) => {
+        failedItems += Math.max(itemCount - savedItems.length, 0);
+        results.push({
+          project_slug: slug,
+          ok: false,
+          created: stats.created,
+          updated: stats.updated,
+          items: savedItems,
+          errors: [{ message, ...(status ? { status } : {}) }],
+        });
       };
 
       if (!isPlainObject(batch)) {
@@ -126,7 +136,6 @@ export async function POST(req: NextRequest) {
       const overrideCapacity = batch.override_capacity ?? body.override_capacity ?? false;
       const overrideSchema = batch.override_schema ?? body.override_schema ?? false;
 
-      const stats: IngestStats = { created: 0, updated: 0 };
       try {
         const res = await ingestIntoProject(
           auth.context,
@@ -144,7 +153,7 @@ export async function POST(req: NextRequest) {
             errors: [],
           });
         } else {
-          fail(json.error || 'Batch ingestion failed', res.status);
+          fail(json.error || 'Batch ingestion failed', res.status, Array.isArray(json.items) ? json.items : []);
         }
       } catch (err: any) {
         fail(err?.message || 'Batch ingestion failed', 500);
@@ -422,151 +431,160 @@ async function ingestIntoProject(
     );
     let genRefIdx = 0;
 
-    for (const item of items) {
-      const resolvedExternalRefId = (item.external_ref_id && item.external_ref_id.trim())
-        ? item.external_ref_id.trim()
-        : generatedBatchRefs[genRefIdx++];
+    // Items are written one at a time, so a mid-loop failure cannot roll back earlier writes.
+    // Stop at the first failure, still run audit/notification/automation follow-ups for the
+    // items already saved, and report them so callers do not resubmit (and duplicate) them.
+    let writeError: any = null;
 
-      // Resolve Parent ID if parent_ref_id is supplied
-      let resolvedParentId: string | null = null;
-      if (item.parent_ref_id) {
-        if (batchRefMap.has(item.parent_ref_id)) {
-          resolvedParentId = batchRefMap.get(item.parent_ref_id)!;
-        } else {
-          let parentQuery: any = supabaseAdmin
-            .from('work_items')
-            .select('id')
-            .eq('project_id', project.id)
-            .eq('external_ref_id', item.parent_ref_id);
+    try {
+      for (const item of items) {
+        const resolvedExternalRefId = (item.external_ref_id && item.external_ref_id.trim())
+          ? item.external_ref_id.trim()
+          : generatedBatchRefs[genRefIdx++];
 
-          if (typeof parentQuery.is === 'function') {
-            parentQuery = parentQuery.is('deleted_at', null); // don't link to soft-deleted parents
-          }
+        // Resolve Parent ID if parent_ref_id is supplied
+        let resolvedParentId: string | null = null;
+        if (item.parent_ref_id) {
+          if (batchRefMap.has(item.parent_ref_id)) {
+            resolvedParentId = batchRefMap.get(item.parent_ref_id)!;
+          } else {
+            let parentQuery: any = supabaseAdmin
+              .from('work_items')
+              .select('id')
+              .eq('project_id', project.id)
+              .eq('external_ref_id', item.parent_ref_id);
 
-          const { data: parentItem } = await parentQuery.maybeSingle();
+            if (typeof parentQuery.is === 'function') {
+              parentQuery = parentQuery.is('deleted_at', null); // don't link to soft-deleted parents
+            }
 
-          if (parentItem) {
-            resolvedParentId = parentItem.id;
+            const { data: parentItem } = await parentQuery.maybeSingle();
+
+            if (parentItem) {
+              resolvedParentId = parentItem.id;
+            }
           }
         }
-      }
 
-      const effectiveMetadata = { ...(item.metadata || {}) };
-      if (override_sprint !== undefined) {
-        if (override_sprint === '__none__' || override_sprint === null) {
+        const effectiveMetadata = { ...(item.metadata || {}) };
+        if (override_sprint !== undefined) {
+          if (override_sprint === '__none__' || override_sprint === null) {
+            delete effectiveMetadata.sprint;
+          } else if (override_sprint) {
+            effectiveMetadata.sprint = override_sprint;
+          }
+        }
+
+        // If incoming item references a completed, closed, or locked sprint, fall back to unplanned
+        if (effectiveMetadata.sprint && isSprintClosed(effectiveMetadata.sprint)) {
           delete effectiveMetadata.sprint;
-        } else if (override_sprint) {
-          effectiveMetadata.sprint = override_sprint;
         }
-      }
 
-      // If incoming item references a completed, closed, or locked sprint, fall back to unplanned
-      if (effectiveMetadata.sprint && isSprintClosed(effectiveMetadata.sprint)) {
-        delete effectiveMetadata.sprint;
-      }
+        let effectiveAssignee = item.assignee || null;
+        if (override_assignee !== undefined) {
+          if (override_assignee === '__unassigned__' || override_assignee === null || override_assignee === '') {
+            effectiveAssignee = null;
+          } else {
+            effectiveAssignee = override_assignee;
+          }
+        }
 
-      let effectiveAssignee = item.assignee || null;
-      if (override_assignee !== undefined) {
-        if (override_assignee === '__unassigned__' || override_assignee === null || override_assignee === '') {
-          effectiveAssignee = null;
+        const itemPayload = {
+          tenant_id: tenant.id,
+          project_id: project.id,
+          parent_id: resolvedParentId,
+          external_ref_id: resolvedExternalRefId || null,
+          item_type: item.item_type || defaultType,
+          status: item.status || defaultStatus,
+          title: item.title,
+          description: item.description || null,
+          assignee: effectiveAssignee,
+          order_index: item.order_index ?? currentOrder,
+          metadata: effectiveMetadata,
+          updated_at: new Date().toISOString()
+        };
+
+        currentOrder += 1000.0;
+
+        // Upsert by project_id and external_ref_id if provided; otherwise insert.
+        // Explicitly setting deleted_at: null restores any previously soft-deleted row
+        // with the same external_ref_id rather than silently updating a hidden record.
+        if (resolvedExternalRefId) {
+          const prior = priorItemsMap.get(resolvedExternalRefId) || null;
+
+          const { data: upserted, error: upsertErr } = await supabaseAdmin
+            .from('work_items')
+            .upsert(
+              { ...itemPayload, deleted_at: null }, // clear deleted_at to restore soft-deleted rows
+              { onConflict: 'project_id, external_ref_id' }
+            )
+            .select()
+            .single();
+
+          if (upsertErr) throw upsertErr;
+          insertedItems.push(upserted);
+          itemMutationSnapshots.push({ item: upserted, prior });
+
+          if (upserted?.id && resolvedExternalRefId) {
+            batchRefMap.set(resolvedExternalRefId, upserted.id);
+          }
+
+          // Classify audit action: create, restore, or update
+          let action: 'create' | 'update' | 'restore' = 'create';
+          let changed_fields: Record<string, any> = {};
+
+          if (!prior) {
+            action = 'create';
+            changed_fields = { created: { before: null, after: upserted } };
+          } else if (prior.deleted_at !== null) {
+            action = 'restore';
+            changed_fields = {
+              deleted_at: { before: prior.deleted_at, after: null },
+              ...computeChangedFields(prior, upserted),
+            };
+          } else {
+            action = 'update';
+            changed_fields = computeChangedFields(prior, upserted);
+          }
+
+          // Keep local cache up to date for subsequent items in batch
+          priorItemsMap.set(resolvedExternalRefId, upserted);
+
+          if (action === 'create' || action === 'restore' || Object.keys(changed_fields).length > 0) {
+            auditEntries.push({
+              tenant_id: tenant.id,
+              project_id: upserted.project_id,
+              item_id: upserted.id,
+              actor_id: auth.context.userId || null,
+              actor_name: auth.context.userName || (auth.context.userId ? 'User' : 'Ingest Pipeline'),
+              action,
+              changed_fields,
+            });
+          }
         } else {
-          effectiveAssignee = override_assignee;
-        }
-      }
+          const { data: inserted, error: insertErr } = await supabaseAdmin
+            .from('work_items')
+            .insert(itemPayload)
+            .select()
+            .single();
 
-      const itemPayload = {
-        tenant_id: tenant.id,
-        project_id: project.id,
-        parent_id: resolvedParentId,
-        external_ref_id: resolvedExternalRefId || null,
-        item_type: item.item_type || defaultType,
-        status: item.status || defaultStatus,
-        title: item.title,
-        description: item.description || null,
-        assignee: effectiveAssignee,
-        order_index: item.order_index ?? currentOrder,
-        metadata: effectiveMetadata,
-        updated_at: new Date().toISOString()
-      };
+          if (insertErr) throw insertErr;
+          insertedItems.push(inserted);
+          itemMutationSnapshots.push({ item: inserted, prior: null });
 
-      currentOrder += 1000.0;
-
-      // Upsert by project_id and external_ref_id if provided; otherwise insert.
-      // Explicitly setting deleted_at: null restores any previously soft-deleted row
-      // with the same external_ref_id rather than silently updating a hidden record.
-      if (resolvedExternalRefId) {
-        const prior = priorItemsMap.get(resolvedExternalRefId) || null;
-
-        const { data: upserted, error: upsertErr } = await supabaseAdmin
-          .from('work_items')
-          .upsert(
-            { ...itemPayload, deleted_at: null }, // clear deleted_at to restore soft-deleted rows
-            { onConflict: 'project_id, external_ref_id' }
-          )
-          .select()
-          .single();
-
-        if (upsertErr) throw upsertErr;
-        insertedItems.push(upserted);
-        itemMutationSnapshots.push({ item: upserted, prior });
-
-        if (upserted?.id && resolvedExternalRefId) {
-          batchRefMap.set(resolvedExternalRefId, upserted.id);
-        }
-
-        // Classify audit action: create, restore, or update
-        let action: 'create' | 'update' | 'restore' = 'create';
-        let changed_fields: Record<string, any> = {};
-
-        if (!prior) {
-          action = 'create';
-          changed_fields = { created: { before: null, after: upserted } };
-        } else if (prior.deleted_at !== null) {
-          action = 'restore';
-          changed_fields = {
-            deleted_at: { before: prior.deleted_at, after: null },
-            ...computeChangedFields(prior, upserted),
-          };
-        } else {
-          action = 'update';
-          changed_fields = computeChangedFields(prior, upserted);
-        }
-
-        // Keep local cache up to date for subsequent items in batch
-        priorItemsMap.set(resolvedExternalRefId, upserted);
-
-        if (action === 'create' || action === 'restore' || Object.keys(changed_fields).length > 0) {
           auditEntries.push({
             tenant_id: tenant.id,
-            project_id: upserted.project_id,
-            item_id: upserted.id,
+            project_id: inserted.project_id,
+            item_id: inserted.id,
             actor_id: auth.context.userId || null,
             actor_name: auth.context.userName || (auth.context.userId ? 'User' : 'Ingest Pipeline'),
-            action,
-            changed_fields,
+            action: 'create',
+            changed_fields: { created: { before: null, after: inserted } },
           });
         }
-      } else {
-        const { data: inserted, error: insertErr } = await supabaseAdmin
-          .from('work_items')
-          .insert(itemPayload)
-          .select()
-          .single();
-
-        if (insertErr) throw insertErr;
-        insertedItems.push(inserted);
-        itemMutationSnapshots.push({ item: inserted, prior: null });
-
-        auditEntries.push({
-          tenant_id: tenant.id,
-          project_id: inserted.project_id,
-          item_id: inserted.id,
-          actor_id: auth.context.userId || null,
-          actor_name: auth.context.userName || (auth.context.userId ? 'User' : 'Ingest Pipeline'),
-          action: 'create',
-          changed_fields: { created: { before: null, after: inserted } },
-        });
       }
+    } catch (err: any) {
+      writeError = err;
     }
 
     if (auditEntries.length > 0) {
@@ -755,6 +773,19 @@ async function ingestIntoProject(
         if (prior) stats.updated += 1;
         else stats.created += 1;
       }
+    }
+
+    if (writeError) {
+      return NextResponse.json(
+        {
+          error: writeError?.message || 'Internal Server Error',
+          partial: insertedItems.length > 0,
+          count: insertedItems.length,
+          failed_count: items.length - insertedItems.length,
+          items: insertedItems,
+        },
+        { status: 500 }
+      );
     }
 
     return NextResponse.json({

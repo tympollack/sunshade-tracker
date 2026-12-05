@@ -621,7 +621,10 @@ export function IngestionDialog(props: IngestionDialogProps) {
         <p className="text-xs text-slate-400">Live output from serverless endpoint execution:</p>
 
         {/* Ingestion Schema Deviations Feedback */}
-        {ingestResponse?.success && ingestedAffectedItemCount > 0 && (
+        {ingestedAffectedItemCount > 0 &&
+          (ingestResponse?.success ||
+            (Array.isArray(ingestResponse?.items) && ingestResponse.items.length > 0) ||
+            batchResults?.some((r: any) => Array.isArray(r?.items) && r.items.length > 0)) && (
           <div
             className="p-3 rounded-lg bg-amber-950/40 border border-amber-500/40 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-3 animate-in fade-in"
             data-testid="spark-ingest-deviation-banner"
@@ -663,9 +666,10 @@ export function IngestionDialog(props: IngestionDialogProps) {
                   <span className="font-mono text-slate-100">{r?.project_slug || '(missing project_slug)'}</span>
                   <span className={r?.ok ? 'text-emerald-300' : 'text-red-300'}>{r?.ok ? 'Succeeded' : 'Failed'}</span>
                 </div>
-                {r?.ok && (
+                {(r?.ok || r?.created > 0 || r?.updated > 0) && (
                   <div className="text-slate-300">
                     {r.created} created &middot; {r.updated} updated
+                    {!r?.ok && ' before the failure (already saved; do not resubmit them)'}
                   </div>
                 )}
                 {Array.isArray(r?.errors) &&

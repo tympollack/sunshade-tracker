@@ -3524,16 +3524,21 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       const data = await res.json();
       setIngestResponse(data);
       if (Array.isArray(data.results)) {
-        // Multi-project batch response (200 / 207 / 400): refresh if any batch succeeded
-        const okItems = data.results.flatMap((r: any) => (r?.ok && Array.isArray(r.items) ? r.items : []));
-        setLastIngestedItemIds(okItems.map((it: any) => it.id).filter(Boolean));
-        if (data.results.some((r: any) => r?.ok)) fetchData();
+        // Multi-project batch response (200 / 207 / 400): failed batches may still report items
+        // saved before the failure, so track and refresh for every saved item.
+        const savedItems = data.results.flatMap((r: any) => (Array.isArray(r?.items) ? r.items : []));
+        setLastIngestedItemIds(savedItems.map((it: any) => it.id).filter(Boolean));
+        if (savedItems.length > 0 || data.results.some((r: any) => r?.ok)) fetchData();
       } else if (data.success) {
         if (Array.isArray(data.items)) {
           setLastIngestedItemIds(data.items.map((it: any) => it.id).filter(Boolean));
         } else {
           setLastIngestedItemIds([]);
         }
+        fetchData();
+      } else if (Array.isArray(data.items) && data.items.length > 0) {
+        // Partial failure: items saved before the error are still tracked and shown
+        setLastIngestedItemIds(data.items.map((it: any) => it.id).filter(Boolean));
         fetchData();
       } else {
         setLastIngestedItemIds(null);
