@@ -1,6 +1,6 @@
 import React from 'react';
 import { describe, it, expect, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { render, screen, fireEvent } from '@testing-library/react';
 import { KanbanCard } from '@/components/board/KanbanCard';
 import { CopyableRefId } from '@/components/CopyableRefId';
 import { WorkItem, HierarchyLevel, StatusDefinition } from '@/types/tracker';
@@ -88,8 +88,9 @@ describe('BUG-TRK-KANBAN-CARD-SPACE-AND-PILL-OVERLAP: Kanban Card Containment & 
     expect(footer.className).toContain('overflow-hidden');
   });
 
-  it('places PointBadge in the shrink-0 right cluster and tightens padding in detailed mode', () => {
+  it('keeps Edit/Delete actions in a dedicated non-shrinking track separate from wrapping badges in detailed mode', () => {
     const item = makeLongItem();
+    const handleDelete = vi.fn();
     render(
       <KanbanCard
         item={item}
@@ -101,6 +102,8 @@ describe('BUG-TRK-KANBAN-CARD-SPACE-AND-PILL-OVERLAP: Kanban Card Containment & 
         itemHierarchy={mockHierarchy}
         getItemStatuses={() => mockStatuses}
         onUpdateStatus={vi.fn()}
+        onEditItem={vi.fn()}
+        onDeleteItem={handleDelete}
       />
     );
 
@@ -109,10 +112,20 @@ describe('BUG-TRK-KANBAN-CARD-SPACE-AND-PILL-OVERLAP: Kanban Card Containment & 
     expect(card.className).toContain('space-y-1.5');
 
     const header = screen.getByTestId('kanban-card-header-card-overlap-1');
-    const rightCluster = header.lastElementChild as HTMLElement;
+    const actionsTrack = screen.getByTestId('kanban-card-actions-card-overlap-1');
+    expect(header).toContainElement(actionsTrack);
+    expect(actionsTrack.className).toContain('shrink-0');
+
+    const deleteBtn = screen.getByTestId('delete-item-btn-card-overlap-1');
+    expect(actionsTrack).toContainElement(deleteBtn);
+    fireEvent.click(deleteBtn);
+    expect(handleDelete).toHaveBeenCalledWith(item);
+
+    const badgesTrack = screen.getByTestId('kanban-card-badges-card-overlap-1');
+    expect(badgesTrack.className).toContain('flex-wrap');
     const pointBadge = screen.getByTestId('dual-point-badge');
-    expect(rightCluster).toContainElement(pointBadge);
-    expect(rightCluster.className).toContain('shrink-0');
+    expect(badgesTrack).toContainElement(pointBadge);
+    expect(actionsTrack).not.toContainElement(pointBadge);
 
     const refBtn = screen.getByTestId('copyable-ref-id-STORY-TRK-VERY-LONG-PREHYDRATION-IDENTIFIER-12345');
     expect(refBtn.className).not.toContain('shrink-0');

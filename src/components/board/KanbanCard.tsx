@@ -428,7 +428,7 @@ export const KanbanCard: React.FC<KanbanCardProps> = ({
           : 'border-slate-800/90'
       }`}
     >
-      {/* Card Top: Level Selector Badge, Reference ID, Dual Point Badge, Project Badge, Edit & Delete */}
+      {/* Card Top: Level Selector Badge, Reference ID, Project Badge, Edit & Delete */}
       <div
         data-testid={`kanban-card-header-${item.id}`}
         className="flex items-center justify-between text-xs gap-1.5 min-w-0 w-full overflow-hidden"
@@ -497,7 +497,55 @@ export const KanbanCard: React.FC<KanbanCardProps> = ({
           )}
         </div>
 
-        <div className="flex items-center gap-1 shrink-0 ml-auto">
+        {/* Dedicated non-shrinking action buttons track so narrow cards never clip Edit/Delete */}
+        <div
+          data-testid={`kanban-card-actions-${item.id}`}
+          className="flex items-center gap-1 shrink-0 ml-auto"
+        >
+          {onEditItem && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onEditItem(item);
+              }}
+              className="p-1 rounded text-slate-600 hover:text-white hover:bg-slate-900 transition-all opacity-0 group-hover:opacity-100 shrink-0"
+              title="Edit work item"
+              data-testid={`edit-item-btn-${item.id}`}
+            >
+              <Pencil className="w-3 h-3" />
+            </button>
+          )}
+          {!isCardImmutable && onDeleteItem && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onDeleteItem(item);
+              }}
+              className="p-1 rounded text-slate-600 hover:text-red-400 hover:bg-slate-900 transition-all opacity-0 group-hover:opacity-100 shrink-0"
+              title="Delete item"
+              data-testid={`delete-item-btn-${item.id}`}
+            >
+              <Trash2 className="w-3 h-3" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Wrapping Points, Yield, Flag & Lock Badges Track */}
+      {(storyPoints !== undefined ||
+        effectiveRollupPoints > 0 ||
+        item.metadata?.yield_amount !== undefined ||
+        item.metadata?.sp_yield !== undefined ||
+        isStalled ||
+        isAging ||
+        isReview ||
+        isCardImmutable) && (
+        <div
+          data-testid={`kanban-card-badges-${item.id}`}
+          className="flex flex-wrap items-center gap-1 min-w-0 w-full"
+        >
           {/* Dual Point Badge */}
           <PointBadge
             storyPoints={storyPoints}
@@ -575,36 +623,8 @@ export const KanbanCard: React.FC<KanbanCardProps> = ({
               <span>Locked</span>
             </span>
           )}
-          {onEditItem && (
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onEditItem(item);
-              }}
-              className="p-1 rounded text-slate-600 hover:text-white hover:bg-slate-900 transition-all opacity-0 group-hover:opacity-100"
-              title="Edit work item"
-              data-testid={`edit-item-btn-${item.id}`}
-            >
-              <Pencil className="w-3 h-3" />
-            </button>
-          )}
-          {!isCardImmutable && onDeleteItem && (
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onDeleteItem(item);
-              }}
-              className="p-1 rounded text-slate-600 hover:text-red-400 hover:bg-slate-900 transition-all opacity-0 group-hover:opacity-100"
-              title="Delete item"
-              data-testid={`delete-item-btn-${item.id}`}
-            >
-              <Trash2 className="w-3 h-3" />
-            </button>
-          )}
         </div>
-      </div>
+      )}
 
       {/* Card Title & Description Toggle */}
       <div className="flex items-start justify-between gap-1.5 min-w-0">

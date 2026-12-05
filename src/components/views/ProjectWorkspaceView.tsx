@@ -69,6 +69,10 @@ import {
   syncOptimisticMutationToCache,
 } from '@/context/ProjectDataContext';
 import { resolveTargetSprint, UUID_REGEX } from '@/lib/sprint-resolver';
+import {
+  expandMutableSprintMoveItems,
+  validateSprintMoveIntake,
+} from '@/lib/sprint-move-plan';
 import { validateTransitionGuards, formatGuardRejectionMessage } from '@/lib/automation/guardEvaluator';
 import { GuardRejectionToast } from '@/components/board/TransitionGuardFeedback';
 import { useAutoCollapsedTreeNodes, useAutoCollapsedSprints } from '@/hooks/useAutoCollapseState';
@@ -1882,91 +1886,45 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     }
   };
 
-  const handleUpdateItemSprint = async (itemId: string, newSprint: string | null) => {
+  const handleUpdateItemSprint = async (itemId: string, newSprint: string | null): Promise<boolean> => {
     const item = items.find((it) => it.id === itemId);
-    if (!item) return;
+    if (!item) return false;
 
-    if (isItemImmutableDueToCompletedSprint(item, projectSettings, availableSprintDefs)) {
+    const itemProjectSettings = getItemProjectSettings(item);
+    if (isItemImmutableDueToCompletedSprint(item, itemProjectSettings, availableSprintDefs)) {
       setBulkToast('Completed items in closed sprints are immutable.');
       setTimeout(() => setBulkToast(null), 3000);
-      return;
+      return false;
     }
 
     const descendantIds = getDescendantIds(items, itemId);
     const targetIds = [itemId, ...descendantIds];
     const targetIdSet = new Set(targetIds);
 
-    // Intercept with SprintGuardrailModal or validation if moving into an active sprint
-    if (newSprint && newSprint !== '__none__') {
-      const sprintDefs = projectSettings?.sprint_settings?.sprints || [];
-      const targetSprintDef = sprintDefs.find(
-        (s: any) => s.name === newSprint || s.id === newSprint
-      );
+    const isMovingToBacklog = !newSprint || newSprint === '__none__';
+    const targetSprintName = isMovingToBacklog ? null : newSprint;
 
-      if (targetSprintDef && isSprintActive(targetSprintDef)) {
-        const allEnteringItems = items.filter((it) => targetIdSet.has(it.id));
-        const enteringPoints = calculateSprintLeafPoints(allEnteringItems, projectSettings);
-        const existingSprintItems = items.filter(
-          (it) => !targetIdSet.has(it.id) && (it.metadata?.sprint === newSprint || it.metadata?.sprint_id === targetSprintDef.id)
-        );
+    if (targetSprintName) {
+      const enteringItems = items.filter((it) => targetIdSet.has(it.id));
+      const validation = validateSprintMoveIntake({
+        itemsToMove: enteringItems,
+        allItems: items,
+        targetSprintName,
+        resolveTargetSprint: resolveTargetSprintCallback,
+        getProjectSettings: getItemProjectSettings,
+      });
 
-        const metricConfig = getWorkMetricConfig(projectSettings);
-        const incomingItemForValidation = {
-          ...item,
-          metadata: {
-            ...item.metadata,
-            story_points: enteringPoints,
-            [metricConfig.field_key]: enteringPoints,
-          },
-        };
-
-        const metricRules =
-          projectSettings?.sprint_metrics ||
-          projectSettings?.metric_rules ||
-          projectSettings?.sprint_settings?.metric_rules ||
-          projectSettings?.sprint_settings?.sprint_metrics ||
-          projectSettings?.sprint_settings?.metrics;
-
-        try {
-          validateSprintIntakePure({
-            sprint: targetSprintDef,
-            currentSprintItems: existingSprintItems,
-            incomingItem: incomingItemForValidation,
-            rules: metricRules,
-            options: {
-              metricKey: metricConfig.field_key,
-            },
-          });
-        } catch (err: any) {
-          if (err instanceof SprintGuardrailError || err.code) {
-            if (err.code === 'SCOPE_OVERFLOW') {
-              const currentActivePoints = calculateSprintLeafPoints(existingSprintItems, projectSettings);
-              const committedPoints = targetSprintDef.committed_points ?? (targetSprintDef as any).metadata?.committed_points ?? 0;
-              const remainingCapacity = Math.max(0, committedPoints - currentActivePoints);
-              const requiredEjection = err.required_ejection_points || Math.max(1, enteringPoints - remainingCapacity);
-
-              setGuardrailBarrierData({
-                incomingItem: item,
-                sprintName: newSprint,
-                requiredEjectionPoints: requiredEjection,
-                availableUnstartedItems: existingSprintItems.filter((it) =>
-                  isUnstartedStatus(it.status, metricRules?.unstarted_statuses)
-                ),
-              });
-              return;
-            } else {
-              setBulkToast(err.message || 'Item rejected by sprint guardrail policy.');
-              setTimeout(() => setBulkToast(null), 4000);
-              return;
-            }
-          }
-          throw err;
+      if (!validation.ok) {
+        if (validation.overflow) {
+          setGuardrailBarrierData(validation.overflow);
+        } else {
+          setBulkToast(validation.error || 'Item rejected by sprint guardrail policy.');
+          setTimeout(() => setBulkToast(null), 4000);
         }
+        return false;
       }
     }
 
-    const isMovingToBacklog = !newSprint || newSprint === '__none__';
-    const targetSprintName = isMovingToBacklog ? null : newSprint;
     const { targetSprintDef, targetSprintId, isTargetActive } = resolveTargetSprintCallback(
       targetSprintName,
       item.project_id
@@ -2008,7 +1966,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         const errJson = await res.json().catch(() => ({}));
         setBulkToast(errJson.error || 'Failed to update sprint');
         setTimeout(() => setBulkToast(null), 4000);
-        return;
+        return false;
       }
 
       const patchData = await res.json().catch(() => ({}));
@@ -2055,9 +2013,11 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
           return it;
         })
       );
+      return true;
     } catch (err: any) {
       setBulkToast(err?.message || 'Network error updating sprint');
       setTimeout(() => setBulkToast(null), 4000);
+      return false;
     }
   };
 
@@ -2773,25 +2733,76 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
 
   const handleBulkMoveSprint = async (targetSprint: string | null) => {
     const selectedList = items.filter((it) => selectedItemIds.has(it.id));
-    const mutableItems = selectedList.filter(
-      (it) => !isItemImmutableDueToCompletedSprint(it, projectSettings, availableSprintDefs)
+    const mutableSelected = selectedList.filter(
+      (it) => !isItemImmutableDueToCompletedSprint(it, getItemProjectSettings(it), availableSprintDefs)
     );
-    if (mutableItems.length === 0) {
+    if (mutableSelected.length === 0) {
       if (selectedList.length > 0) {
         setBulkToast('Completed items in completed sprints are locked and cannot be moved.');
         setTimeout(() => setBulkToast(null), 3500);
       }
       return;
     }
-    if (mutableItems.length < selectedList.length) {
+    if (mutableSelected.length < selectedList.length) {
       setBulkToast(
-        `Moving ${mutableItems.length} items. Skipped ${selectedList.length - mutableItems.length} locked items.`
+        `Moving ${mutableSelected.length} items. Skipped ${selectedList.length - mutableSelected.length} locked items.`
       );
       setTimeout(() => setBulkToast(null), 3500);
     }
 
+    // Reuse single-item preflight + SprintGuardrailModal swap + server descendant cascade when 1 item is selected
+    if (mutableSelected.length === 1) {
+      setIsBulkApplying(true);
+      try {
+        const moved = await handleUpdateItemSprint(mutableSelected[0].id, targetSprint);
+        if (moved) {
+          setSelectedItemIds(new Set());
+          lastSelectedIdRef.current = null;
+          setBulkToast(
+            targetSprint && targetSprint !== '__none__'
+              ? `Moved "${mutableSelected[0].title}" to ${targetSprint}`
+              : `Moved "${mutableSelected[0].title}" to Backlog`
+          );
+          setTimeout(() => setBulkToast(null), 2500);
+          broadcastItemMutation({ type: 'ITEMS_REFRESH' });
+        }
+      } finally {
+        setIsBulkApplying(false);
+      }
+      return;
+    }
+
+    // Expand multi-select with mutable descendants so parent moves in flat view never strand child tasks
+    const mutableItems = expandMutableSprintMoveItems(
+      mutableSelected,
+      items,
+      getItemProjectSettings,
+      availableSprintDefs
+    );
+
     const isMovingToBacklog = !targetSprint || targetSprint === '__none__';
     const targetSprintName = isMovingToBacklog ? null : targetSprint;
+
+    if (targetSprintName) {
+      const validation = validateSprintMoveIntake({
+        itemsToMove: mutableItems,
+        allItems: items,
+        targetSprintName,
+        resolveTargetSprint: resolveTargetSprintCallback,
+        getProjectSettings: getItemProjectSettings,
+      });
+      if (!validation.ok) {
+        if (validation.overflow) {
+          setBulkToast(
+            `Sprint capacity exceeded for "${targetSprintName}": free ${validation.overflow.requiredEjectionPoints} pts or move a single item to swap.`
+          );
+        } else {
+          setBulkToast(validation.error || 'Items rejected by sprint guardrail policy.');
+        }
+        setTimeout(() => setBulkToast(null), 4500);
+        return;
+      }
+    }
 
     const targetProjectIds = new Set(mutableItems.map((it) => it.project_id).filter(Boolean));
     const isSingleProject = targetProjectIds.size === 1;

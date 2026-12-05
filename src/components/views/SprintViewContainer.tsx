@@ -92,7 +92,7 @@ export interface SprintViewContainerProps {
   allProjects: { id: string; slug: string; name: string; settings?: ProjectSettings }[];
   handleUpdateStatus: (itemId: string, newStatus: string) => Promise<void> | void;
   handleUpdateAssignee?: (itemId: string, newAssignee: string | null) => Promise<void> | void;
-  handleUpdateItemSprint: (itemId: string, sprintName: string | null) => Promise<void> | void;
+  handleUpdateItemSprint: (itemId: string, sprintName: string | null) => Promise<boolean | void> | void;
   members?: Array<{ id: string; name: string }>;
   availableSprintDefs?: SprintDefinition[];
   onLazyLoadSprint?: (sprintIdentifier: string) => Promise<void>;
