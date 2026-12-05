@@ -330,4 +330,56 @@ describe('Systemic Flow Telemetry & Blameless Health Aggregator (TASK-TRK-BLAMEL
     expect(res.bottleneck_stage).toBe('verification');
     expect(res.in_flight_items[0].dwell_hours).toBe(4);
   });
+
+  it('maintains parity between Project Lanes and Verification & Review stage for legacy in_review items', () => {
+    const legacyProjectSettings: ProjectSettings = {
+      schema_version: '1.0',
+      wip_limit: 8,
+      hierarchy: [{ type: 'story', label: 'Story', level: 1, allowed_parents: [] }],
+      statuses: [
+        { id: 'not_started', label: 'Not Started', color: '#94a3b8', order: 1 },
+        { id: 'in_progress', label: 'In Progress', color: '#38bdf8', order: 2 },
+        { id: 'in_review', label: 'In Review', color: '#f59e0b', order: 3 },
+        { id: 'complete', label: 'Complete', color: '#22c55e', order: 4, is_completed: true },
+      ],
+      custom_fields: [],
+      sprint_metrics: {
+        in_progress_statuses: ['in_progress', 'doing', 'review', 'in_review', 'qa', 'testing'],
+      },
+    };
+
+    const payload = computeInFlightTelemetry({
+      items: [
+        makeWorkItem({
+          id: 'rev-1',
+          external_ref_id: 'TRK-REV-1',
+          project_id: 'proj-legacy',
+          status: 'in_review',
+          metadata: { story_points: 5 },
+        }),
+        makeWorkItem({
+          id: 'exec-1',
+          external_ref_id: 'TRK-EXEC-1',
+          project_id: 'proj-legacy',
+          status: 'in_progress',
+          metadata: { story_points: 3 },
+        }),
+      ],
+      projects: [
+        { id: 'proj-legacy', slug: 'legacy', name: 'Legacy', settings: legacyProjectSettings },
+      ],
+      nowMs: Date.parse('2026-11-03T12:00:00.000Z'),
+    });
+
+    const projectLaneReviewIds = payload.projects[0].items
+      .filter((it) => it.status === 'in_review')
+      .map((it) => it.id);
+    const verificationStage = payload.stages.find((s) => s.stage === 'verification');
+    const executionStage = payload.stages.find((s) => s.stage === 'execution');
+
+    expect(projectLaneReviewIds).toEqual(['rev-1']);
+    expect(verificationStage?.items.map((it) => it.id)).toEqual(['rev-1']);
+    expect(verificationStage?.total_units).toBe(5);
+    expect(executionStage?.items.map((it) => it.id)).toEqual(['exec-1']);
+  });
 });

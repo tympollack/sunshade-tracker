@@ -11,6 +11,77 @@ const VALID_LIFECYCLE_STAGES = new Set<LifecycleStage>([
   'terminal',
 ]);
 
+const VERIFICATION_STAGE_ALIASES = new Set([
+  'in_review',
+  'review',
+  'under_review',
+  'code_review',
+  'pr_review',
+  'peer_review',
+  'reviewing',
+  'ready_for_review',
+  'testing',
+  'test',
+  'in_testing',
+  'qa',
+  'qa_review',
+  'in_qa',
+  'sign_off',
+  'audit',
+  'verification',
+  'verify',
+  'inspection',
+  'inspect',
+  'approval',
+  'gate',
+]);
+
+const STAGING_STAGE_ALIASES = new Set([
+  'staged',
+  'staging',
+  'preview',
+  'canary',
+  'pre_release',
+  'ready_for_staging',
+  'ready_for_release',
+  'awaiting_release',
+]);
+
+function isVerificationAlias(rawId: string, normId: string, label?: string): boolean {
+  if (
+    VERIFICATION_STAGE_ALIASES.has(rawId) ||
+    VERIFICATION_STAGE_ALIASES.has(normId) ||
+    normId.includes('review') ||
+    normId.includes('verification') ||
+    normId.includes('inspect') ||
+    normId.includes('audit')
+  ) {
+    return true;
+  }
+  return Boolean(
+    label &&
+      /\b(review|under review|in review|code review|peer review|audit|verification|verify|inspection|sign[\s_-]?off|qa|testing)\b/i.test(
+        label
+      )
+  );
+}
+
+function isStagingAlias(rawId: string, normId: string, label?: string): boolean {
+  if (
+    STAGING_STAGE_ALIASES.has(rawId) ||
+    STAGING_STAGE_ALIASES.has(normId) ||
+    normId.includes('staging') ||
+    normId.includes('staged') ||
+    normId.includes('pre_release') ||
+    normId.includes('canary')
+  ) {
+    return true;
+  }
+  return Boolean(
+    label && /\b(staging|staged|preview|canary|pre[\s_-]?release|ready for release)\b/i.test(label)
+  );
+}
+
 /**
  * Normalizes a candidate lifecycle category string into a valid LifecycleStage,
  * or returns undefined if unrecognized.
@@ -50,14 +121,22 @@ export function resolveItemLifecycle(
   if (!targetStatusId) {
     return 'unstarted';
   }
+  const normStatusId = targetStatusId.replace(/[\s\-_]+/g, '_');
 
   const statuses: StatusDefinition[] = Array.isArray(projectSettings.statuses)
     ? projectSettings.statuses
     : [];
 
-  const matchedStatus = statuses.find(
-    (s) => s && typeof s.id === 'string' && s.id.trim().toLowerCase() === targetStatusId
-  );
+  const matchedStatus =
+    statuses.find(
+      (s) => s && typeof s.id === 'string' && s.id.trim().toLowerCase() === targetStatusId
+    ) ||
+    statuses.find(
+      (s) =>
+        s &&
+        typeof s.id === 'string' &&
+        s.id.trim().toLowerCase().replace(/[\s\-_]+/g, '_') === normStatusId
+    );
 
   if (matchedStatus) {
     const explicitCategory = parseLifecycleCategory(matchedStatus.lifecycle_category);
@@ -86,6 +165,41 @@ export function resolveItemLifecycle(
     unstartedBucket.some((s) => typeof s === 'string' && s.trim().toLowerCase() === targetStatusId)
   ) {
     return 'unstarted';
+  }
+
+  const verificationBucket =
+    projectSettings.verification_statuses ||
+    projectSettings.in_review_statuses ||
+    projectSettings.review_statuses ||
+    projectSettings.sprint_metrics?.verification_statuses ||
+    projectSettings.sprint_metrics?.in_review_statuses ||
+    projectSettings.sprint_metrics?.review_statuses;
+  if (
+    Array.isArray(verificationBucket) &&
+    verificationBucket.some(
+      (s) => typeof s === 'string' && s.trim().toLowerCase() === targetStatusId
+    )
+  ) {
+    return 'verification';
+  }
+
+  const stagingBucket =
+    projectSettings.staging_statuses || projectSettings.sprint_metrics?.staging_statuses;
+  if (
+    Array.isArray(stagingBucket) &&
+    stagingBucket.some((s) => typeof s === 'string' && s.trim().toLowerCase() === targetStatusId)
+  ) {
+    return 'staging';
+  }
+
+  // Route canonical staging and verification/review statuses (e.g. in_review, review, qa, testing)
+  // before inProgressBucket/DEFAULT_METRIC_RULES.in_progress_statuses so they appear in Verification & Review
+  // in Stage Flow whenever Project Lanes includes them as active items without explicit lifecycle_category.
+  if (isStagingAlias(targetStatusId, normStatusId, matchedStatus?.label)) {
+    return 'staging';
+  }
+  if (isVerificationAlias(targetStatusId, normStatusId, matchedStatus?.label)) {
+    return 'verification';
   }
 
   const inProgressBucket =
