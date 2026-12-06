@@ -94,6 +94,8 @@ export function useSprintTelemetry({
 
       let committedPts = 0;
       let deliveredPts = 0;
+      let projectCompletedPts: number | undefined;
+      let projectTotalPts: number | undefined;
       let remainingPts = 0;
       let addedPts = 0;
       let droppedPts = 0;
@@ -117,6 +119,15 @@ export function useSprintTelemetry({
         const sprintData = await sprintRes.json();
         committedPts = sprintData.committedPoints ?? sprintData.committed_points ?? 0;
         deliveredPts = sprintData.completedPoints ?? sprintData.completed_points ?? 0;
+        const rawProjectCompleted =
+          sprintData.projectCompletedPoints ?? sprintData.project_completed_points;
+        if (typeof rawProjectCompleted === 'number') {
+          projectCompletedPts = rawProjectCompleted;
+        }
+        const rawProjectTotal = sprintData.projectTotalPoints ?? sprintData.project_total_points;
+        if (typeof rawProjectTotal === 'number') {
+          projectTotalPts = rawProjectTotal;
+        }
         remainingPts = sprintData.remainingPoints ?? sprintData.remaining_points ?? 0;
         addedPts = sprintData.pointsAddedMidSprint ?? sprintData.churn_added_points ?? 0;
         droppedPts = sprintData.churn_dropped_points ?? sprintData.pointsDroppedMidSprint ?? 0;
@@ -199,6 +210,8 @@ export function useSprintTelemetry({
         remainingPoints: remainingPts,
         committedPoints: committedPts,
         deliveredPoints: deliveredPts,
+        ...(projectCompletedPts !== undefined ? { projectCompletedPoints: projectCompletedPts } : {}),
+        ...(projectTotalPts !== undefined ? { projectTotalPoints: projectTotalPts } : {}),
         isSubWindow,
         windowStartDate,
         windowEndDate,
@@ -217,6 +230,7 @@ export function useSprintTelemetry({
         addedPoints: isSubWindow && typeof periodAddedPoints === 'number' ? periodAddedPoints : addedPts,
         droppedPoints: isSubWindow && typeof periodDroppedPoints === 'number' ? periodDroppedPoints : droppedPts,
         finalDelivered: isSubWindow && typeof periodDeliveredPoints === 'number' ? periodDeliveredPoints : deliveredPts,
+        ...(projectCompletedPts !== undefined ? { projectCompletedPoints: projectCompletedPts } : {}),
       });
 
       // Snapshot and CFD endpoints are project-scoped; the virtual all/portfolio slug has no such data

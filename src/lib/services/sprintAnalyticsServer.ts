@@ -7,7 +7,7 @@ import {
   resolveMetricRules,
 } from './sprintAnalyticsService';
 import { SprintDefinition, WorkItem, MetricRules } from '@/types/tracker';
-import { calculateSprintLeafPoints } from '@/lib/sprint-utils';
+import { calculateSprintLeafPoints, itemBelongsToSprint } from '@/lib/sprint-utils';
 import { aggregatePortfolioTelemetry, PortfolioReport } from '@/lib/analytics/portfolio-aggregator';
 
 /**
@@ -220,7 +220,7 @@ export async function getSprintHealthReport(
   // 4. Fetch work items to populate completed_points for historical sprints missing point aggregates
   let itemsQuery: any = service
     .from('work_items')
-    .select('id, project_id, status, title, item_type, metadata, created_at, updated_at')
+    .select('id, project_id, parent_id, sprint_id, status, title, item_type, metadata, created_at, updated_at')
     .eq('tenant_id', tenant.id);
 
   if (targetProjectId) {
@@ -233,15 +233,19 @@ export async function getSprintHealthReport(
 
   const { data: allItems } = await itemsQuery;
   const itemList: WorkItem[] = allItems || [];
+  const projectScopedItems = targetProjectId
+    ? itemList.filter((it) => !it.project_id || it.project_id === targetProjectId)
+    : itemList;
 
   // Compute completed points for historical sprints if completed_points was 0
   for (const h of historicalSprints) {
     if (h.completed_points === 0) {
+      const histIds = new Set<string>([h.id, h.name].filter(Boolean));
       const sprintItems = itemList.filter(
         (it) =>
           (!targetProjectId || !it.project_id || it.project_id === targetProjectId) &&
           (!h.project_id || !it.project_id || it.project_id === h.project_id) &&
-          (it.metadata?.sprint === h.name || it.metadata?.sprint_id === h.id)
+          itemBelongsToSprint(it, histIds, h.id)
       );
       const completedItems = sprintItems.filter((it) => {
         const st = String(it.status || '').toLowerCase().trim();
@@ -254,13 +258,14 @@ export async function getSprintHealthReport(
     }
   }
 
-  // 5. Filter items for current target sprint
+  // 5. Filter items strictly to the target sprint (preventing multi-sprint / project-wide bleed)
+  const targetSprintIdentifiers = new Set<string>(
+    [targetSprint.id, targetSprint.name, sprintIdOrName].filter(Boolean)
+  );
   const targetSprintItems = itemList.filter(
     (it) =>
       (!targetProjectId || !it.project_id || it.project_id === targetProjectId) &&
-      (it.metadata?.sprint === targetSprint.name ||
-        it.metadata?.sprint_id === targetSprint.id ||
-        it.metadata?.sprint === sprintIdOrName)
+      itemBelongsToSprint(it, targetSprintIdentifiers, targetSprint.id)
   );
 
   const targetProj = projectList.find(
@@ -297,6 +302,7 @@ export async function getSprintHealthReport(
     sprint: targetSprint,
     historicalSprints,
     items: targetSprintItems,
+    projectScopeItems: targetProjectId ? projectScopedItems : undefined,
     events: sprintEvents,
     startDate: options?.startDate,
     endDate: options?.endDate,
