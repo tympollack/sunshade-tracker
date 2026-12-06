@@ -346,9 +346,17 @@ export function SprintAnalyticsContent({ tenantSlug }: { tenantSlug: string }) {
                 </span>
               </div>
               <p className="text-xs text-slate-400 mt-1">
-                <span className="text-white font-bold">{report?.completedPoints ?? 0}</span> done /{' '}
+                <span className="text-white font-bold">{report?.completedPoints ?? 0}</span> sprint done /{' '}
                 <span className="text-slate-400">{report?.committedPoints ?? 0}</span> committed pts
               </p>
+              {typeof report?.projectCompletedPoints === 'number' && (
+                <p
+                  data-testid="dashboard-project-completed-total"
+                  className="text-[11px] text-slate-500 font-mono mt-1"
+                >
+                  Project total (all sprints): {report.projectCompletedPoints} pts
+                </p>
+              )}
             </div>
 
             <div className="pt-4 border-t border-slate-800/60 mt-4 flex items-center justify-between">

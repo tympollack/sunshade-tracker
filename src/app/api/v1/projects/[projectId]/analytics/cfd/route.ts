@@ -1,7 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/lib/db';
 import { authenticate } from '@/lib/auth-guard';
-import { generateCfdSeries } from '@/lib/analytics/flow-diagnostics';
+import {
+  generateCfdSeries,
+  resolveSprintMembershipMode,
+} from '@/lib/analytics/flow-diagnostics';
+import { fetchAllRows } from '@/lib/services/postgrest-pagination';
+import { resolveProjectSprint } from '@/lib/services/sprintResolutionServer';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_CFD_DAYS = 120;
@@ -51,8 +56,18 @@ export async function GET(
       );
     }
 
-    // 3. Resolve and validate bounded date range
+    // 3. Resolve and validate bounded date range and optional sprint context
     const { searchParams } = new URL(req.url);
+    const sprintParam = (
+      searchParams.get('sprint_id') ||
+      searchParams.get('sprint_name') ||
+      searchParams.get('sprint') ||
+      ''
+    ).trim();
+    const rawScope = (searchParams.get('scope') || '').trim().toLowerCase();
+    const effectiveScope: 'sprint' | 'project' =
+      sprintParam && rawScope !== 'project' ? 'sprint' : 'project';
+
     const now = new Date();
     const defaultStart = new Date(now.getTime() - 14 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
     const defaultEnd = now.toISOString().split('T')[0];
@@ -80,12 +95,20 @@ export async function GET(
       );
     }
 
-    // 4. Fetch project items and scope events
-    const { data: items, error: itemsErr } = await supabaseAdmin
+    // 4. Fetch all project items with stable pagination (PostgREST caps individual reads at 1000 rows)
+    let itemsQuery: any = supabaseAdmin
       .from('work_items')
-      .select('id, title, status, item_type, metadata, created_at, updated_at')
-      .eq('project_id', project.id)
-      .is('deleted_at', null);
+      .select('id, title, status, item_type, sprint_id, parent_id, metadata, created_at, updated_at')
+      .eq('project_id', project.id);
+
+    if (typeof itemsQuery?.is === 'function') {
+      itemsQuery = itemsQuery.is('deleted_at', null);
+    }
+    if (typeof itemsQuery?.order === 'function') {
+      itemsQuery = itemsQuery.order('id', { ascending: true });
+    }
+
+    const { data: items, error: itemsErr } = await fetchAllRows(itemsQuery);
 
     if (itemsErr) {
       return NextResponse.json(
@@ -94,16 +117,38 @@ export async function GET(
       );
     }
 
+    // 4b. Resolve legacy settings IDs through their sprint name before canonical relational lookup
+    const sprintIdentifiers = new Set<string>();
+    let resolvedSprintId: string | null = sprintParam || null;
+    if (sprintParam) {
+      const resolution = await resolveProjectSprint({
+        service: supabaseAdmin,
+        tenantId: authCtx.tenant.id,
+        projectId: project.id,
+        projectSettings: project.settings,
+        sprintIdOrName: sprintParam,
+      });
+      for (const identifier of resolution.identifiers) {
+        sprintIdentifiers.add(identifier);
+      }
+      resolvedSprintId = resolution.resolvedSprintId || resolvedSprintId;
+    }
+
     let events: any[] = [];
     try {
-      const historyStart = new Date(startMs - MAX_CFD_DAYS * 24 * 60 * 60 * 1000).toISOString();
-
-      const { data: evData, error: evErr } = await supabaseAdmin
+      let eventsQuery: any = supabaseAdmin
         .from('sprint_events')
         .select('*')
-        .eq('project_id', project.id)
-        .gte('occurred_at', historyStart)
-        .order('occurred_at', { ascending: true });
+        .eq('project_id', project.id);
+
+      if (typeof eventsQuery?.order === 'function') {
+        eventsQuery = eventsQuery.order('occurred_at', { ascending: true });
+        if (typeof eventsQuery?.order === 'function') {
+          eventsQuery = eventsQuery.order('id', { ascending: true });
+        }
+      }
+
+      const { data: evData, error: evErr } = await fetchAllRows(eventsQuery);
 
       if (evErr) {
         return NextResponse.json(
@@ -115,18 +160,39 @@ export async function GET(
         events = evData;
       }
     } catch {
-      // sprint_events table fallback
+      // sprint_events table fallback for legacy mock/local environments without the table
     }
 
-    // 5. Generate daily CFD series
-    const cfdSeries = generateCfdSeries(items || [], events, startDate, endDate, project.settings);
+    // 5. Generate daily CFD series. Sprint scope reconstructs membership per day from
+    // recorded scope events instead of applying today's assignment backwards through history.
+    const projectSeries = generateCfdSeries(items || [], events, startDate, endDate, project.settings);
+    const sprintMembershipMode = sprintParam
+      ? resolveSprintMembershipMode(items || [], events, sprintIdentifiers)
+      : null;
+    const sprintSeries = sprintParam
+      ? generateCfdSeries(items || [], events, startDate, endDate, project.settings, {
+          sprintMembership: {
+            identifiers: sprintIdentifiers,
+            primarySprintId: resolvedSprintId,
+          },
+        })
+      : projectSeries;
 
     return NextResponse.json({
       project_id: project.id,
       project_slug: project.slug,
+      sprint_id: resolvedSprintId,
+      scope: effectiveScope,
       start_date: startDate,
       end_date: endDate,
-      series: cfdSeries,
+      series: effectiveScope === 'sprint' ? sprintSeries : projectSeries,
+      ...(sprintParam
+        ? {
+            sprint_series: sprintSeries,
+            project_series: projectSeries,
+            sprint_membership_mode: sprintMembershipMode,
+          }
+        : {}),
     });
   } catch (err: any) {
     return NextResponse.json(

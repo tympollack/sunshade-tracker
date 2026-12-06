@@ -4,7 +4,7 @@ import { useState, useEffect, useCallback, useMemo } from 'react';
 import { KpiMetrics } from '@/components/analytics/KpiMetricCards';
 import { BurndownDataPoint } from '@/components/analytics/BurndownChart';
 import { ScopeChurnData } from '@/components/analytics/ScopeChurnWaterfall';
-import { CfdDataPoint } from '@/lib/analytics/flow-diagnostics';
+import type { CfdDataPoint, CfdSprintMembershipMode } from '@/lib/analytics/flow-diagnostics';
 import { MonteCarloSimulationResult, runMonteCarloSimulation } from '@/lib/analytics/monte-carlo';
 import { ProjectTelemetry, PortfolioFailedProject, alignFilteredHistoricalVelocities } from '@/lib/analytics/portfolio-aggregator';
 import { calculateRollingVelocity, calculateSayDoRatio, calculateSprintVolatility } from '@/lib/analytics/velocity-forecaster';
@@ -30,6 +30,8 @@ export interface UseSprintTelemetryResult {
   burndownData: BurndownDataPoint[];
   churnData: ScopeChurnData;
   cfdData: CfdDataPoint[];
+  cfdProjectData: CfdDataPoint[];
+  cfdMembershipMode: CfdSprintMembershipMode | null;
   monteCarlo: MonteCarloSimulationResult | null;
   simulationVelocities: number[];
   forecastStartDate: string;
@@ -72,6 +74,8 @@ export function useSprintTelemetry({
     finalDelivered: 0,
   });
   const [cfdData, setCfdData] = useState<CfdDataPoint[]>([]);
+  const [cfdProjectData, setCfdProjectData] = useState<CfdDataPoint[]>([]);
+  const [cfdMembershipMode, setCfdMembershipMode] = useState<CfdSprintMembershipMode | null>(null);
   const [isCfdLoading, setIsCfdLoading] = useState(false);
   const [cfdError, setCfdError] = useState<string | null>(null);
   const [monteCarlo, setMonteCarlo] = useState<MonteCarloSimulationResult | null>(null);
@@ -94,6 +98,8 @@ export function useSprintTelemetry({
 
       let committedPts = 0;
       let deliveredPts = 0;
+      let projectCompletedPts: number | undefined;
+      let projectTotalPts: number | undefined;
       let remainingPts = 0;
       let addedPts = 0;
       let droppedPts = 0;
@@ -117,6 +123,15 @@ export function useSprintTelemetry({
         const sprintData = await sprintRes.json();
         committedPts = sprintData.committedPoints ?? sprintData.committed_points ?? 0;
         deliveredPts = sprintData.completedPoints ?? sprintData.completed_points ?? 0;
+        const rawProjectCompleted =
+          sprintData.projectCompletedPoints ?? sprintData.project_completed_points;
+        if (typeof rawProjectCompleted === 'number') {
+          projectCompletedPts = rawProjectCompleted;
+        }
+        const rawProjectTotal = sprintData.projectTotalPoints ?? sprintData.project_total_points;
+        if (typeof rawProjectTotal === 'number') {
+          projectTotalPts = rawProjectTotal;
+        }
         remainingPts = sprintData.remainingPoints ?? sprintData.remaining_points ?? 0;
         addedPts = sprintData.pointsAddedMidSprint ?? sprintData.churn_added_points ?? 0;
         droppedPts = sprintData.churn_dropped_points ?? sprintData.pointsDroppedMidSprint ?? 0;
@@ -199,6 +214,8 @@ export function useSprintTelemetry({
         remainingPoints: remainingPts,
         committedPoints: committedPts,
         deliveredPoints: deliveredPts,
+        ...(projectCompletedPts !== undefined ? { projectCompletedPoints: projectCompletedPts } : {}),
+        ...(projectTotalPts !== undefined ? { projectTotalPoints: projectTotalPts } : {}),
         isSubWindow,
         windowStartDate,
         windowEndDate,
@@ -217,6 +234,7 @@ export function useSprintTelemetry({
         addedPoints: isSubWindow && typeof periodAddedPoints === 'number' ? periodAddedPoints : addedPts,
         droppedPoints: isSubWindow && typeof periodDroppedPoints === 'number' ? periodDroppedPoints : droppedPts,
         finalDelivered: isSubWindow && typeof periodDeliveredPoints === 'number' ? periodDeliveredPoints : deliveredPts,
+        ...(projectCompletedPts !== undefined ? { projectCompletedPoints: projectCompletedPts } : {}),
       });
 
       // Snapshot and CFD endpoints are project-scoped; the virtual all/portfolio slug has no such data
@@ -248,17 +266,22 @@ export function useSprintTelemetry({
         setBurndownData([]);
       }
 
-      // 3. Fetch CFD series
+      // 3. Fetch CFD series (scoped to selected sprint by default, preserving project-wide series)
       setIsCfdLoading(true);
       setCfdError(null);
       try {
+        const cfdSprintParam = selectedSprintId
+          ? `&sprint_id=${encodeURIComponent(selectedSprintId)}`
+          : '';
         const cfdRes = isPortfolioView
           ? null
           : await fetch(
-              `/api/v1/projects/${encodeURIComponent(projectSlug)}/analytics/cfd?startDate=${encodeURIComponent(startDate)}&endDate=${encodeURIComponent(endDate)}&tenant_slug=${encodeURIComponent(tenantSlug)}`
+              `/api/v1/projects/${encodeURIComponent(projectSlug)}/analytics/cfd?startDate=${encodeURIComponent(startDate)}&endDate=${encodeURIComponent(endDate)}&tenant_slug=${encodeURIComponent(tenantSlug)}${cfdSprintParam}`
             );
         if (!cfdRes) {
           setCfdData([]);
+          setCfdProjectData([]);
+          setCfdMembershipMode(null);
         } else if (cfdRes.ok) {
           const cfdJson = await cfdRes.json();
           if (Array.isArray(cfdJson.series)) {
@@ -266,6 +289,17 @@ export function useSprintTelemetry({
           } else {
             setCfdData([]);
           }
+          if (Array.isArray(cfdJson.project_series)) {
+            setCfdProjectData(cfdJson.project_series);
+          } else {
+            setCfdProjectData([]);
+          }
+          setCfdMembershipMode(
+            cfdJson.sprint_membership_mode === 'event_reconstructed' ||
+              cfdJson.sprint_membership_mode === 'current_membership'
+              ? cfdJson.sprint_membership_mode
+              : null
+          );
         } else {
           const errData = await cfdRes.json().catch(() => ({}));
           setCfdError(errData.error || `Failed to fetch CFD telemetry (${cfdRes.status})`);
@@ -325,6 +359,8 @@ export function useSprintTelemetry({
     burndownData,
     churnData,
     cfdData,
+    cfdProjectData,
+    cfdMembershipMode,
     monteCarlo,
     simulationVelocities,
     forecastStartDate,

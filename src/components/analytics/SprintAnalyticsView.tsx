@@ -6,7 +6,7 @@ import { BurndownChart, BurndownDataPoint } from './BurndownChart';
 import { ScopeChurnWaterfall, ScopeChurnData } from './ScopeChurnWaterfall';
 import { CumulativeFlowChart } from './CumulativeFlowChart';
 import { MonteCarloSimulator } from './MonteCarloSimulator';
-import { CfdDataPoint } from '@/lib/analytics/flow-diagnostics';
+import type { CfdDataPoint, CfdSprintMembershipMode } from '@/lib/analytics/flow-diagnostics';
 import { MonteCarloSimulationResult, runMonteCarloSimulation } from '@/lib/analytics/monte-carlo';
 import { AnalyticsDashboardSkeleton } from './AnalyticsDashboardSkeleton';
 import { PortfolioHealthMatrix } from './PortfolioHealthMatrix';
@@ -33,6 +33,8 @@ export interface SprintAnalyticsViewProps {
   burndownData?: BurndownDataPoint[];
   churnData?: ScopeChurnData;
   cfdData?: CfdDataPoint[];
+  cfdProjectData?: CfdDataPoint[];
+  cfdMembershipMode?: CfdSprintMembershipMode | null;
   monteCarlo?: MonteCarloSimulationResult | null;
   projectSlug: string;
   tenantSlug?: string;
@@ -60,6 +62,8 @@ function SprintAnalyticsViewContent({
   burndownData = [],
   churnData,
   cfdData = [],
+  cfdProjectData = [],
+  cfdMembershipMode = null,
   monteCarlo = null,
   projectSlug,
   tenantSlug,
@@ -287,6 +291,9 @@ function SprintAnalyticsViewContent({
         <section className="w-full">
           <CumulativeFlowChart
             data={cfdData}
+            projectData={cfdProjectData}
+            sprintMembershipMode={cfdMembershipMode}
+            sprintName={selectedSprintId}
             isLoading={isCfdLoading && (!cfdData || cfdData.length === 0)}
             isValidating={isValidating || isRefreshing || isCfdLoading}
             error={cfdError}
@@ -322,6 +329,8 @@ export function SprintAnalyticsView({
   burndownData = [],
   churnData,
   cfdData = [],
+  cfdProjectData = [],
+  cfdMembershipMode = null,
   monteCarlo = null,
   projectSlug,
   tenantSlug,
@@ -354,6 +363,8 @@ export function SprintAnalyticsView({
         burndownData={burndownData}
         churnData={churnData}
         cfdData={cfdData}
+        cfdProjectData={cfdProjectData}
+        cfdMembershipMode={cfdMembershipMode}
         monteCarlo={monteCarlo}
         projectSlug={projectSlug}
         tenantSlug={tenantSlug}
