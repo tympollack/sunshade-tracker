@@ -30,6 +30,7 @@ export interface UseSprintTelemetryResult {
   burndownData: BurndownDataPoint[];
   churnData: ScopeChurnData;
   cfdData: CfdDataPoint[];
+  cfdProjectData: CfdDataPoint[];
   monteCarlo: MonteCarloSimulationResult | null;
   simulationVelocities: number[];
   forecastStartDate: string;
@@ -72,6 +73,7 @@ export function useSprintTelemetry({
     finalDelivered: 0,
   });
   const [cfdData, setCfdData] = useState<CfdDataPoint[]>([]);
+  const [cfdProjectData, setCfdProjectData] = useState<CfdDataPoint[]>([]);
   const [isCfdLoading, setIsCfdLoading] = useState(false);
   const [cfdError, setCfdError] = useState<string | null>(null);
   const [monteCarlo, setMonteCarlo] = useState<MonteCarloSimulationResult | null>(null);
@@ -262,23 +264,32 @@ export function useSprintTelemetry({
         setBurndownData([]);
       }
 
-      // 3. Fetch CFD series
+      // 3. Fetch CFD series (scoped to selected sprint by default, preserving project-wide series)
       setIsCfdLoading(true);
       setCfdError(null);
       try {
+        const cfdSprintParam = selectedSprintId
+          ? `&sprint_id=${encodeURIComponent(selectedSprintId)}`
+          : '';
         const cfdRes = isPortfolioView
           ? null
           : await fetch(
-              `/api/v1/projects/${encodeURIComponent(projectSlug)}/analytics/cfd?startDate=${encodeURIComponent(startDate)}&endDate=${encodeURIComponent(endDate)}&tenant_slug=${encodeURIComponent(tenantSlug)}`
+              `/api/v1/projects/${encodeURIComponent(projectSlug)}/analytics/cfd?startDate=${encodeURIComponent(startDate)}&endDate=${encodeURIComponent(endDate)}&tenant_slug=${encodeURIComponent(tenantSlug)}${cfdSprintParam}`
             );
         if (!cfdRes) {
           setCfdData([]);
+          setCfdProjectData([]);
         } else if (cfdRes.ok) {
           const cfdJson = await cfdRes.json();
           if (Array.isArray(cfdJson.series)) {
             setCfdData(cfdJson.series);
           } else {
             setCfdData([]);
+          }
+          if (Array.isArray(cfdJson.project_series)) {
+            setCfdProjectData(cfdJson.project_series);
+          } else {
+            setCfdProjectData([]);
           }
         } else {
           const errData = await cfdRes.json().catch(() => ({}));
@@ -339,6 +350,7 @@ export function useSprintTelemetry({
     burndownData,
     churnData,
     cfdData,
+    cfdProjectData,
     monteCarlo,
     simulationVelocities,
     forecastStartDate,

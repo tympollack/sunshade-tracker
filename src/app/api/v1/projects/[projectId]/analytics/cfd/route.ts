@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/lib/db';
 import { authenticate } from '@/lib/auth-guard';
 import { generateCfdSeries } from '@/lib/analytics/flow-diagnostics';
+import { itemBelongsToSprint } from '@/lib/sprint-utils';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_CFD_DAYS = 120;
@@ -51,8 +52,18 @@ export async function GET(
       );
     }
 
-    // 3. Resolve and validate bounded date range
+    // 3. Resolve and validate bounded date range and optional sprint context
     const { searchParams } = new URL(req.url);
+    const sprintParam = (
+      searchParams.get('sprint_id') ||
+      searchParams.get('sprint_name') ||
+      searchParams.get('sprint') ||
+      ''
+    ).trim();
+    const rawScope = (searchParams.get('scope') || '').trim().toLowerCase();
+    const effectiveScope: 'sprint' | 'project' =
+      sprintParam && rawScope !== 'project' ? 'sprint' : 'project';
+
     const now = new Date();
     const defaultStart = new Date(now.getTime() - 14 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
     const defaultEnd = now.toISOString().split('T')[0];
@@ -83,7 +94,7 @@ export async function GET(
     // 4. Fetch project items and scope events
     const { data: items, error: itemsErr } = await supabaseAdmin
       .from('work_items')
-      .select('id, title, status, item_type, metadata, created_at, updated_at')
+      .select('id, title, status, item_type, sprint_id, parent_id, metadata, created_at, updated_at')
       .eq('project_id', project.id)
       .is('deleted_at', null);
 
@@ -92,6 +103,61 @@ export async function GET(
         { error: `Failed to fetch project work items: ${itemsErr.message}` },
         { status: 500 }
       );
+    }
+
+    // 4b. Resolve sprint identifiers (relational sprint + project settings) when sprint context is specified
+    const sprintIdentifiers = new Set<string>();
+    let resolvedSprintId: string | null = sprintParam || null;
+    if (sprintParam) {
+      sprintIdentifiers.add(sprintParam);
+      try {
+        let sprintLookup: any = supabaseAdmin
+          .from('sprints')
+          .select('id, name');
+        if (typeof sprintLookup?.eq === 'function') {
+          sprintLookup = sprintLookup.eq('tenant_id', authCtx.tenant.id);
+          if (typeof sprintLookup?.or === 'function') {
+            sprintLookup = sprintLookup.or(`project_id.eq.${project.id},project_id.is.null`);
+          } else {
+            sprintLookup = sprintLookup.eq('project_id', project.id);
+          }
+          if (UUID_REGEX.test(sprintParam)) {
+            sprintLookup = sprintLookup.eq('id', sprintParam);
+          } else {
+            sprintLookup = sprintLookup.eq('name', sprintParam);
+          }
+          const { data: sprintRows } = await sprintLookup;
+          if (Array.isArray(sprintRows) && sprintRows.length > 0) {
+            for (const row of sprintRows) {
+              if (row?.id) {
+                sprintIdentifiers.add(row.id);
+                if (resolvedSprintId === sprintParam || row.id === sprintParam) {
+                  resolvedSprintId = row.id;
+                }
+              }
+              if (row?.name) sprintIdentifiers.add(row.name);
+            }
+          }
+        }
+      } catch {
+        // Fallback safely when sprints table is omitted in mock environments
+      }
+
+      const settingSprints = (project as any)?.settings?.sprint_settings?.sprints || [];
+      if (Array.isArray(settingSprints)) {
+        for (const s of settingSprints) {
+          if (
+            s &&
+            (sprintIdentifiers.has(s.id) ||
+              sprintIdentifiers.has(s.name) ||
+              s.id === sprintParam ||
+              s.name === sprintParam)
+          ) {
+            if (s.id) sprintIdentifiers.add(s.id);
+            if (s.name) sprintIdentifiers.add(s.name);
+          }
+        }
+      }
     }
 
     let events: any[] = [];
@@ -118,15 +184,31 @@ export async function GET(
       // sprint_events table fallback
     }
 
-    // 5. Generate daily CFD series
-    const cfdSeries = generateCfdSeries(items || [], events, startDate, endDate, project.settings);
+    // 5. Generate daily CFD series (project-wide and strictly sprint-scoped when sprint_id provided)
+    const projectSeries = generateCfdSeries(items || [], events, startDate, endDate, project.settings);
+    const sprintScopedItems = sprintParam
+      ? (items || []).filter((it: any) =>
+          itemBelongsToSprint(it, sprintIdentifiers, resolvedSprintId)
+        )
+      : items || [];
+    const sprintSeries = sprintParam
+      ? generateCfdSeries(sprintScopedItems, events, startDate, endDate, project.settings)
+      : projectSeries;
 
     return NextResponse.json({
       project_id: project.id,
       project_slug: project.slug,
+      sprint_id: resolvedSprintId,
+      scope: effectiveScope,
       start_date: startDate,
       end_date: endDate,
-      series: cfdSeries,
+      series: effectiveScope === 'sprint' ? sprintSeries : projectSeries,
+      ...(sprintParam
+        ? {
+            sprint_series: sprintSeries,
+            project_series: projectSeries,
+          }
+        : {}),
     });
   } catch (err: any) {
     return NextResponse.json(
