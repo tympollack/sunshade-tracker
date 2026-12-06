@@ -119,8 +119,24 @@ export async function GET(
     }
 
     let startDate = rawStartDateParam || (sprintParam && resolvedSprintStart ? resolvedSprintStart : defaultStart);
-    if (!rawStartDateParam && startDate > endDate) {
-      startDate = endDate;
+    const isUpcomingSprintEmptyWindow =
+      Boolean(sprintParam) &&
+      startDate > endDate &&
+      (!rawStartDateParam || capToTodayParam);
+
+    if (isUpcomingSprintEmptyWindow) {
+      return NextResponse.json({
+        project_id: project.id,
+        project_slug: project.slug,
+        sprint_id: resolvedSprintId,
+        scope: effectiveScope,
+        start_date: startDate,
+        end_date: endDate,
+        series: [],
+        sprint_series: [],
+        project_series: [],
+        sprint_membership_mode: null,
+      });
     }
 
     const startMs = new Date(`${startDate}T00:00:00.000Z`).getTime();

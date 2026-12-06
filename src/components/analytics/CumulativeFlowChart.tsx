@@ -56,22 +56,33 @@ export function clampSeriesToHorizon<T extends { date: string }>(
 
   if (timeWindow === 'Full Sprint') {
     if (capAtSprintEnd && (sprintStartISO || sprintEndISO)) {
-      const withinSprint = data.filter((d) => {
+      return data.filter((d) => {
         if (!d.date) return true;
         const dateKey = d.date.slice(0, 10);
         if (sprintStartISO && dateKey < sprintStartISO) return false;
         if (sprintEndISO && dateKey > sprintEndISO) return false;
         return true;
       });
-      return withinSprint.length > 0 ? withinSprint : data;
     }
     return data;
   }
 
-  const clampedToDate = data.filter((d) => !d.date || d.date.slice(0, 10) <= horizonEndISO);
-  const effectiveSeries = clampedToDate.length > 0 ? clampedToDate : data;
+  const clampedToDate = data.filter((d) => {
+    if (!d.date) return true;
+    const dateKey = d.date.slice(0, 10);
+    if (dateKey > horizonEndISO) return false;
+    if (capAtSprintEnd && sprintStartISO && dateKey < sprintStartISO) return false;
+    return true;
+  });
 
   if (timeWindow === '14D' || timeWindow === '30D') {
+    const effectiveSeries =
+      clampedToDate.length > 0
+        ? clampedToDate
+        : capAtSprintEnd && (sprintStartISO || sprintEndISO)
+        ? []
+        : data;
+    if (effectiveSeries.length === 0) return [];
     const windowDays = timeWindow === '14D' ? 14 : 30;
     const lastDateStr = effectiveSeries[effectiveSeries.length - 1]?.date;
     if (lastDateStr && /^\d{4}-\d{2}-\d{2}/.test(lastDateStr)) {
@@ -91,15 +102,7 @@ export function clampSeriesToHorizon<T extends { date: string }>(
     return effectiveSeries.slice(-windowDays);
   }
 
-  if (capAtSprintEnd && sprintStartISO) {
-    const withinSprintToDate = effectiveSeries.filter(
-      (d) => !d.date || d.date.slice(0, 10) >= sprintStartISO
-    );
-    if (withinSprintToDate.length > 0) {
-      return withinSprintToDate;
-    }
-  }
-  return effectiveSeries;
+  return clampedToDate;
 }
 
 interface StatusLayer {
@@ -375,7 +378,8 @@ export function CumulativeFlowChart({
     );
   }
 
-  if (!displayData || displayData.length === 0) {
+  const hasRawOrProjectData = Boolean((data && data.length > 0) || hasProjectScopeSeries);
+  if ((!displayData || displayData.length === 0) && !hasRawOrProjectData) {
     return (
       <div
         data-testid="cfd-empty-state"
@@ -623,7 +627,7 @@ export function CumulativeFlowChart({
                   setTimeWindow(preset);
                   zoom.resetZoom();
                   setHoveredIndex(null);
-                  if ((preset === 'Full Sprint' || preset === 'Sprint to Date') && sprintStartDate && sprintEndDate) {
+                  if ((preset === 'Full Sprint' || (preset === 'Sprint to Date' && capAtSprintEnd)) && sprintStartDate && sprintEndDate) {
                     const spStart = sprintStartDate.slice(0, 10);
                     const spEnd = sprintEndDate.slice(0, 10);
                     const todayISO = (today || new Date().toISOString()).slice(0, 10);
@@ -681,6 +685,19 @@ export function CumulativeFlowChart({
 
       {/* SVG Canvas */}
       <div className="relative flex-1 w-full overflow-hidden">
+        {!hasData ? (
+          <div
+            data-testid="cfd-empty-state"
+            className="h-full flex flex-col items-center justify-center text-center"
+          >
+            <AreaChart className="w-10 h-10 text-slate-600 mb-3" />
+            <h3 className="text-sm font-semibold text-slate-300">No Flow Telemetry Available</h3>
+            <p className="text-xs text-slate-500 mt-1 max-w-sm">
+              No sprint-attributed flow data falls inside the active date window. Adjust the preset or switch to All Sprints.
+            </p>
+          </div>
+        ) : (
+        <>
         <svg
           viewBox={`0 0 ${svgWidth} ${svgHeight}`}
           className="w-full h-full select-none"
@@ -940,6 +957,8 @@ export function CumulativeFlowChart({
               </div>
             </div>
           </div>
+        )}
+        </>
         )}
       </div>
     </div>

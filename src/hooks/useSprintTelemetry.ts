@@ -266,55 +266,82 @@ export function useSprintTelemetry({
         setBurndownData([]);
       }
 
-      // 3. Fetch CFD series (scoped to selected sprint by default, preserving project-wide series)
+      // 3. Fetch CFD series (scoped to selected sprint by default, preserving project-wide series).
+      // When a sprint or custom range spans more than the server's 120-day limit, fetch contiguous
+      // <=120-day chunks so Full Sprint retains its full runway without silent truncation.
       setIsCfdLoading(true);
       setCfdError(null);
       try {
         const cfdSprintParam = selectedSprintId
           ? `&sprint_id=${encodeURIComponent(selectedSprintId)}`
           : '';
-        // When a sprint window extends past 120 days into the future, cap the initial CFD fetch at today
-        // so Sprint-to-Date renders cleanly without exceeding the server's 120-day window limit.
+        const MAX_CFD_CHUNK_DAYS = 120;
+        const DAY_MS = 24 * 60 * 60 * 1000;
         const startMs = new Date(`${startDate}T00:00:00.000Z`).getTime();
-        const endMs = new Date(`${endDate}T23:59:59.999Z`).getTime();
-        const requestedDays =
-          !isNaN(startMs) && !isNaN(endMs)
-            ? Math.ceil((endMs - startMs) / (1000 * 60 * 60 * 24))
+        const endMs = new Date(`${endDate}T00:00:00.000Z`).getTime();
+        const totalDays =
+          !isNaN(startMs) && !isNaN(endMs) && endMs >= startMs
+            ? Math.floor((endMs - startMs) / DAY_MS) + 1
             : 0;
-        const cfdEndDate =
-          requestedDays > 120 && endDate > forecastStartDate && startDate <= forecastStartDate
-            ? forecastStartDate
-            : endDate;
-        const cfdRes = isPortfolioView
-          ? null
-          : await fetch(
-              `/api/v1/projects/${encodeURIComponent(projectSlug)}/analytics/cfd?startDate=${encodeURIComponent(startDate)}&endDate=${encodeURIComponent(cfdEndDate)}&tenant_slug=${encodeURIComponent(tenantSlug)}${cfdSprintParam}`
-            );
-        if (!cfdRes) {
+
+        const dateChunks: Array<{ start: string; end: string }> = [];
+        if (totalDays > MAX_CFD_CHUNK_DAYS && totalDays <= MAX_CFD_CHUNK_DAYS * 4) {
+          let cursorMs = startMs;
+          while (cursorMs <= endMs) {
+            const chunkEndMs = Math.min(endMs, cursorMs + (MAX_CFD_CHUNK_DAYS - 1) * DAY_MS);
+            dateChunks.push({
+              start: new Date(cursorMs).toISOString().slice(0, 10),
+              end: new Date(chunkEndMs).toISOString().slice(0, 10),
+            });
+            cursorMs = chunkEndMs + DAY_MS;
+          }
+        } else {
+          dateChunks.push({ start: startDate, end: endDate });
+        }
+
+        if (isPortfolioView) {
           setCfdData([]);
           setCfdProjectData([]);
           setCfdMembershipMode(null);
-        } else if (cfdRes.ok) {
-          const cfdJson = await cfdRes.json();
-          if (Array.isArray(cfdJson.series)) {
-            setCfdData(cfdJson.series);
-          } else {
-            setCfdData([]);
-          }
-          if (Array.isArray(cfdJson.project_series)) {
-            setCfdProjectData(cfdJson.project_series);
-          } else {
-            setCfdProjectData([]);
-          }
-          setCfdMembershipMode(
-            cfdJson.sprint_membership_mode === 'event_reconstructed' ||
-              cfdJson.sprint_membership_mode === 'current_membership'
-              ? cfdJson.sprint_membership_mode
-              : null
-          );
         } else {
-          const errData = await cfdRes.json().catch(() => ({}));
-          setCfdError(errData.error || `Failed to fetch CFD telemetry (${cfdRes.status})`);
+          const chunkResponses = await Promise.all(
+            dateChunks.map((chunk) =>
+              fetch(
+                `/api/v1/projects/${encodeURIComponent(projectSlug)}/analytics/cfd?startDate=${encodeURIComponent(chunk.start)}&endDate=${encodeURIComponent(chunk.end)}&tenant_slug=${encodeURIComponent(tenantSlug)}${cfdSprintParam}`
+              )
+            )
+          );
+
+          const failedRes = chunkResponses.find((r) => !r.ok);
+          if (failedRes) {
+            const errData = await failedRes.json().catch(() => ({}));
+            setCfdError(errData.error || `Failed to fetch CFD telemetry (${failedRes.status})`);
+          } else {
+            const chunkPayloads = await Promise.all(chunkResponses.map((r) => r.json()));
+            const mergedSeries: CfdDataPoint[] = [];
+            const mergedProjectSeries: CfdDataPoint[] = [];
+            let detectedMode: 'event_reconstructed' | 'current_membership' | null = null;
+
+            for (const cfdJson of chunkPayloads) {
+              if (Array.isArray(cfdJson.series)) {
+                mergedSeries.push(...cfdJson.series);
+              }
+              if (Array.isArray(cfdJson.project_series)) {
+                mergedProjectSeries.push(...cfdJson.project_series);
+              }
+              if (
+                !detectedMode &&
+                (cfdJson.sprint_membership_mode === 'event_reconstructed' ||
+                  cfdJson.sprint_membership_mode === 'current_membership')
+              ) {
+                detectedMode = cfdJson.sprint_membership_mode;
+              }
+            }
+
+            setCfdData(mergedSeries);
+            setCfdProjectData(mergedProjectSeries);
+            setCfdMembershipMode(detectedMode);
+          }
         }
       } catch (err: any) {
         setCfdError(err.message || 'Network error fetching CFD telemetry');
