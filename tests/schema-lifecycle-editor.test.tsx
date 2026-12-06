@@ -32,7 +32,8 @@ describe('StatusTaxonomyEditor & Lifecycle Configurator (TASK-TRK-SCHEMA-LIFECYC
     expect(wipInput.value).toBe('8');
 
     const draftingSelect = screen.getByTestId('lifecycle-select-drafting') as HTMLSelectElement;
-    expect(draftingSelect.value).toBe('unstarted');
+    // Matches resolveItemLifecycle's positional fallback used by Stage Flow
+    expect(draftingSelect.value).toBe('execution');
 
     const publishedSelect = screen.getByTestId('lifecycle-select-published') as HTMLSelectElement;
     expect(publishedSelect.value).toBe('terminal');
@@ -121,5 +122,28 @@ describe('StatusTaxonomyEditor & Lifecycle Configurator (TASK-TRK-SCHEMA-LIFECYC
         BASE_SETTINGS
       )
     ).toBe('terminal');
+  });
+
+  it('preselects the same stage the live resolver uses so an Execution override can be persisted', () => {
+    const onChange = vi.fn();
+    const legacySettings: ProjectSettings = {
+      ...BASE_SETTINGS,
+      statuses: [
+        { id: 'not_started', label: 'Not Started', color: '#94a3b8', order: 1 },
+        { id: 'in_progress', label: 'In Progress', color: '#38bdf8', order: 2 },
+        { id: 'in_review', label: 'In Review', color: '#f59e0b', order: 3 },
+        { id: 'complete', label: 'Complete', color: '#22c55e', order: 4, is_completed: true },
+      ],
+      sprint_metrics: { in_progress_statuses: ['in_progress', 'in_review'] },
+    };
+
+    render(<StatusTaxonomyEditor settings={legacySettings} onChange={onChange} />);
+
+    const reviewSelect = screen.getByTestId('lifecycle-select-in_review') as HTMLSelectElement;
+    expect(reviewSelect.value).toBe('verification');
+
+    fireEvent.change(reviewSelect, { target: { value: 'execution' } });
+    const updated = onChange.mock.calls[0][0] as ProjectSettings;
+    expect(updated.statuses.find((s) => s.id === 'in_review')?.lifecycle_category).toBe('execution');
   });
 });

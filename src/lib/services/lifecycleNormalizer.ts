@@ -192,6 +192,26 @@ export function resolveItemLifecycle(
     return 'staging';
   }
 
+  // Legacy default backlog/completed IDs take precedence over the label-based alias heuristics below,
+  // so renaming e.g. `planned` to "Planned for QA" does not reclassify backlog items as active work.
+  if (matchedStatus) {
+    if (
+      matchedStatus.is_completed !== false &&
+      DEFAULT_METRIC_RULES.completed_statuses.some(
+        (s) => s.trim().toLowerCase() === targetStatusId
+      )
+    ) {
+      return 'terminal';
+    }
+    if (
+      DEFAULT_METRIC_RULES.unstarted_statuses.some(
+        (s) => s.trim().toLowerCase() === targetStatusId
+      )
+    ) {
+      return 'unstarted';
+    }
+  }
+
   // Route canonical staging and verification/review statuses (e.g. in_review, review, qa, testing)
   // before inProgressBucket/DEFAULT_METRIC_RULES.in_progress_statuses so they appear in Verification & Review
   // in Stage Flow whenever Project Lanes includes them as active items without explicit lifecycle_category.
@@ -213,21 +233,6 @@ export function resolveItemLifecycle(
 
   // Compatibility fallback for already-persisted schemas whose status definitions omit lifecycle_category
   if (matchedStatus) {
-    if (
-      matchedStatus.is_completed !== false &&
-      DEFAULT_METRIC_RULES.completed_statuses.some(
-        (s) => s.trim().toLowerCase() === targetStatusId
-      )
-    ) {
-      return 'terminal';
-    }
-    if (
-      DEFAULT_METRIC_RULES.unstarted_statuses.some(
-        (s) => s.trim().toLowerCase() === targetStatusId
-      )
-    ) {
-      return 'unstarted';
-    }
     if (
       DEFAULT_METRIC_RULES.in_progress_statuses.some(
         (s) => s.trim().toLowerCase() === targetStatusId

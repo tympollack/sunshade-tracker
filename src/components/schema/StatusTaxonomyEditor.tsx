@@ -10,6 +10,7 @@ import {
   getWorkMetricConfig,
   normalizeCustomField,
 } from '@/types/tracker';
+import { resolveItemLifecycle } from '@/lib/services/lifecycleNormalizer';
 
 export interface StatusTaxonomyEditorProps {
   settings: ProjectSettings;
@@ -57,41 +58,16 @@ export function inferFallbackLifecycleCategory(
   status: StatusDefinition,
   settings?: ProjectSettings | null
 ): LifecycleStage {
-  if (status.lifecycle_category) {
-    return status.lifecycle_category;
+  const statusId = String(status.id || '').trim().toLowerCase();
+  const existingStatuses = Array.isArray(settings?.statuses) ? settings.statuses : [];
+  const statuses = existingStatuses.map((s) =>
+    s && String(s.id || '').trim().toLowerCase() === statusId ? status : s
+  );
+  if (!statuses.includes(status)) {
+    statuses.push(status);
   }
-  if (status.is_completed) {
-    return 'terminal';
-  }
-  const idLower = String(status.id || '').toLowerCase().trim();
-  const completedList = (
-    settings?.completed_statuses ||
-    settings?.sprint_metrics?.completed_statuses ||
-    []
-  ).map((s: string) => String(s).toLowerCase().trim());
-  if (completedList.includes(idLower)) {
-    return 'terminal';
-  }
-
-  const unstartedList = (
-    settings?.unstarted_statuses ||
-    settings?.sprint_metrics?.unstarted_statuses ||
-    []
-  ).map((s: string) => String(s).toLowerCase().trim());
-  if (unstartedList.includes(idLower)) {
-    return 'unstarted';
-  }
-
-  const inProgressList = (
-    settings?.in_progress_statuses ||
-    settings?.sprint_metrics?.in_progress_statuses ||
-    []
-  ).map((s: string) => String(s).toLowerCase().trim());
-  if (inProgressList.includes(idLower)) {
-    return 'execution';
-  }
-
-  return 'unstarted';
+  // Delegate to the live dashboard resolver so the preselected category matches Stage Flow placement.
+  return resolveItemLifecycle({ status: status.id }, { ...(settings || {}), statuses } as ProjectSettings);
 }
 
 export function StatusTaxonomyEditor({

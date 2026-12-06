@@ -207,6 +207,22 @@ describe('Dynamic Taxonomy Normalizer & Lifecycle Classifier (TASK-TRK-LIFECYCLE
       };
       expect(resolveItemLifecycle({ status: 'in_review' }, overrideSchema)).toBe('execution');
     });
+
+    it('keeps legacy default backlog/completed IDs out of active stages when labels mention review/QA', () => {
+      const renamedLegacy: ProjectSettings = {
+        schema_version: '1.0',
+        hierarchy: [],
+        statuses: [
+          { id: 'planned', label: 'Planned for QA', color: '#94a3b8', order: 1 },
+          { id: 'in_progress', label: 'In Progress', color: '#38bdf8', order: 2 },
+          { id: 'done', label: 'Done after Review', color: '#22c55e', order: 3 },
+        ],
+        custom_fields: [],
+      };
+
+      expect(resolveItemLifecycle({ status: 'planned' }, renamedLegacy)).toBe('unstarted');
+      expect(resolveItemLifecycle({ status: 'done' }, renamedLegacy)).toBe('terminal');
+    });
   });
 
   describe('isWithinTerminalGracePeriod', () => {
