@@ -366,6 +366,7 @@ export default function ProjectSprintAnalyticsPage(props: PageProps) {
           projectsTelemetry={projectsTelemetry}
           failedProjects={failedProjects}
           selectedSprintId={selectedSprintId}
+          sprintName={activeSprintOption?.name || selectedSprintId}
           simulationVelocities={simulationVelocities}
           forecastStartDate={forecastStartDate}
           isCustomDateRange={isCustomDateRange}

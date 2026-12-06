@@ -32,7 +32,7 @@ export interface CumulativeFlowChartProps {
 
 /**
  * Slices a date-indexed telemetry series according to the selected range preset:
- * - 'Sprint to Date': clamps the series at min(sprintEndDate, todayISO) so unelapsed future dates do not compress active curves.
+ * - 'Sprint to Date': clamps the series to [sprintStartDate, min(sprintEndDate, todayISO)] so unelapsed future dates do not compress active curves.
  * - 'Full Sprint': preserves the full sprint timeline up to sprintEndDate (including remaining runway).
  * - '14D' / '30D': takes the most recent 14 or 30 elapsed days up to the horizon ceiling.
  */
@@ -40,6 +40,7 @@ export function clampSeriesToHorizon<T extends { date: string }>(
   data: T[],
   timeWindow: CfdTimeWindow,
   options?: {
+    sprintStartDate?: string | null;
     sprintEndDate?: string | null;
     today?: string;
     /** Sprint scope caps elapsed rolling windows at sprint end; project scope uses latest elapsed project data. */
@@ -47,23 +48,41 @@ export function clampSeriesToHorizon<T extends { date: string }>(
   }
 ): T[] {
   if (!data || data.length === 0) return [];
-  const todayISO = (options?.today || new Date().toISOString()).split('T')[0];
-  const sprintEndISO = options?.sprintEndDate ? options.sprintEndDate.split('T')[0] : null;
+  const todayISO = (options?.today || new Date().toISOString()).slice(0, 10);
+  const sprintStartISO = options?.sprintStartDate ? options.sprintStartDate.slice(0, 10) : null;
+  const sprintEndISO = options?.sprintEndDate ? options.sprintEndDate.slice(0, 10) : null;
   const capAtSprintEnd = options?.capAtSprintEnd !== false;
   const horizonEndISO = capAtSprintEnd && sprintEndISO && sprintEndISO < todayISO ? sprintEndISO : todayISO;
 
   if (timeWindow === 'Full Sprint') {
-    if (capAtSprintEnd && sprintEndISO) {
-      const withinSprint = data.filter((d) => !d.date || d.date <= sprintEndISO);
-      return withinSprint.length > 0 ? withinSprint : data;
+    if (capAtSprintEnd && (sprintStartISO || sprintEndISO)) {
+      return data.filter((d) => {
+        if (!d.date) return true;
+        const dateKey = d.date.slice(0, 10);
+        if (sprintStartISO && dateKey < sprintStartISO) return false;
+        if (sprintEndISO && dateKey > sprintEndISO) return false;
+        return true;
+      });
     }
     return data;
   }
 
-  const clampedToDate = data.filter((d) => !d.date || d.date <= horizonEndISO);
-  const effectiveSeries = clampedToDate.length > 0 ? clampedToDate : data;
+  const clampedToDate = data.filter((d) => {
+    if (!d.date) return true;
+    const dateKey = d.date.slice(0, 10);
+    if (dateKey > horizonEndISO) return false;
+    if (capAtSprintEnd && sprintStartISO && dateKey < sprintStartISO) return false;
+    return true;
+  });
 
   if (timeWindow === '14D' || timeWindow === '30D') {
+    const effectiveSeries =
+      clampedToDate.length > 0
+        ? clampedToDate
+        : capAtSprintEnd && (sprintStartISO || sprintEndISO)
+        ? []
+        : data;
+    if (effectiveSeries.length === 0) return [];
     const windowDays = timeWindow === '14D' ? 14 : 30;
     const lastDateStr = effectiveSeries[effectiveSeries.length - 1]?.date;
     if (lastDateStr && /^\d{4}-\d{2}-\d{2}/.test(lastDateStr)) {
@@ -82,7 +101,8 @@ export function clampSeriesToHorizon<T extends { date: string }>(
     }
     return effectiveSeries.slice(-windowDays);
   }
-  return effectiveSeries;
+
+  return clampedToDate;
 }
 
 interface StatusLayer {
@@ -288,11 +308,12 @@ export function CumulativeFlowChart({
   const capAtSprintEnd = effectiveContextScope !== 'project';
   const presetData = React.useMemo(() => {
     return clampSeriesToHorizon(scopedData, timeWindow, {
+      sprintStartDate: capAtSprintEnd ? sprintStartDate : null,
       sprintEndDate,
       today,
       capAtSprintEnd,
     });
-  }, [scopedData, timeWindow, sprintEndDate, today, capAtSprintEnd]);
+  }, [scopedData, timeWindow, sprintStartDate, sprintEndDate, today, capAtSprintEnd]);
 
   const zoom = useChartDateZoom({
     data: presetData,
@@ -303,7 +324,8 @@ export function CumulativeFlowChart({
 
   React.useEffect(() => {
     zoom.resetZoom();
-  }, [effectiveContextScope, zoom.resetZoom]);
+    setHoveredIndex(null);
+  }, [effectiveContextScope, sprintStartDate, sprintEndDate, zoom.resetZoom]);
 
   const displayData = zoom.visibleData;
 
@@ -356,7 +378,8 @@ export function CumulativeFlowChart({
     );
   }
 
-  if (!displayData || displayData.length === 0) {
+  const hasRawOrProjectData = Boolean((data && data.length > 0) || hasProjectScopeSeries);
+  if ((!displayData || displayData.length === 0) && !hasRawOrProjectData) {
     return (
       <div
         data-testid="cfd-empty-state"
@@ -604,12 +627,15 @@ export function CumulativeFlowChart({
                   setTimeWindow(preset);
                   zoom.resetZoom();
                   setHoveredIndex(null);
-                  if (preset === 'Full Sprint' && sprintStartDate && sprintEndDate) {
+                  if ((preset === 'Full Sprint' || (preset === 'Sprint to Date' && capAtSprintEnd)) && sprintStartDate && sprintEndDate) {
                     const spStart = sprintStartDate.slice(0, 10);
                     const spEnd = sprintEndDate.slice(0, 10);
-                    const firstDate = data[0]?.date?.slice(0, 10);
-                    const lastDate = data[data.length - 1]?.date?.slice(0, 10);
-                    if ((firstDate && firstDate > spStart) || (lastDate && lastDate < spEnd)) {
+                    const todayISO = (today || new Date().toISOString()).slice(0, 10);
+                    const targetEnd =
+                      preset === 'Full Sprint' ? spEnd : spEnd < todayISO ? spEnd : todayISO;
+                    const firstDate = scopedData[0]?.date?.slice(0, 10);
+                    const lastDate = scopedData[scopedData.length - 1]?.date?.slice(0, 10);
+                    if ((firstDate && firstDate > spStart) || (lastDate && lastDate < targetEnd)) {
                       onApplyWindowToPage?.(spStart, spEnd);
                     }
                   }
@@ -659,6 +685,19 @@ export function CumulativeFlowChart({
 
       {/* SVG Canvas */}
       <div className="relative flex-1 w-full overflow-hidden">
+        {!hasData ? (
+          <div
+            data-testid="cfd-empty-state"
+            className="h-full flex flex-col items-center justify-center text-center"
+          >
+            <AreaChart className="w-10 h-10 text-slate-600 mb-3" />
+            <h3 className="text-sm font-semibold text-slate-300">No Flow Telemetry Available</h3>
+            <p className="text-xs text-slate-500 mt-1 max-w-sm">
+              No sprint-attributed flow data falls inside the active date window. Adjust the preset or switch to All Sprints.
+            </p>
+          </div>
+        ) : (
+        <>
         <svg
           viewBox={`0 0 ${svgWidth} ${svgHeight}`}
           className="w-full h-full select-none"
@@ -918,6 +957,8 @@ export function CumulativeFlowChart({
               </div>
             </div>
           </div>
+        )}
+        </>
         )}
       </div>
     </div>

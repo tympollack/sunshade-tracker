@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import React from 'react';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, screen, fireEvent, renderHook, waitFor } from '@testing-library/react';
+import { useSprintTelemetry } from '@/hooks/useSprintTelemetry';
 import { NextRequest } from 'next/server';
 import { GET as getCfdHandler } from '@/app/api/v1/projects/[projectId]/analytics/cfd/route';
 import { CumulativeFlowChart, clampSeriesToHorizon } from '@/components/analytics/CumulativeFlowChart';
@@ -19,6 +20,11 @@ describe('TASK-TRK-CFD-SPRINT-STATUS-BREAKDOWN: Sprint-Scoped CFD vs Multi-Sprin
   beforeEach(() => {
     localStorage.clear();
     vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
   });
 
   it('scopes complete, not_started, and unplanned series strictly to the selected sprint while returning project_series', async () => {
@@ -444,5 +450,355 @@ describe('TASK-TRK-CFD-SPRINT-STATUS-BREAKDOWN: Sprint-Scoped CFD vs Multi-Sprin
     fireEvent.click(screen.getByTestId('cfd-context-project'));
     expect(container.querySelectorAll('rect[data-testid^="cfd-hover-column-"]').length).toBe(14);
     expect(container.querySelector('rect[data-testid="cfd-hover-column-13"]')).not.toBeNull();
+  });
+
+  it('TASK-TRK-CFD-SPRINT-TO-DATE-BOUNDED-SERIES: defaults API range to [sprintStart, min(sprintEnd, today)] and supports cap_to_today with sprint attribution', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-10-10T12:00:00.000Z'));
+
+    vi.spyOn(authGuard, 'authenticate').mockResolvedValue({
+      errorResponse: null as any,
+      context: {
+        tenant: { id: 't1', slug: 'demo-tenant' } as any,
+        userId: 'u1',
+        role: 'member',
+      },
+    });
+
+    const sprintQ4Id = '11111111-1111-4111-8111-111111111111';
+    const otherSprintId = '22222222-2222-4222-8222-222222222222';
+    const mockItems = [
+      {
+        id: 'q4-item',
+        title: 'Q4 Task',
+        status: 'in_progress',
+        sprint_id: sprintQ4Id,
+        created_at: '2026-10-01T00:00:00.000Z',
+        metadata: { sprint: 'Sprint Q4' },
+      },
+      {
+        id: 'other-item',
+        title: 'Other Sprint Task',
+        status: 'complete',
+        sprint_id: otherSprintId,
+        created_at: '2026-10-01T00:00:00.000Z',
+        metadata: { sprint: 'Sprint Q3' },
+      },
+    ];
+
+    (supabaseAdmin.from as any).mockImplementation((table: string) => {
+      if (table === 'projects') {
+        const b: any = {
+          eq: vi.fn().mockImplementation(() => b),
+          is: vi.fn().mockImplementation(() => b),
+          maybeSingle: vi.fn().mockResolvedValue({
+            data: { id: 'proj-1', name: 'Tracker', slug: 'tracker', tenant_id: 't1', settings: {} },
+            error: null,
+          }),
+        };
+        return { select: vi.fn().mockReturnValue(b) };
+      }
+      if (table === 'sprints') {
+        const b: any = {
+          eq: vi.fn().mockImplementation(() => b),
+          or: vi.fn().mockImplementation(() => b),
+          then: (resolve: any) =>
+            Promise.resolve({
+              data: [
+                {
+                  id: sprintQ4Id,
+                  name: 'Sprint Q4',
+                  project_id: 'proj-1',
+                  started_at: '2026-10-05T00:00:00.000Z',
+                  ends_at: '2026-10-30T23:59:59.000Z',
+                },
+              ],
+              error: null,
+            }).then(resolve),
+        };
+        return { select: vi.fn().mockReturnValue(b) };
+      }
+      if (table === 'work_items') {
+        return {
+          select: vi.fn().mockReturnValue({
+            eq: vi.fn().mockReturnValue({
+              is: vi.fn().mockResolvedValue({ data: mockItems, error: null }),
+            }),
+          }),
+        };
+      }
+      if (table === 'sprint_events') {
+        const eb: any = {
+          eq: vi.fn().mockImplementation(() => eb),
+          order: vi.fn().mockResolvedValue({ data: [], error: null }),
+        };
+        return { select: vi.fn().mockReturnValue(eb) };
+      }
+      return { select: vi.fn().mockReturnValue({ data: [], error: null }) };
+    });
+
+    // 1. Omitted startDate/endDate resolves to sprint start (Oct 05) capped at today (Oct 10)
+    const defaultReq = new NextRequest(
+      `http://localhost:3000/api/v1/projects/proj-1/analytics/cfd?sprint_id=${sprintQ4Id}`
+    );
+    const defaultRes = await getCfdHandler(defaultReq, { params: Promise.resolve({ projectId: 'proj-1' }) });
+    expect(defaultRes.status).toBe(200);
+    const defaultBody = await defaultRes.json();
+
+    expect(defaultBody.start_date).toBe('2026-10-05');
+    expect(defaultBody.end_date).toBe('2026-10-10');
+    expect(defaultBody.series).toHaveLength(6);
+    expect(defaultBody.series[0]).toMatchObject({ date: '2026-10-05', in_progress: 1, complete: 0 });
+    expect(defaultBody.series.at(-1)).toMatchObject({ date: '2026-10-10', in_progress: 1, complete: 0 });
+
+    // 2. Explicit future endDate with ?cap_to_today=true caps at today (Oct 10) without 400 error on >120d sprint span
+    const cappedReq = new NextRequest(
+      `http://localhost:3000/api/v1/projects/proj-1/analytics/cfd?startDate=2026-09-01&endDate=2027-02-01&cap_to_today=true&sprint_id=${sprintQ4Id}`
+    );
+    const cappedRes = await getCfdHandler(cappedReq, { params: Promise.resolve({ projectId: 'proj-1' }) });
+    expect(cappedRes.status).toBe(200);
+    const cappedBody = await cappedRes.json();
+    expect(cappedBody.end_date).toBe('2026-10-10');
+    expect(cappedBody.series.at(-1)?.date).toBe('2026-10-10');
+    expect(cappedBody.series.at(-1)).toMatchObject({ in_progress: 1, complete: 0 });
+  });
+
+  it('TASK-TRK-CFD-SPRINT-TO-DATE-BOUNDED-SERIES: bounds Sprint to Date to [sprintStartDate, min(sprintEndDate, today)] and handles ISO timestamps', () => {
+    const mixedSeries: CfdDataPoint[] = [
+      { date: '2026-09-29T00:00:00.000Z', complete: 1, in_review: 0, in_progress: 0, not_started: 0, unplanned: 0 },
+      { date: '2026-10-01T00:00:00.000Z', complete: 2, in_review: 0, in_progress: 1, not_started: 2, unplanned: 0 },
+      { date: '2026-10-05T12:00:00.000Z', complete: 3, in_review: 1, in_progress: 1, not_started: 0, unplanned: 0 },
+      { date: '2026-10-12T00:00:00.000Z', complete: 3, in_review: 1, in_progress: 1, not_started: 0, unplanned: 0 },
+    ];
+
+    const bounded = clampSeriesToHorizon(mixedSeries, 'Sprint to Date', {
+      sprintStartDate: '2026-10-01',
+      sprintEndDate: '2026-10-20',
+      today: '2026-10-05',
+    });
+
+    expect(bounded.map((d) => d.date.slice(0, 10))).toEqual(['2026-10-01', '2026-10-05']);
+
+    // Restoring Sprint to Date after a promoted sub-window calls onApplyWindowToPage with full sprint bounds
+    const onApplyWindowToPage = vi.fn();
+    const subWindowSeries: CfdDataPoint[] = [
+      { date: '2026-10-04', complete: 2, in_review: 1, in_progress: 1, not_started: 1, unplanned: 0 },
+      { date: '2026-10-06', complete: 3, in_review: 1, in_progress: 1, not_started: 0, unplanned: 0 },
+    ];
+
+    render(
+      <CumulativeFlowChart
+        data={subWindowSeries}
+        initialTimeWindow="14D"
+        sprintStartDate="2026-10-01"
+        sprintEndDate="2026-10-20"
+        today="2026-10-10"
+        onApplyWindowToPage={onApplyWindowToPage}
+      />
+    );
+
+    fireEvent.click(screen.getByTestId('cfd-window-sprint-to-date'));
+    expect(onApplyWindowToPage).toHaveBeenCalledWith('2026-10-01', '2026-10-20');
+  });
+
+  it('PR-183 Comment 1: does not reset page dates when clicking Sprint to Date under All Sprints', () => {
+    const onApplyWindowToPage = vi.fn();
+    const sprintSeries: CfdDataPoint[] = [
+      { date: '2026-11-01', complete: 1, in_review: 0, in_progress: 1, not_started: 0, unplanned: 0 },
+      { date: '2026-11-10', complete: 2, in_review: 0, in_progress: 0, not_started: 0, unplanned: 0 },
+    ];
+    const projectSeries: CfdDataPoint[] = [
+      { date: '2026-11-01', complete: 5, in_review: 1, in_progress: 2, not_started: 3, unplanned: 0 },
+      { date: '2026-11-14', complete: 7, in_review: 1, in_progress: 1, not_started: 2, unplanned: 0 },
+    ];
+
+    render(
+      <CumulativeFlowChart
+        data={sprintSeries}
+        projectData={projectSeries}
+        initialContextScope="project"
+        initialTimeWindow="14D"
+        sprintStartDate="2026-10-01"
+        sprintEndDate="2026-10-31"
+        today="2026-11-14"
+        onApplyWindowToPage={onApplyWindowToPage}
+      />
+    );
+
+    fireEvent.click(screen.getByTestId('cfd-window-sprint-to-date'));
+    expect(onApplyWindowToPage).not.toHaveBeenCalled();
+  });
+
+  it('PR-183 Comment 2: treats non-overlapping custom ranges and not-yet-started sprints as empty while keeping scope controls available', async () => {
+    // 1. Non-overlapping custom page range (Nov 1-7) with sprint starting Nov 15
+    const nov1To7: CfdDataPoint[] = [
+      { date: '2026-11-01', complete: 2, in_review: 1, in_progress: 1, not_started: 3, unplanned: 0 },
+      { date: '2026-11-07', complete: 3, in_review: 1, in_progress: 1, not_started: 2, unplanned: 0 },
+    ];
+
+    expect(
+      clampSeriesToHorizon(nov1To7, 'Sprint to Date', {
+        sprintStartDate: '2026-11-15',
+        sprintEndDate: '2026-11-30',
+        today: '2026-11-10',
+      })
+    ).toEqual([]);
+
+    expect(
+      clampSeriesToHorizon(nov1To7, 'Full Sprint', {
+        sprintStartDate: '2026-11-15',
+        sprintEndDate: '2026-11-30',
+        today: '2026-11-10',
+      })
+    ).toEqual([]);
+
+    // 2. Upcoming sprint (Nov 15-30) when today is Nov 10 -> Sprint to Date is empty (no future leak), Full Sprint shows Nov 15-30
+    const upcomingData: CfdDataPoint[] = [
+      { date: '2026-11-15', complete: 0, in_review: 0, in_progress: 0, not_started: 4, unplanned: 0 },
+      { date: '2026-11-30', complete: 0, in_review: 0, in_progress: 0, not_started: 4, unplanned: 0 },
+    ];
+
+    expect(
+      clampSeriesToHorizon(upcomingData, 'Sprint to Date', {
+        sprintStartDate: '2026-11-15',
+        sprintEndDate: '2026-11-30',
+        today: '2026-11-10',
+      })
+    ).toEqual([]);
+
+    expect(
+      clampSeriesToHorizon(upcomingData, 'Full Sprint', {
+        sprintStartDate: '2026-11-15',
+        sprintEndDate: '2026-11-30',
+        today: '2026-11-10',
+      })
+    ).toHaveLength(2);
+
+    // Chart renders empty state WITH header scope controls so user can toggle to All Sprints
+    render(
+      <CumulativeFlowChart
+        data={nov1To7}
+        projectData={nov1To7}
+        sprintStartDate="2026-11-15"
+        sprintEndDate="2026-11-30"
+        today="2026-11-10"
+      />
+    );
+
+    expect(screen.getByTestId('cfd-empty-state')).toBeInTheDocument();
+    expect(screen.getByTestId('cfd-context-project')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('cfd-context-project'));
+    expect(screen.queryByTestId('cfd-empty-state')).toBeNull();
+
+    // 3. API default request for an upcoming sprint returns empty sprint series instead of pre-sprint point
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-11-10T12:00:00.000Z'));
+    vi.spyOn(authGuard, 'authenticate').mockResolvedValue({
+      errorResponse: null as any,
+      context: {
+        tenant: { id: 't1', slug: 'demo-tenant' } as any,
+        userId: 'u1',
+        role: 'member',
+      },
+    });
+    const upcomingSprintId = '33333333-3333-4333-8333-333333333333';
+    (supabaseAdmin.from as any).mockImplementation((table: string) => {
+      if (table === 'projects') {
+        const b: any = {
+          eq: vi.fn().mockImplementation(() => b),
+          is: vi.fn().mockImplementation(() => b),
+          maybeSingle: vi.fn().mockResolvedValue({
+            data: { id: 'proj-1', name: 'Tracker', slug: 'tracker', tenant_id: 't1', settings: {} },
+            error: null,
+          }),
+        };
+        return { select: vi.fn().mockReturnValue(b) };
+      }
+      if (table === 'sprints') {
+        const b: any = {
+          eq: vi.fn().mockImplementation(() => b),
+          or: vi.fn().mockImplementation(() => b),
+          then: (resolve: any) =>
+            Promise.resolve({
+              data: [
+                {
+                  id: upcomingSprintId,
+                  name: 'Upcoming Sprint',
+                  project_id: 'proj-1',
+                  started_at: '2026-11-15T00:00:00.000Z',
+                  ends_at: '2026-11-30T23:59:59.000Z',
+                },
+              ],
+              error: null,
+            }).then(resolve),
+        };
+        return { select: vi.fn().mockReturnValue(b) };
+      }
+      return { select: vi.fn().mockReturnValue({ data: [], error: null }) };
+    });
+
+    const upcomingReq = new NextRequest(
+      `http://localhost:3000/api/v1/projects/proj-1/analytics/cfd?sprint_id=${upcomingSprintId}`
+    );
+    const upcomingRes = await getCfdHandler(upcomingReq, { params: Promise.resolve({ projectId: 'proj-1' }) });
+    expect(upcomingRes.status).toBe(200);
+    const upcomingBody = await upcomingRes.json();
+    expect(upcomingBody.series).toEqual([]);
+    expect(upcomingBody.sprint_series).toEqual([]);
+  });
+
+  it('PR-183 Comment 3: chunks CFD requests exceeding 120 days so Full Sprint retains the complete sprint runway', async () => {
+    const requestedUrls: string[] = [];
+    const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const urlStr = String(input);
+      requestedUrls.push(urlStr);
+      if (urlStr.includes('/analytics/cfd')) {
+        const u = new URL(urlStr, 'http://localhost:3000');
+        const start = u.searchParams.get('startDate')!;
+        const end = u.searchParams.get('endDate')!;
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            series: [
+              { date: start, complete: 1, in_review: 0, in_progress: 1, not_started: 1, unplanned: 0 },
+              { date: end, complete: 2, in_review: 0, in_progress: 0, not_started: 1, unplanned: 0 },
+            ],
+            project_series: [
+              { date: start, complete: 5, in_review: 0, in_progress: 1, not_started: 1, unplanned: 0 },
+              { date: end, complete: 6, in_review: 0, in_progress: 0, not_started: 1, unplanned: 0 },
+            ],
+            sprint_membership_mode: 'current_membership',
+          }),
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        json: async () => ({}),
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { result } = renderHook(() =>
+      useSprintTelemetry({
+        tenantSlug: 'demo-tenant',
+        projectSlug: 'tracker',
+        selectedSprintId: 'sprint-long',
+        startDate: '2026-10-01',
+        endDate: '2027-02-15',
+      })
+    );
+
+    await waitFor(() => {
+      expect(result.current.isLoading).toBe(false);
+    });
+
+    const cfdUrls = requestedUrls.filter((u) => u.includes('/analytics/cfd'));
+    expect(cfdUrls).toHaveLength(2);
+    expect(cfdUrls[0]).toContain('startDate=2026-10-01&endDate=2027-01-28');
+    expect(cfdUrls[1]).toContain('startDate=2027-01-29&endDate=2027-02-15');
+    expect(result.current.cfdData[0].date).toBe('2026-10-01');
+    expect(result.current.cfdData.at(-1)?.date).toBe('2027-02-15');
+    expect(result.current.cfdProjectData.at(-1)?.date).toBe('2027-02-15');
+    expect(result.current.cfdMembershipMode).toBe('current_membership');
   });
 });
