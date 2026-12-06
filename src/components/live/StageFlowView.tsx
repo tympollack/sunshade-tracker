@@ -86,36 +86,42 @@ export function StageFlowView({
   return (
     <div
       data-testid="stage-flow-view"
-      className="w-full grid grid-cols-1 lg:grid-cols-3 gap-4 min-h-0 flex-1 overflow-x-hidden"
+      className="w-full grid grid-cols-1 lg:grid-cols-3 gap-3 min-h-0 flex-1 overflow-x-hidden"
     >
       {columns.map((col) => (
         <div
           key={col.stage}
           data-testid={`stage-column-${col.stage}`}
-          className="flex flex-col rounded-xl bg-slate-900/60 border border-slate-800/90 overflow-hidden min-h-[340px]"
+          className="flex flex-col rounded-xl bg-slate-900/60 border border-slate-800/90 overflow-hidden min-h-[340px] min-w-0"
         >
           {/* Column Header */}
-          <div className="px-4 py-3 border-b border-slate-800/90 bg-slate-950/70 flex items-center justify-between gap-2">
-            <div className="flex items-center space-x-2 min-w-0">
+          <div
+            data-testid={`stage-header-${col.stage}`}
+            className="px-3 py-2 border-b border-slate-800/90 bg-slate-950/70 flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5"
+          >
+            <div className="flex items-center gap-1.5 min-w-0">
               <span
-                className="w-2.5 h-2.5 rounded-full shrink-0"
+                className="w-2 h-2 rounded-full shrink-0"
                 style={{ backgroundColor: col.color || '#38BDF8' }}
               />
-              <h3 className="text-xs font-bold uppercase tracking-wider text-white truncate">
+              <h3
+                data-testid={`stage-label-${col.stage}`}
+                className="text-[11px] font-bold uppercase tracking-wide text-white leading-tight break-words"
+              >
                 {col.label}
               </h3>
             </div>
 
-            <div className="flex items-center space-x-1.5 shrink-0 font-mono text-[11px]">
+            <div className="flex items-center gap-1 shrink-0 font-mono text-[10px] leading-none">
               <span
                 data-testid={`stage-count-${col.stage}`}
-                className="px-2 py-0.5 rounded bg-slate-900 text-slate-200 border border-slate-800"
+                className="px-1.5 py-0.5 rounded bg-slate-900 text-slate-200 border border-slate-800 whitespace-nowrap"
               >
                 {col.item_count} {col.item_count === 1 ? 'item' : 'items'}
               </span>
               <span
                 data-testid={`stage-units-${col.stage}`}
-                className="px-2 py-0.5 rounded bg-cyan-950/50 text-cyan-300 border border-cyan-800/50 font-semibold"
+                className="px-1.5 py-0.5 rounded bg-cyan-950/50 text-cyan-300 border border-cyan-800/50 font-semibold whitespace-nowrap"
               >
                 {col.total_units} units
               </span>
@@ -123,7 +129,7 @@ export function StageFlowView({
           </div>
 
           {/* Column Cards List */}
-          <div className="p-3 space-y-2.5 overflow-y-auto flex-1 custom-scrollbar">
+          <div className="p-2.5 space-y-2 overflow-y-auto flex-1 custom-scrollbar">
             {col.items.length === 0 ? (
               <div
                 data-testid={`stage-empty-${col.stage}`}
