@@ -68,15 +68,63 @@ export async function GET(
     const effectiveScope: 'sprint' | 'project' =
       sprintParam && rawScope !== 'project' ? 'sprint' : 'project';
 
-    const now = new Date();
-    const defaultStart = new Date(now.getTime() - 14 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
-    const defaultEnd = now.toISOString().split('T')[0];
+    const rawStartDateParam = (searchParams.get('startDate') || '').trim();
+    const rawEndDateParam = (searchParams.get('endDate') || '').trim();
+    const capToTodayParam = ['true', '1', 'yes'].includes(
+      (searchParams.get('cap_to_today') || searchParams.get('bounded') || '').trim().toLowerCase()
+    );
 
-    const startDate = searchParams.get('startDate') || defaultStart;
-    const endDate = searchParams.get('endDate') || defaultEnd;
+    const now = new Date();
+    const todayISO = now.toISOString().split('T')[0];
+    const defaultStart = new Date(now.getTime() - 14 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+
+    // 4. Resolve legacy settings IDs and sprint bounds before validating date window
+    const sprintIdentifiers = new Set<string>();
+    let resolvedSprintId: string | null = sprintParam || null;
+    let resolvedSprintStart: string | null = null;
+    let resolvedSprintEnd: string | null = null;
+    if (sprintParam) {
+      const resolution = await resolveProjectSprint({
+        service: supabaseAdmin,
+        tenantId: authCtx.tenant.id,
+        projectId: project.id,
+        projectSettings: project.settings,
+        sprintIdOrName: sprintParam,
+      });
+      for (const identifier of resolution.identifiers) {
+        sprintIdentifiers.add(identifier);
+      }
+      resolvedSprintId = resolution.resolvedSprintId || resolvedSprintId;
+      const rawSpStart =
+        resolution.relationalSprint?.started_at ||
+        resolution.relationalSprint?.start_date ||
+        resolution.settingsSprint?.start_date ||
+        resolution.settingsSprint?.startDate ||
+        null;
+      const rawSpEnd =
+        resolution.relationalSprint?.ends_at ||
+        resolution.relationalSprint?.end_date ||
+        resolution.settingsSprint?.end_date ||
+        resolution.settingsSprint?.endDate ||
+        null;
+      resolvedSprintStart = typeof rawSpStart === 'string' && rawSpStart.trim() ? rawSpStart.trim().slice(0, 10) : null;
+      resolvedSprintEnd = typeof rawSpEnd === 'string' && rawSpEnd.trim() ? rawSpEnd.trim().slice(0, 10) : null;
+    }
+
+    const boundedSprintEnd =
+      resolvedSprintEnd && resolvedSprintEnd < todayISO ? resolvedSprintEnd : todayISO;
+    let endDate = rawEndDateParam || (sprintParam ? boundedSprintEnd : todayISO);
+    if (capToTodayParam && endDate > todayISO) {
+      endDate = todayISO;
+    }
+
+    let startDate = rawStartDateParam || (sprintParam && resolvedSprintStart ? resolvedSprintStart : defaultStart);
+    if (!rawStartDateParam && startDate > endDate) {
+      startDate = endDate;
+    }
 
     const startMs = new Date(`${startDate}T00:00:00.000Z`).getTime();
-    const endMs = new Date(`${endDate}T23:59:59.999Z`).getTime();
+    let endMs = new Date(`${endDate}T23:59:59.999Z`).getTime();
 
     if (isNaN(startMs) || isNaN(endMs) || startMs > endMs) {
       return NextResponse.json(
@@ -85,7 +133,14 @@ export async function GET(
       );
     }
 
-    const requestedDays = Math.ceil((endMs - startMs) / (1000 * 60 * 60 * 24));
+    // Clamp inferred sprint-to-date start when a sprint spans more than MAX_CFD_DAYS
+    if (!rawStartDateParam && Math.ceil((endMs - startMs) / (1000 * 60 * 60 * 24)) > MAX_CFD_DAYS) {
+      startDate = new Date(endMs - (MAX_CFD_DAYS - 1) * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+    }
+
+    const boundedStartMs = new Date(`${startDate}T00:00:00.000Z`).getTime();
+    endMs = new Date(`${endDate}T23:59:59.999Z`).getTime();
+    const requestedDays = Math.ceil((endMs - boundedStartMs) / (1000 * 60 * 60 * 24));
     if (requestedDays > MAX_CFD_DAYS) {
       return NextResponse.json(
         {
@@ -95,7 +150,7 @@ export async function GET(
       );
     }
 
-    // 4. Fetch all project items with stable pagination (PostgREST caps individual reads at 1000 rows)
+    // 5. Fetch all project items with stable pagination (PostgREST caps individual reads at 1000 rows)
     let itemsQuery: any = supabaseAdmin
       .from('work_items')
       .select('id, title, status, item_type, sprint_id, parent_id, metadata, created_at, updated_at')
@@ -115,23 +170,6 @@ export async function GET(
         { error: `Failed to fetch project work items: ${itemsErr.message}` },
         { status: 500 }
       );
-    }
-
-    // 4b. Resolve legacy settings IDs through their sprint name before canonical relational lookup
-    const sprintIdentifiers = new Set<string>();
-    let resolvedSprintId: string | null = sprintParam || null;
-    if (sprintParam) {
-      const resolution = await resolveProjectSprint({
-        service: supabaseAdmin,
-        tenantId: authCtx.tenant.id,
-        projectId: project.id,
-        projectSettings: project.settings,
-        sprintIdOrName: sprintParam,
-      });
-      for (const identifier of resolution.identifiers) {
-        sprintIdentifiers.add(identifier);
-      }
-      resolvedSprintId = resolution.resolvedSprintId || resolvedSprintId;
     }
 
     let events: any[] = [];

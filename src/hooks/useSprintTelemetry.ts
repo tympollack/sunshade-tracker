@@ -273,10 +273,22 @@ export function useSprintTelemetry({
         const cfdSprintParam = selectedSprintId
           ? `&sprint_id=${encodeURIComponent(selectedSprintId)}`
           : '';
+        // When a sprint window extends past 120 days into the future, cap the initial CFD fetch at today
+        // so Sprint-to-Date renders cleanly without exceeding the server's 120-day window limit.
+        const startMs = new Date(`${startDate}T00:00:00.000Z`).getTime();
+        const endMs = new Date(`${endDate}T23:59:59.999Z`).getTime();
+        const requestedDays =
+          !isNaN(startMs) && !isNaN(endMs)
+            ? Math.ceil((endMs - startMs) / (1000 * 60 * 60 * 24))
+            : 0;
+        const cfdEndDate =
+          requestedDays > 120 && endDate > forecastStartDate && startDate <= forecastStartDate
+            ? forecastStartDate
+            : endDate;
         const cfdRes = isPortfolioView
           ? null
           : await fetch(
-              `/api/v1/projects/${encodeURIComponent(projectSlug)}/analytics/cfd?startDate=${encodeURIComponent(startDate)}&endDate=${encodeURIComponent(endDate)}&tenant_slug=${encodeURIComponent(tenantSlug)}${cfdSprintParam}`
+              `/api/v1/projects/${encodeURIComponent(projectSlug)}/analytics/cfd?startDate=${encodeURIComponent(startDate)}&endDate=${encodeURIComponent(cfdEndDate)}&tenant_slug=${encodeURIComponent(tenantSlug)}${cfdSprintParam}`
             );
         if (!cfdRes) {
           setCfdData([]);

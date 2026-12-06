@@ -41,6 +41,7 @@ export interface SprintAnalyticsViewProps {
   projectsTelemetry?: ProjectTelemetry[];
   failedProjects?: PortfolioFailedProject[];
   selectedSprintId: string;
+  sprintName?: string;
   simulationVelocities?: number[];
   forecastStartDate: string;
   isCustomDateRange?: boolean;
@@ -70,6 +71,7 @@ function SprintAnalyticsViewContent({
   projectsTelemetry = [],
   failedProjects = [],
   selectedSprintId,
+  sprintName,
   simulationVelocities = [],
   forecastStartDate,
   isCustomDateRange = false,
@@ -275,6 +277,7 @@ function SprintAnalyticsViewContent({
               isLoading={false}
               sprintStartDate={sprintStartDate}
               sprintEndDate={sprintEndDate}
+              today={forecastStartDate}
               onApplyWindowToPage={handleApplyWindowToPage}
             />
           </div>
@@ -293,12 +296,13 @@ function SprintAnalyticsViewContent({
             data={cfdData}
             projectData={cfdProjectData}
             sprintMembershipMode={cfdMembershipMode}
-            sprintName={selectedSprintId}
+            sprintName={sprintName || selectedSprintId}
             isLoading={isCfdLoading && (!cfdData || cfdData.length === 0)}
             isValidating={isValidating || isRefreshing || isCfdLoading}
             error={cfdError}
             sprintStartDate={sprintStartDate}
             sprintEndDate={sprintEndDate}
+            today={forecastStartDate}
             onApplyWindowToPage={handleApplyWindowToPage}
           />
         </section>
@@ -337,6 +341,7 @@ export function SprintAnalyticsView({
   projectsTelemetry = [],
   failedProjects = [],
   selectedSprintId,
+  sprintName,
   simulationVelocities = [],
   forecastStartDate,
   isCustomDateRange = false,
@@ -371,6 +376,7 @@ export function SprintAnalyticsView({
         projectsTelemetry={projectsTelemetry}
         failedProjects={failedProjects}
         selectedSprintId={selectedSprintId}
+        sprintName={sprintName}
         simulationVelocities={simulationVelocities}
         forecastStartDate={forecastStartDate}
         isCustomDateRange={isCustomDateRange}
