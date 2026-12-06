@@ -157,4 +157,20 @@ describe('StageFlowView (TASK-TRK-STAGE-FLOW-VIEW)', () => {
     expect(onSelect).toHaveBeenCalledTimes(1);
     expect(window.location.search).toContain('item=REF-101');
   });
+
+  it('uses tight non-clipping stage column headers that wrap rather than truncate long stage labels', () => {
+    render(<StageFlowView telemetry={SAMPLE_TELEMETRY} />);
+
+    const verifHeader = screen.getByTestId('stage-header-verification');
+    const verifLabel = screen.getByTestId('stage-label-verification');
+    const stagingLabel = screen.getByTestId('stage-label-staging');
+
+    expect(verifHeader.className).toContain('px-3');
+    expect(verifHeader.className).toContain('py-2');
+    expect(verifHeader.className).toContain('flex-wrap');
+    expect(verifLabel.textContent).toBe('Verification & Review');
+    expect(verifLabel.className).not.toContain('truncate');
+    expect(stagingLabel.textContent).toBe('Pre-Delivery / Staged');
+    expect(stagingLabel.className).not.toContain('truncate');
+  });
 });
