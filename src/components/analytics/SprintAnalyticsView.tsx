@@ -6,7 +6,7 @@ import { BurndownChart, BurndownDataPoint } from './BurndownChart';
 import { ScopeChurnWaterfall, ScopeChurnData } from './ScopeChurnWaterfall';
 import { CumulativeFlowChart } from './CumulativeFlowChart';
 import { MonteCarloSimulator } from './MonteCarloSimulator';
-import { CfdDataPoint } from '@/lib/analytics/flow-diagnostics';
+import type { CfdDataPoint, CfdSprintMembershipMode } from '@/lib/analytics/flow-diagnostics';
 import { MonteCarloSimulationResult, runMonteCarloSimulation } from '@/lib/analytics/monte-carlo';
 import { AnalyticsDashboardSkeleton } from './AnalyticsDashboardSkeleton';
 import { PortfolioHealthMatrix } from './PortfolioHealthMatrix';
@@ -34,6 +34,7 @@ export interface SprintAnalyticsViewProps {
   churnData?: ScopeChurnData;
   cfdData?: CfdDataPoint[];
   cfdProjectData?: CfdDataPoint[];
+  cfdMembershipMode?: CfdSprintMembershipMode | null;
   monteCarlo?: MonteCarloSimulationResult | null;
   projectSlug: string;
   tenantSlug?: string;
@@ -62,6 +63,7 @@ function SprintAnalyticsViewContent({
   churnData,
   cfdData = [],
   cfdProjectData = [],
+  cfdMembershipMode = null,
   monteCarlo = null,
   projectSlug,
   tenantSlug,
@@ -290,6 +292,7 @@ function SprintAnalyticsViewContent({
           <CumulativeFlowChart
             data={cfdData}
             projectData={cfdProjectData}
+            sprintMembershipMode={cfdMembershipMode}
             sprintName={selectedSprintId}
             isLoading={isCfdLoading && (!cfdData || cfdData.length === 0)}
             isValidating={isValidating || isRefreshing || isCfdLoading}
@@ -327,6 +330,7 @@ export function SprintAnalyticsView({
   churnData,
   cfdData = [],
   cfdProjectData = [],
+  cfdMembershipMode = null,
   monteCarlo = null,
   projectSlug,
   tenantSlug,
@@ -360,6 +364,7 @@ export function SprintAnalyticsView({
         churnData={churnData}
         cfdData={cfdData}
         cfdProjectData={cfdProjectData}
+        cfdMembershipMode={cfdMembershipMode}
         monteCarlo={monteCarlo}
         projectSlug={projectSlug}
         tenantSlug={tenantSlug}

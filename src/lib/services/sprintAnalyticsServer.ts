@@ -9,6 +9,8 @@ import {
 import { SprintDefinition, WorkItem, MetricRules } from '@/types/tracker';
 import { calculateSprintLeafPoints, itemBelongsToSprint } from '@/lib/sprint-utils';
 import { aggregatePortfolioTelemetry, PortfolioReport } from '@/lib/analytics/portfolio-aggregator';
+import { fetchAllRows } from './postgrest-pagination';
+import { resolveProjectSprint } from './sprintResolutionServer';
 
 /**
  * Server-only service querying Supabase to build enterprise sprint velocity and KPI telemetry.
@@ -51,7 +53,10 @@ export async function getSprintHealthReport(
     projQuery = projQuery.is('deleted_at', null);
   }
 
-  const { data: projects } = await projQuery;
+  const { data: projects, error: projectsErr } = await projQuery;
+  if (projectsErr) {
+    throw new Error(`Failed to load workspace projects: ${projectsErr.message || projectsErr}`);
+  }
   const projectList: any[] = projects || [];
 
   // Match target project if specified
@@ -59,36 +64,21 @@ export async function getSprintHealthReport(
     ? projectList.find((p: any) => p.id === projectIdOrSlug || p.slug === projectIdOrSlug)
     : null;
 
-  // 2. Resolve Target Sprint from tracker.sprints table or projects.settings
+  // 2. Resolve target sprint. Legacy project-settings IDs are first mapped to their
+  // sprint name, then reconciled with the canonical relational sprint row.
   let targetSprint: any = null;
   let targetProjectId: string | null = matchedTargetProject?.id || null;
+  const sprintResolution = await resolveProjectSprint({
+    service,
+    tenantId: tenant.id,
+    sprintIdOrName,
+    projectId: targetProjectId,
+    projects: projectList,
+  });
 
-  // Check tracker.sprints table with safe, structured query
-  const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sprintIdOrName);
-  try {
-    let sprintQuery: any = service
-      .from('sprints')
-      .select('*')
-      .eq('tenant_id', tenant.id);
-
-    if (isUuid) {
-      sprintQuery = sprintQuery.eq('id', sprintIdOrName);
-    } else {
-      sprintQuery = sprintQuery.eq('name', sprintIdOrName);
-    }
-
-    if (targetProjectId) {
-      sprintQuery = sprintQuery.eq('project_id', targetProjectId);
-    }
-
-    const { data: dbSprint } = await sprintQuery.maybeSingle();
-
-    if (dbSprint) {
-      targetSprint = dbSprint;
-      targetProjectId = dbSprint.project_id || targetProjectId;
-    }
-  } catch {
-    // Sprints table may not exist in all test environments
+  if (sprintResolution.relationalSprint) {
+    targetSprint = sprintResolution.relationalSprint;
+    targetProjectId = sprintResolution.projectId || targetProjectId;
   }
 
   if (!targetSprint) {
@@ -230,8 +220,14 @@ export async function getSprintHealthReport(
   if (typeof itemsQuery.is === 'function') {
     itemsQuery = itemsQuery.is('deleted_at', null);
   }
+  if (typeof itemsQuery.order === 'function') {
+    itemsQuery = itemsQuery.order('id', { ascending: true });
+  }
 
-  const { data: allItems } = await itemsQuery;
+  const { data: allItems, error: itemsErr } = await fetchAllRows<WorkItem>(itemsQuery);
+  if (itemsErr) {
+    throw new Error(`Failed to load sprint work items: ${itemsErr.message || itemsErr}`);
+  }
   const itemList: WorkItem[] = allItems || [];
   const projectScopedItems = targetProjectId
     ? itemList.filter((it) => !it.project_id || it.project_id === targetProjectId)
@@ -259,9 +255,10 @@ export async function getSprintHealthReport(
   }
 
   // 5. Filter items strictly to the target sprint (preventing multi-sprint / project-wide bleed)
-  const targetSprintIdentifiers = new Set<string>(
-    [targetSprint.id, targetSprint.name, sprintIdOrName].filter(Boolean)
-  );
+  const targetSprintIdentifiers = new Set<string>(sprintResolution.identifiers);
+  for (const identifier of [targetSprint.id, targetSprint.name, sprintIdOrName].filter(Boolean)) {
+    targetSprintIdentifiers.add(identifier as string);
+  }
   const targetSprintItems = itemList.filter(
     (it) =>
       (!targetProjectId || !it.project_id || it.project_id === targetProjectId) &&

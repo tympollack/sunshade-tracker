@@ -1,4 +1,5 @@
 import { supabaseAdmin } from '@/lib/db';
+import { itemBelongsToSprint } from '@/lib/sprint-utils';
 
 export interface ItemDurationMetrics {
   workItemId: string;
@@ -625,6 +626,191 @@ export async function calculateItemDurations(
   };
 }
 
+export type CfdSprintMembershipMode = 'event_reconstructed' | 'current_membership';
+
+export interface CfdSprintMembershipScope {
+  identifiers: Set<string> | string[];
+  primarySprintId?: string | null;
+}
+
+export interface CfdSeriesOptions {
+  sprintMembership?: CfdSprintMembershipScope;
+}
+
+const SPRINT_ADDED_EVENT_TYPES = new Set([
+  'scope_added',
+  'item_churn_created',
+  'item_added',
+  'churn_added',
+  'sprint_added',
+  'sprint_assigned',
+  'added_to_sprint',
+  'item_created',
+]);
+
+const SPRINT_REMOVED_EVENT_TYPES = new Set([
+  'scope_removed',
+  'scope_dropped',
+  'item_removed',
+  'item_dropped',
+  'churn_dropped',
+  'sprint_removed',
+  'sprint_unassigned',
+  'removed_from_sprint',
+]);
+
+const SPRINT_MOVE_EVENT_TYPES = new Set([
+  'sprint_membership_changed',
+  'sprint_assignment_changed',
+  'sprint_changed',
+  'sprint_move',
+  'sprint_moved',
+]);
+
+function collectSprintRefs(source: any, refs: Set<string>) {
+  if (!source) return;
+  if (typeof source === 'string') {
+    if (source.trim()) refs.add(source.trim());
+    return;
+  }
+  if (typeof source !== 'object') return;
+
+  for (const key of ['sprint_id', 'sprintId', 'sprint', 'sprint_name', 'sprintName']) {
+    const value = source[key];
+    if (typeof value === 'string' && value.trim()) refs.add(value.trim());
+  }
+}
+
+function getEventSprintRefs(event: any, direction: 'any' | 'before' | 'after' = 'any'): Set<string> {
+  const refs = new Set<string>();
+  if (direction === 'any') {
+    collectSprintRefs(event, refs);
+    collectSprintRefs(event?.metadata, refs);
+    collectSprintRefs(event?.details, refs);
+  }
+
+  if (direction === 'any' || direction === 'after') {
+    collectSprintRefs(event?.new_state, refs);
+    collectSprintRefs(event?.newState, refs);
+    collectSprintRefs(event?.after, refs);
+    collectSprintRefs(event?.details?.new_state, refs);
+    collectSprintRefs(event?.details?.newState, refs);
+    collectSprintRefs(event?.metadata?.new_state, refs);
+    collectSprintRefs(event?.metadata?.newState, refs);
+  }
+
+  if (direction === 'any' || direction === 'before') {
+    collectSprintRefs(event?.previous_state, refs);
+    collectSprintRefs(event?.previousState, refs);
+    collectSprintRefs(event?.old_state, refs);
+    collectSprintRefs(event?.oldState, refs);
+    collectSprintRefs(event?.before, refs);
+    collectSprintRefs(event?.details?.previous_state, refs);
+    collectSprintRefs(event?.details?.previousState, refs);
+    collectSprintRefs(event?.metadata?.previous_state, refs);
+    collectSprintRefs(event?.metadata?.previousState, refs);
+  }
+
+  return refs;
+}
+
+function refsMatchSprint(refs: Set<string>, identifiers: Set<string>): boolean {
+  for (const ref of refs) {
+    if (identifiers.has(ref)) return true;
+  }
+  return false;
+}
+
+/**
+ * Interprets sprint scope/movement events as membership deltas for one target sprint.
+ * Events without any sprint identity are ignored because project-wide event feeds
+ * otherwise leak additions and removals from unrelated sprints into the chart.
+ */
+export function getSprintMembershipEventDelta(
+  event: any,
+  identifiersInput: Set<string> | string[]
+): boolean | null {
+  if (!event) return null;
+  const identifiers = identifiersInput instanceof Set ? identifiersInput : new Set(identifiersInput.filter(Boolean));
+  const eventType = String(event.event_type || '').toLowerCase().trim();
+
+  if (SPRINT_MOVE_EVENT_TYPES.has(eventType)) {
+    const beforeMatch = refsMatchSprint(getEventSprintRefs(event, 'before'), identifiers);
+    const afterMatch = refsMatchSprint(getEventSprintRefs(event, 'after'), identifiers);
+    if (afterMatch && !beforeMatch) return true;
+    if (beforeMatch && !afterMatch) return false;
+    return null;
+  }
+
+  const targetMatch = refsMatchSprint(getEventSprintRefs(event, 'any'), identifiers);
+  if (!targetMatch) return null;
+  if (SPRINT_ADDED_EVENT_TYPES.has(eventType)) return true;
+  if (SPRINT_REMOVED_EVENT_TYPES.has(eventType)) return false;
+  return null;
+}
+
+function getEventTimeMs(event: any): number {
+  const raw = event?.occurred_at || event?.created_at || event?.timestamp || '';
+  return raw ? new Date(raw).getTime() : NaN;
+}
+
+/**
+ * Reconstructs whether an item belonged to a sprint at a point in time.
+ * Recorded add/remove events are authoritative when present; items without
+ * membership events retain the legacy current-membership fallback because older
+ * rows do not have enough history to invent an assignment date.
+ */
+export function reconstructItemSprintMembershipAt(params: {
+  item: any;
+  events: any[];
+  identifiers: Set<string> | string[];
+  primarySprintId?: string | null;
+  atMs: number;
+}): { belongs: boolean; mode: CfdSprintMembershipMode } {
+  const { item, events, identifiers, primarySprintId, atMs } = params;
+  const idSet = identifiers instanceof Set ? identifiers : new Set(identifiers.filter(Boolean));
+  const currentBelongs = itemBelongsToSprint(item, idSet, primarySprintId);
+
+  const membershipEvents = (events || [])
+    .filter((event) => event?.work_item_id === item?.id)
+    .map((event) => ({
+      atMs: getEventTimeMs(event),
+      delta: getSprintMembershipEventDelta(event, idSet),
+    }))
+    .filter((event) => event.delta !== null && !isNaN(event.atMs))
+    .sort((a, b) => a.atMs - b.atMs) as Array<{ atMs: number; delta: boolean }>;
+
+  if (membershipEvents.length === 0) {
+    return { belongs: currentBelongs, mode: 'current_membership' };
+  }
+
+  // The first known delta implies the opposite state immediately before it:
+  // an addition starts outside the sprint, while a removal starts inside it.
+  let belongs = !membershipEvents[0].delta;
+  for (const event of membershipEvents) {
+    if (event.atMs > atMs) break;
+    belongs = event.delta;
+  }
+
+  return { belongs, mode: 'event_reconstructed' };
+}
+
+export function resolveSprintMembershipMode(
+  items: any[],
+  events: any[],
+  identifiers: Set<string> | string[]
+): CfdSprintMembershipMode {
+  const idSet = identifiers instanceof Set ? identifiers : new Set(identifiers.filter(Boolean));
+  const itemIds = new Set((items || []).map((item) => item?.id).filter(Boolean));
+  const hasMembershipEvents = (events || []).some(
+    (event) =>
+      event?.work_item_id &&
+      itemIds.has(event.work_item_id) &&
+      getSprintMembershipEventDelta(event, idSet) !== null
+  );
+  return hasMembershipEvents ? 'event_reconstructed' : 'current_membership';
+}
+
 /**
  * Builds daily CFD status buckets across a specified date range.
  * Guarantees that the 'complete' status category is monotonically non-decreasing.
@@ -634,7 +820,8 @@ export function generateCfdSeries(
   events: any[],
   startDateStr: string,
   endDateStr: string,
-  projectSettings?: any
+  projectSettings?: any,
+  options?: CfdSeriesOptions
 ): CfdDataPoint[] {
   // Parse date bounds cleanly in UTC to handle timezones and daylight savings without dropping points
   const startParts = (startDateStr || '').split('-').map(Number);
@@ -655,10 +842,17 @@ export function generateCfdSeries(
     dates.push(new Date(ms).toISOString().split('T')[0]);
   }
 
-  // Pre-sort events by occurred_at
+  // Pre-sort events by occurred_at and index them once per item for efficient daily reconstruction
   const sortedEvents = [...(events || [])].sort(
     (a, b) => new Date(a.occurred_at).getTime() - new Date(b.occurred_at).getTime()
   );
+  const eventsByItemId = new Map<string, any[]>();
+  for (const event of sortedEvents) {
+    if (!event?.work_item_id) continue;
+    const existing = eventsByItemId.get(event.work_item_id) || [];
+    existing.push(event);
+    eventsByItemId.set(event.work_item_id, existing);
+  }
 
   // Resolve status classification engine with custom schema & metric rules
   const getCfdCategory = createStatusClassifier(projectSettings);
@@ -687,9 +881,24 @@ export function generateCfdSeries(
         continue; // Item didn't exist yet on this date
       }
 
+      const itemEvents = eventsByItemId.get(item.id) || [];
+
+      if (options?.sprintMembership) {
+        const membership = reconstructItemSprintMembershipAt({
+          item,
+          events: itemEvents,
+          identifiers: options.sprintMembership.identifiers,
+          primarySprintId: options.sprintMembership.primarySprintId,
+          atMs: endOfDayMs,
+        });
+        if (!membership.belongs) {
+          continue;
+        }
+      }
+
       // Reconstruct status at end of this day from events
-      const itemTransitions = sortedEvents.filter(
-        (e) => (e.work_item_id === item.id) && e.event_type === 'status_transition'
+      const itemTransitions = itemEvents.filter(
+        (e) => e.event_type === 'status_transition'
       );
 
       const priorTransitions = itemTransitions.filter(

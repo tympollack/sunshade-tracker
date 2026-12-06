@@ -1,8 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/lib/db';
 import { authenticate } from '@/lib/auth-guard';
-import { generateCfdSeries } from '@/lib/analytics/flow-diagnostics';
-import { itemBelongsToSprint } from '@/lib/sprint-utils';
+import {
+  generateCfdSeries,
+  resolveSprintMembershipMode,
+} from '@/lib/analytics/flow-diagnostics';
+import { fetchAllRows } from '@/lib/services/postgrest-pagination';
+import { resolveProjectSprint } from '@/lib/services/sprintResolutionServer';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_CFD_DAYS = 120;
@@ -91,12 +95,20 @@ export async function GET(
       );
     }
 
-    // 4. Fetch project items and scope events
-    const { data: items, error: itemsErr } = await supabaseAdmin
+    // 4. Fetch all project items with stable pagination (PostgREST caps individual reads at 1000 rows)
+    let itemsQuery: any = supabaseAdmin
       .from('work_items')
       .select('id, title, status, item_type, sprint_id, parent_id, metadata, created_at, updated_at')
-      .eq('project_id', project.id)
-      .is('deleted_at', null);
+      .eq('project_id', project.id);
+
+    if (typeof itemsQuery?.is === 'function') {
+      itemsQuery = itemsQuery.is('deleted_at', null);
+    }
+    if (typeof itemsQuery?.order === 'function') {
+      itemsQuery = itemsQuery.order('id', { ascending: true });
+    }
+
+    const { data: items, error: itemsErr } = await fetchAllRows(itemsQuery);
 
     if (itemsErr) {
       return NextResponse.json(
@@ -105,71 +117,38 @@ export async function GET(
       );
     }
 
-    // 4b. Resolve sprint identifiers (relational sprint + project settings) when sprint context is specified
+    // 4b. Resolve legacy settings IDs through their sprint name before canonical relational lookup
     const sprintIdentifiers = new Set<string>();
     let resolvedSprintId: string | null = sprintParam || null;
     if (sprintParam) {
-      sprintIdentifiers.add(sprintParam);
-      try {
-        let sprintLookup: any = supabaseAdmin
-          .from('sprints')
-          .select('id, name');
-        if (typeof sprintLookup?.eq === 'function') {
-          sprintLookup = sprintLookup.eq('tenant_id', authCtx.tenant.id);
-          if (typeof sprintLookup?.or === 'function') {
-            sprintLookup = sprintLookup.or(`project_id.eq.${project.id},project_id.is.null`);
-          } else {
-            sprintLookup = sprintLookup.eq('project_id', project.id);
-          }
-          if (UUID_REGEX.test(sprintParam)) {
-            sprintLookup = sprintLookup.eq('id', sprintParam);
-          } else {
-            sprintLookup = sprintLookup.eq('name', sprintParam);
-          }
-          const { data: sprintRows } = await sprintLookup;
-          if (Array.isArray(sprintRows) && sprintRows.length > 0) {
-            for (const row of sprintRows) {
-              if (row?.id) {
-                sprintIdentifiers.add(row.id);
-                if (resolvedSprintId === sprintParam || row.id === sprintParam) {
-                  resolvedSprintId = row.id;
-                }
-              }
-              if (row?.name) sprintIdentifiers.add(row.name);
-            }
-          }
-        }
-      } catch {
-        // Fallback safely when sprints table is omitted in mock environments
+      const resolution = await resolveProjectSprint({
+        service: supabaseAdmin,
+        tenantId: authCtx.tenant.id,
+        projectId: project.id,
+        projectSettings: project.settings,
+        sprintIdOrName: sprintParam,
+      });
+      for (const identifier of resolution.identifiers) {
+        sprintIdentifiers.add(identifier);
       }
-
-      const settingSprints = (project as any)?.settings?.sprint_settings?.sprints || [];
-      if (Array.isArray(settingSprints)) {
-        for (const s of settingSprints) {
-          if (
-            s &&
-            (sprintIdentifiers.has(s.id) ||
-              sprintIdentifiers.has(s.name) ||
-              s.id === sprintParam ||
-              s.name === sprintParam)
-          ) {
-            if (s.id) sprintIdentifiers.add(s.id);
-            if (s.name) sprintIdentifiers.add(s.name);
-          }
-        }
-      }
+      resolvedSprintId = resolution.resolvedSprintId || resolvedSprintId;
     }
 
     let events: any[] = [];
     try {
-      const historyStart = new Date(startMs - MAX_CFD_DAYS * 24 * 60 * 60 * 1000).toISOString();
-
-      const { data: evData, error: evErr } = await supabaseAdmin
+      let eventsQuery: any = supabaseAdmin
         .from('sprint_events')
         .select('*')
-        .eq('project_id', project.id)
-        .gte('occurred_at', historyStart)
-        .order('occurred_at', { ascending: true });
+        .eq('project_id', project.id);
+
+      if (typeof eventsQuery?.order === 'function') {
+        eventsQuery = eventsQuery.order('occurred_at', { ascending: true });
+        if (typeof eventsQuery?.order === 'function') {
+          eventsQuery = eventsQuery.order('id', { ascending: true });
+        }
+      }
+
+      const { data: evData, error: evErr } = await fetchAllRows(eventsQuery);
 
       if (evErr) {
         return NextResponse.json(
@@ -181,18 +160,22 @@ export async function GET(
         events = evData;
       }
     } catch {
-      // sprint_events table fallback
+      // sprint_events table fallback for legacy mock/local environments without the table
     }
 
-    // 5. Generate daily CFD series (project-wide and strictly sprint-scoped when sprint_id provided)
+    // 5. Generate daily CFD series. Sprint scope reconstructs membership per day from
+    // recorded scope events instead of applying today's assignment backwards through history.
     const projectSeries = generateCfdSeries(items || [], events, startDate, endDate, project.settings);
-    const sprintScopedItems = sprintParam
-      ? (items || []).filter((it: any) =>
-          itemBelongsToSprint(it, sprintIdentifiers, resolvedSprintId)
-        )
-      : items || [];
+    const sprintMembershipMode = sprintParam
+      ? resolveSprintMembershipMode(items || [], events, sprintIdentifiers)
+      : null;
     const sprintSeries = sprintParam
-      ? generateCfdSeries(sprintScopedItems, events, startDate, endDate, project.settings)
+      ? generateCfdSeries(items || [], events, startDate, endDate, project.settings, {
+          sprintMembership: {
+            identifiers: sprintIdentifiers,
+            primarySprintId: resolvedSprintId,
+          },
+        })
       : projectSeries;
 
     return NextResponse.json({
@@ -207,6 +190,7 @@ export async function GET(
         ? {
             sprint_series: sprintSeries,
             project_series: projectSeries,
+            sprint_membership_mode: sprintMembershipMode,
           }
         : {}),
     });

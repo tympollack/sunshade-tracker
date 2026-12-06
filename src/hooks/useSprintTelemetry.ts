@@ -4,7 +4,7 @@ import { useState, useEffect, useCallback, useMemo } from 'react';
 import { KpiMetrics } from '@/components/analytics/KpiMetricCards';
 import { BurndownDataPoint } from '@/components/analytics/BurndownChart';
 import { ScopeChurnData } from '@/components/analytics/ScopeChurnWaterfall';
-import { CfdDataPoint } from '@/lib/analytics/flow-diagnostics';
+import type { CfdDataPoint, CfdSprintMembershipMode } from '@/lib/analytics/flow-diagnostics';
 import { MonteCarloSimulationResult, runMonteCarloSimulation } from '@/lib/analytics/monte-carlo';
 import { ProjectTelemetry, PortfolioFailedProject, alignFilteredHistoricalVelocities } from '@/lib/analytics/portfolio-aggregator';
 import { calculateRollingVelocity, calculateSayDoRatio, calculateSprintVolatility } from '@/lib/analytics/velocity-forecaster';
@@ -31,6 +31,7 @@ export interface UseSprintTelemetryResult {
   churnData: ScopeChurnData;
   cfdData: CfdDataPoint[];
   cfdProjectData: CfdDataPoint[];
+  cfdMembershipMode: CfdSprintMembershipMode | null;
   monteCarlo: MonteCarloSimulationResult | null;
   simulationVelocities: number[];
   forecastStartDate: string;
@@ -74,6 +75,7 @@ export function useSprintTelemetry({
   });
   const [cfdData, setCfdData] = useState<CfdDataPoint[]>([]);
   const [cfdProjectData, setCfdProjectData] = useState<CfdDataPoint[]>([]);
+  const [cfdMembershipMode, setCfdMembershipMode] = useState<CfdSprintMembershipMode | null>(null);
   const [isCfdLoading, setIsCfdLoading] = useState(false);
   const [cfdError, setCfdError] = useState<string | null>(null);
   const [monteCarlo, setMonteCarlo] = useState<MonteCarloSimulationResult | null>(null);
@@ -279,6 +281,7 @@ export function useSprintTelemetry({
         if (!cfdRes) {
           setCfdData([]);
           setCfdProjectData([]);
+          setCfdMembershipMode(null);
         } else if (cfdRes.ok) {
           const cfdJson = await cfdRes.json();
           if (Array.isArray(cfdJson.series)) {
@@ -291,6 +294,12 @@ export function useSprintTelemetry({
           } else {
             setCfdProjectData([]);
           }
+          setCfdMembershipMode(
+            cfdJson.sprint_membership_mode === 'event_reconstructed' ||
+              cfdJson.sprint_membership_mode === 'current_membership'
+              ? cfdJson.sprint_membership_mode
+              : null
+          );
         } else {
           const errData = await cfdRes.json().catch(() => ({}));
           setCfdError(errData.error || `Failed to fetch CFD telemetry (${cfdRes.status})`);
@@ -351,6 +360,7 @@ export function useSprintTelemetry({
     churnData,
     cfdData,
     cfdProjectData,
+    cfdMembershipMode,
     monteCarlo,
     simulationVelocities,
     forecastStartDate,

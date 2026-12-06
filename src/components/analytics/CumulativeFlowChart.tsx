@@ -2,7 +2,7 @@
 
 import React, { useState } from 'react';
 import { AreaChart, HelpCircle, ChevronLeft, ChevronRight, RotateCcw, X, ArrowUpRight } from 'lucide-react';
-import { CfdDataPoint } from '@/lib/analytics/flow-diagnostics';
+import type { CfdDataPoint, CfdSprintMembershipMode } from '@/lib/analytics/flow-diagnostics';
 import { useChartDateZoom, type ChunkWindowPreset } from '@/hooks/useChartDateZoom';
 
 export type CfdTimeWindow = '14D' | '30D' | 'Sprint to Date' | 'Full Sprint';
@@ -13,6 +13,8 @@ export interface CumulativeFlowChartProps {
   data: CfdDataPoint[];
   /** Optional project-wide multi-sprint CFD series to enable switching between sprint scope and project totals. */
   projectData?: CfdDataPoint[];
+  /** Describes whether sprint membership was reconstructed from scope events or uses current membership fallback. */
+  sprintMembershipMode?: CfdSprintMembershipMode | null;
   sprintName?: string;
   initialContextScope?: CfdContextScope;
   onContextScopeChange?: (scope: CfdContextScope) => void;
@@ -40,15 +42,18 @@ export function clampSeriesToHorizon<T extends { date: string }>(
   options?: {
     sprintEndDate?: string | null;
     today?: string;
+    /** Sprint scope caps elapsed rolling windows at sprint end; project scope uses latest elapsed project data. */
+    capAtSprintEnd?: boolean;
   }
 ): T[] {
   if (!data || data.length === 0) return [];
   const todayISO = (options?.today || new Date().toISOString()).split('T')[0];
   const sprintEndISO = options?.sprintEndDate ? options.sprintEndDate.split('T')[0] : null;
-  const horizonEndISO = sprintEndISO && sprintEndISO < todayISO ? sprintEndISO : todayISO;
+  const capAtSprintEnd = options?.capAtSprintEnd !== false;
+  const horizonEndISO = capAtSprintEnd && sprintEndISO && sprintEndISO < todayISO ? sprintEndISO : todayISO;
 
   if (timeWindow === 'Full Sprint') {
-    if (sprintEndISO) {
+    if (capAtSprintEnd && sprintEndISO) {
       const withinSprint = data.filter((d) => !d.date || d.date <= sprintEndISO);
       return withinSprint.length > 0 ? withinSprint : data;
     }
@@ -190,6 +195,7 @@ const LOCAL_STORAGE_HIDE_UNSTARTED_KEY = 'trk_cfd_hide_unstarted';
 export function CumulativeFlowChart({
   data,
   projectData = [],
+  sprintMembershipMode = null,
   sprintName,
   initialContextScope = 'sprint',
   onContextScopeChange,
@@ -279,16 +285,25 @@ export function CumulativeFlowChart({
   // - 'Sprint to Date' (default): clamps at min(sprint.end_date, today) so future unelapsed dates do not compress active curves.
   // - '14D' and '30D': filter down to the most recent 14 or 30 elapsed days.
   // - 'Full Sprint': preserves the entire timeline series up to sprint.end_date.
+  const capAtSprintEnd = effectiveContextScope !== 'project';
   const presetData = React.useMemo(() => {
-    return clampSeriesToHorizon(scopedData, timeWindow, { sprintEndDate, today });
-  }, [scopedData, timeWindow, sprintEndDate, today]);
+    return clampSeriesToHorizon(scopedData, timeWindow, {
+      sprintEndDate,
+      today,
+      capAtSprintEnd,
+    });
+  }, [scopedData, timeWindow, sprintEndDate, today, capAtSprintEnd]);
 
   const zoom = useChartDateZoom({
     data: presetData,
-    sprintStartDate,
-    sprintEndDate,
+    sprintStartDate: capAtSprintEnd ? sprintStartDate : null,
+    sprintEndDate: capAtSprintEnd ? sprintEndDate : null,
     today,
   });
+
+  React.useEffect(() => {
+    zoom.resetZoom();
+  }, [effectiveContextScope, zoom.resetZoom]);
 
   const displayData = zoom.visibleData;
 
@@ -430,7 +445,9 @@ export function CumulativeFlowChart({
           <p className="text-xs text-slate-400 mt-0.5" data-testid="cfd-scope-subtitle">
             {hasProjectScopeSeries
               ? effectiveContextScope === 'sprint'
-                ? 'Scoped to selected sprint (complete, WIP, not started & unplanned)'
+                ? sprintMembershipMode === 'event_reconstructed'
+                  ? 'Scoped to selected sprint; scope events applied where recorded, current membership otherwise'
+                  : 'Scoped to selected sprint using current membership when scope events are unavailable'
                 : 'Project-wide multi-sprint totals across all sprints & backlog'
               : 'WIP inventory, bottleneck discovery, and delivery flow progression'}
           </p>

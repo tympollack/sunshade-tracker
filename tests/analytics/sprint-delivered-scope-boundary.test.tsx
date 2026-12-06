@@ -222,4 +222,183 @@ describe('TASK-TRK-SPRINT-DELIVERED-SCOPE-BOUNDARY: Sprint Delivered vs Multi-Sp
     expect(r.projectCompletedPoints).toBe(16);
     expect(r.projectTotalPoints).toBe(16);
   });
+
+  it('resolves legacy settings sprint IDs to canonical relational assignments in health reports', async () => {
+    const q4Id = '11111111-1111-4111-8111-111111111111';
+
+    (supabaseAdmin.from as any).mockImplementation((table: string) => {
+      if (table === 'tenants') {
+        const b: any = {
+          eq: vi.fn().mockImplementation(() => b),
+          is: vi.fn().mockImplementation(() => b),
+          maybeSingle: vi.fn().mockResolvedValue({
+            data: { id: 't-1', name: 'SunShade', slug: 'sunshade', tier: 'pro' },
+            error: null,
+          }),
+        };
+        return { select: vi.fn().mockReturnValue(b) };
+      }
+      if (table === 'projects') {
+        const b: any = {
+          eq: vi.fn().mockImplementation(() => b),
+          is: vi.fn().mockResolvedValue({
+            data: [
+              {
+                id: 'proj-1',
+                name: 'Tracker',
+                slug: 'sunshade-tracker',
+                settings: {
+                  sprint_settings: {
+                    sprints: [{ id: 'sprint-q4', name: 'Sprint 2026-Q4', status: 'active' }],
+                  },
+                },
+              },
+            ],
+            error: null,
+          }),
+        };
+        return { select: vi.fn().mockReturnValue(b) };
+      }
+      if (table === 'sprints') {
+        const filters = new Map<string, any>();
+        const b: any = {
+          eq: vi.fn().mockImplementation((field: string, value: any) => {
+            filters.set(field, value);
+            return b;
+          }),
+          in: vi.fn().mockImplementation(() => b),
+          neq: vi.fn().mockImplementation(() => b),
+          lte: vi.fn().mockImplementation(() => b),
+          order: vi.fn().mockImplementation(() => b),
+          limit: vi.fn().mockResolvedValue({ data: [], error: null }),
+          maybeSingle: vi.fn().mockImplementation(() => {
+            const matchesCanonicalLookup =
+              filters.get('name') === 'Sprint 2026-Q4' || filters.get('id') === q4Id;
+            return Promise.resolve({
+              data: matchesCanonicalLookup
+                ? {
+                    id: q4Id,
+                    name: 'Sprint 2026-Q4',
+                    status: 'active',
+                    is_active: true,
+                    project_id: 'proj-1',
+                    committed_points: 10,
+                  }
+                : null,
+              error: null,
+            });
+          }),
+        };
+        return { select: vi.fn().mockReturnValue(b) };
+      }
+      if (table === 'work_items') {
+        const b: any = {
+          eq: vi.fn().mockImplementation(() => b),
+          is: vi.fn().mockResolvedValue({
+            data: [
+              {
+                id: 'task-q4-1',
+                project_id: 'proj-1',
+                parent_id: null,
+                sprint_id: q4Id,
+                status: 'complete',
+                title: 'Canonical Q4 task',
+                item_type: 'task',
+                metadata: { sprint: 'Sprint 2026-Q4', story_points: 5 },
+                created_at: '2026-10-01T00:00:00.000Z',
+                updated_at: '2026-10-05T00:00:00.000Z',
+              },
+            ],
+            error: null,
+          }),
+        };
+        return { select: vi.fn().mockReturnValue(b) };
+      }
+      return { select: vi.fn().mockReturnValue({ data: [], error: null }) };
+    });
+
+    const report = await getSprintHealthReport('sunshade', 'sprint-q4', 'proj-1');
+    expect(report.sprintId).toBe(q4Id);
+    expect(report.completedPoints).toBe(5);
+    expect(report.projectCompletedPoints).toBe(5);
+  });
+
+  it('paginates sprint health work item reads beyond the first PostgREST page', async () => {
+    const q4Id = '11111111-1111-4111-8111-111111111111';
+    const mockWorkItems = Array.from({ length: 1001 }, (_, idx) => ({
+      id: `task-${idx}`,
+      project_id: 'proj-1',
+      parent_id: null,
+      sprint_id: q4Id,
+      status: 'complete',
+      title: `Task ${idx}`,
+      item_type: 'task',
+      metadata: { sprint: 'Sprint 2026-Q4', story_points: 1 },
+      created_at: '2026-10-01T00:00:00.000Z',
+      updated_at: '2026-10-05T00:00:00.000Z',
+    }));
+
+    (supabaseAdmin.from as any).mockImplementation((table: string) => {
+      if (table === 'tenants') {
+        const b: any = {
+          eq: vi.fn().mockImplementation(() => b),
+          is: vi.fn().mockImplementation(() => b),
+          maybeSingle: vi.fn().mockResolvedValue({
+            data: { id: 't-1', name: 'SunShade', slug: 'sunshade', tier: 'pro' },
+            error: null,
+          }),
+        };
+        return { select: vi.fn().mockReturnValue(b) };
+      }
+      if (table === 'projects') {
+        const b: any = {
+          eq: vi.fn().mockImplementation(() => b),
+          is: vi.fn().mockResolvedValue({
+            data: [{ id: 'proj-1', name: 'Tracker', slug: 'sunshade-tracker', settings: {} }],
+            error: null,
+          }),
+        };
+        return { select: vi.fn().mockReturnValue(b) };
+      }
+      if (table === 'sprints') {
+        const b: any = {
+          eq: vi.fn().mockImplementation(() => b),
+          in: vi.fn().mockImplementation(() => b),
+          neq: vi.fn().mockImplementation(() => b),
+          lte: vi.fn().mockImplementation(() => b),
+          order: vi.fn().mockImplementation(() => b),
+          limit: vi.fn().mockResolvedValue({ data: [], error: null }),
+          maybeSingle: vi.fn().mockResolvedValue({
+            data: {
+              id: q4Id,
+              name: 'Sprint 2026-Q4',
+              status: 'active',
+              is_active: true,
+              project_id: 'proj-1',
+              committed_points: 2000,
+            },
+            error: null,
+          }),
+        };
+        return { select: vi.fn().mockReturnValue(b) };
+      }
+      if (table === 'work_items') {
+        const wb: any = {
+          eq: vi.fn().mockImplementation(() => wb),
+          is: vi.fn().mockImplementation(() => wb),
+          order: vi.fn().mockImplementation(() => wb),
+          range: vi.fn().mockImplementation((from: number, to: number) =>
+            Promise.resolve({ data: mockWorkItems.slice(from, to + 1), error: null })
+          ),
+        };
+        return { select: vi.fn().mockReturnValue(wb) };
+      }
+      return { select: vi.fn().mockReturnValue({ data: [], error: null }) };
+    });
+
+    const report = await getSprintHealthReport('sunshade', q4Id, 'proj-1');
+    expect(report.completedPoints).toBe(1001);
+    expect(report.projectCompletedPoints).toBe(1001);
+    expect(report.projectTotalPoints).toBe(1001);
+  });
 });
