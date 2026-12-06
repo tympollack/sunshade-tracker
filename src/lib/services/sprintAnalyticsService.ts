@@ -230,6 +230,8 @@ export interface SprintAnalyticsInput {
   };
   historicalSprints?: HistoricalSprint[];
   items?: WorkItemLifecycleData[];
+  /** Optional full project item list to compute separate project-wide / multi-sprint delivered totals. */
+  projectScopeItems?: WorkItemLifecycleData[];
   events?: SprintEventData[];
   startDate?: string | null;
   endDate?: string | null;
@@ -251,6 +253,12 @@ export interface SprintHealthReport {
   committedPoints: number;
   currentSprintPoints: number;
   completedPoints: number;
+  /** Sprint-scoped delivered points (identical to completedPoints, explicit boundary alias). */
+  sprintDeliveredPoints?: number;
+  /** Project-wide / multi-sprint completed leaf points across all project items when available. */
+  projectCompletedPoints?: number;
+  /** Project-wide leaf points across all sprints/backlog when available. */
+  projectTotalPoints?: number;
   remainingPoints: number;
   inProgressPoints: number;
   pointsAddedMidSprint: number;
@@ -917,6 +925,24 @@ export function computeSprintAnalytics(input: SprintAnalyticsInput): SprintHealt
   const runwayLocked = isActive && isRunwayEnforced && runwayElapsedRatio > (rules.late_runway_threshold ?? 1.0);
   const capacityRemaining = Math.max(0, committed - totalCurrentPoints);
 
+  let projectCompletedPoints: number | undefined;
+  let projectTotalPoints: number | undefined;
+  if (Array.isArray(input.projectScopeItems)) {
+    const projectLeafItems = getSprintLeafItems(input.projectScopeItems);
+    let projComp = 0;
+    let projTotal = 0;
+    for (const it of projectLeafItems) {
+      const pts = getItemPoints(it, metricKey);
+      projTotal += pts;
+      const st = String(it.status || '').toLowerCase().trim();
+      if (effectiveCompletedStatuses.has(st)) {
+        projComp += pts;
+      }
+    }
+    projectCompletedPoints = projComp;
+    projectTotalPoints = projTotal;
+  }
+
   const periodFields: Partial<SprintHealthReport> = {};
   if (input.startDate && input.endDate) {
     const period = computePeriodScopedTelemetry({
@@ -962,6 +988,9 @@ export function computeSprintAnalytics(input: SprintAnalyticsInput): SprintHealt
     committedPoints: committed,
     currentSprintPoints: totalCurrentPoints,
     completedPoints,
+    sprintDeliveredPoints: completedPoints,
+    ...(projectCompletedPoints !== undefined ? { projectCompletedPoints } : {}),
+    ...(projectTotalPoints !== undefined ? { projectTotalPoints } : {}),
     remainingPoints,
     inProgressPoints,
     pointsAddedMidSprint,

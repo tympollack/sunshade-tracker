@@ -357,3 +357,42 @@ export function calculateSprintMacroPoints(
     return acc + getItemWorkMetric(it, metricKeyOrSettings);
   }, 0);
 }
+
+const SPRINT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Determines whether a work item belongs to a target sprint using relational `sprint_id`
+ * as the primary source of truth when present, falling back to `metadata.sprint` / `metadata.sprint_id`
+ * for legacy/settings-only sprints while preventing stale metadata from leaking items moved to another sprint.
+ */
+export function itemBelongsToSprint(
+  item: { sprint_id?: string | null; metadata?: Record<string, any> | null } | null | undefined,
+  identifiers: Set<string> | string[],
+  primarySprintId?: string | null
+): boolean {
+  if (!item) return false;
+  const idSet = identifiers instanceof Set ? identifiers : new Set(identifiers.filter(Boolean));
+  const relSprintId =
+    typeof item.sprint_id === 'string' && item.sprint_id.trim() ? item.sprint_id.trim() : null;
+
+  if (relSprintId) {
+    if (idSet.has(relSprintId)) return true;
+    if (primarySprintId && SPRINT_UUID_RE.test(primarySprintId)) {
+      return relSprintId === primarySprintId;
+    }
+    return false;
+  }
+
+  const metaSprintId =
+    typeof item.metadata?.sprint_id === 'string' && item.metadata.sprint_id.trim()
+      ? item.metadata.sprint_id.trim()
+      : null;
+  const metaSprintName =
+    typeof item.metadata?.sprint === 'string' && item.metadata.sprint.trim()
+      ? item.metadata.sprint.trim()
+      : null;
+
+  return Boolean(
+    (metaSprintId && idSet.has(metaSprintId)) || (metaSprintName && idSet.has(metaSprintName))
+  );
+}

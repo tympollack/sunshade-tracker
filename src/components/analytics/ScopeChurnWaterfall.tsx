@@ -19,6 +19,8 @@ export interface ScopeChurnData {
   addedPoints: number;
   droppedPoints: number;
   finalDelivered: number;
+  /** Optional project-wide / multi-sprint completed total, kept distinct from sprint finalDelivered. */
+  projectCompletedPoints?: number;
 }
 
 interface ScopeChurnWaterfallProps {
@@ -132,16 +134,27 @@ export function ScopeChurnWaterfall({ data, isLoading = false }: ScopeChurnWater
           </p>
         </div>
 
-        {baseline > 0 && (
-          <Tooltip
-            content="Current total sprint commitment (Baseline + Added Creep - Dropped)"
-            data-testid="tooltip-net-scope-pill"
-          >
-            <div className="text-xs text-slate-400 font-mono cursor-help">
-              Net Scope: <span className="text-slate-200 font-bold">{netTarget} pts</span>
-            </div>
-          </Tooltip>
-        )}
+        <div className="flex items-center gap-2 shrink-0">
+          {baseline > 0 && (
+            <Tooltip
+              content="Current total sprint commitment (Baseline + Added Creep - Dropped)"
+              data-testid="tooltip-net-scope-pill"
+            >
+              <div className="text-xs text-slate-400 font-mono cursor-help">
+                Net Scope: <span className="text-slate-200 font-bold">{netTarget} pts</span>
+              </div>
+            </Tooltip>
+          )}
+          {typeof data?.projectCompletedPoints === 'number' && (
+            <span
+              data-testid="waterfall-project-delivered-total"
+              className="px-2 py-0.5 rounded bg-slate-800/80 border border-slate-700/80 text-[11px] font-mono text-slate-300"
+              title="Cumulative completed leaf points across all project sprints (separate from this sprint's Delivered bar)"
+            >
+              Project Total: {data.projectCompletedPoints} pts
+            </span>
+          )}
+        </div>
       </div>
 
       {/* Waterfall Visualization Canvas */}

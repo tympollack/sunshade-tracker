@@ -13,6 +13,7 @@ import { formatShortWindowDate } from './ScopeVolatilityCard';
 export interface CommitmentCardProps {
   committedPoints?: number;
   deliveredPoints?: number;
+  projectCompletedPoints?: number;
   sayDoRatio?: number;
   scopeVolatility?: number;
   volatilityThreshold?: number;
@@ -27,6 +28,7 @@ export interface CommitmentCardProps {
 export function CommitmentCard({
   committedPoints,
   deliveredPoints,
+  projectCompletedPoints,
   sayDoRatio,
   scopeVolatility = 0,
   volatilityThreshold = 20,
@@ -129,6 +131,14 @@ export function CommitmentCard({
             data-testid="commitment-window-caption"
           >
             Window: {formatShortWindowDate(windowStartDate)} – {formatShortWindowDate(windowEndDate)} · Full sprint baseline: {formatSayDoPercentage(baselinePct)}
+          </div>
+        )}
+        {typeof projectCompletedPoints === 'number' && typeof effectiveDelivered === 'number' && (
+          <div
+            className="mt-1.5 text-[11px] text-slate-500 font-mono"
+            data-testid="commitment-scope-breakdown"
+          >
+            Sprint delivered: {effectiveDelivered} pts · Project total (all sprints): {projectCompletedPoints} pts
           </div>
         )}
       </div>

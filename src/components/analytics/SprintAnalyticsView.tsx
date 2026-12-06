@@ -33,6 +33,7 @@ export interface SprintAnalyticsViewProps {
   burndownData?: BurndownDataPoint[];
   churnData?: ScopeChurnData;
   cfdData?: CfdDataPoint[];
+  cfdProjectData?: CfdDataPoint[];
   monteCarlo?: MonteCarloSimulationResult | null;
   projectSlug: string;
   tenantSlug?: string;
@@ -60,6 +61,7 @@ function SprintAnalyticsViewContent({
   burndownData = [],
   churnData,
   cfdData = [],
+  cfdProjectData = [],
   monteCarlo = null,
   projectSlug,
   tenantSlug,
@@ -287,6 +289,8 @@ function SprintAnalyticsViewContent({
         <section className="w-full">
           <CumulativeFlowChart
             data={cfdData}
+            projectData={cfdProjectData}
+            sprintName={selectedSprintId}
             isLoading={isCfdLoading && (!cfdData || cfdData.length === 0)}
             isValidating={isValidating || isRefreshing || isCfdLoading}
             error={cfdError}
@@ -322,6 +326,7 @@ export function SprintAnalyticsView({
   burndownData = [],
   churnData,
   cfdData = [],
+  cfdProjectData = [],
   monteCarlo = null,
   projectSlug,
   tenantSlug,
@@ -354,6 +359,7 @@ export function SprintAnalyticsView({
         burndownData={burndownData}
         churnData={churnData}
         cfdData={cfdData}
+        cfdProjectData={cfdProjectData}
         monteCarlo={monteCarlo}
         projectSlug={projectSlug}
         tenantSlug={tenantSlug}
