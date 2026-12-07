@@ -17,9 +17,9 @@ The Fumadocs-ready source for the ecosystem documentation portal lives in `docs/
 | [docs/setup.mdx](docs/setup.mdx) | Local setup, zero-secret smoke testing, environment variables, and verification commands. |
 | [AGENTS.md](AGENTS.md) | Contributor and AI-agent rules for this repository. |
 
-The running application also exposes product help at `/docs`.
+Product documentation is consolidated in the [SunShade Docs portal](https://docs.sunshade.icu/docs/apps/sunshade-tracker).
 
-That in-app page is separate from the portable `docs/` directory used by the documentation portal.
+Visits to `/docs` permanently redirect (`308`) to `https://docs.sunshade.icu/docs/apps/sunshade-tracker`.
 
 ## Hostnames
 
@@ -76,6 +76,47 @@ Target pull requests at `staging` unless a maintainer explicitly approves anothe
 | POST | `/api/v1/webhooks/ecosystem` | Signed PatchWork and Project Valerie event ingestion. |
 
 The complete verified API surface is documented in [docs/architecture.mdx](docs/architecture.mdx).
+
+### `POST /api/v1/items/ingest`
+
+Headless agents and CI pipelines authenticate with a workspace API key (`Authorization: Bearer <YOUR_TENANT_API_KEY>` or `x-api-key`) and submit batch payloads. Same-batch parent items are resolved via `parent_ref_id` and upserted idempotently by `external_ref_id`.
+
+```http
+POST https://track.sunshade.icu/api/v1/items/ingest
+Authorization: Bearer <YOUR_TENANT_API_KEY>
+Content-Type: application/json
+
+{
+  "project_slug": "portfolio",
+  "items": [
+    {
+      "external_ref_id": "SPEC-HUB-11",
+      "title": "Deploy Sovereign Event Bus to PatchWork",
+      "description": "Auto-generate maintenance tasks from citizen reports.",
+      "item_type": "story",
+      "status": "in_progress",
+      "assignee": "tympollack",
+      "metadata": {
+        "complexity": 3,
+        "priority": "High",
+        "origin_agent": "Gemini Spark"
+      }
+    },
+    {
+      "external_ref_id": "TASK-HUB-11-A",
+      "parent_ref_id": "SPEC-HUB-11",
+      "title": "Implement POST /api/events Webhook Route",
+      "item_type": "task",
+      "status": "planned",
+      "metadata": {
+        "complexity": 1
+      }
+    }
+  ]
+}
+```
+
+For multi-project submissions (up to 25 batches and 500 total items per request), pass a `batches` array of `{ project_slug, items }` objects instead of top-level `project_slug` and `items`.
 
 ## Repository boundaries
 

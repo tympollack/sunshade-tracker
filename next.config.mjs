@@ -5,6 +5,20 @@ const nextConfig = {
     ignoreDuringBuilds: true,
   },
   transpilePackages: ['@digitalcanopy/ui', '@digitalcanopy/supabase'],
+  async redirects() {
+    return [
+      {
+        source: '/docs',
+        destination: 'https://docs.sunshade.icu/docs/apps/sunshade-tracker',
+        permanent: true,
+      },
+      {
+        source: '/docs/:path*',
+        destination: 'https://docs.sunshade.icu/docs/apps/sunshade-tracker',
+        permanent: true,
+      },
+    ];
+  },
   webpack: (config) => {
     config.resolve = config.resolve || {};
     config.resolve.alias = {

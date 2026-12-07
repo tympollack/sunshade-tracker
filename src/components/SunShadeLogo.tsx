@@ -45,7 +45,7 @@ export interface SunShadeLogoProps {
 
 const SIZE_MAP = {
   xs: { icon: 20, text: 'text-sm', tagline: 'text-[9px]' },
-  sm: { icon: 28, text: 'text-base', tagline: 'text-[10px]' },
+  sm: { icon: 28, text: 'text-sm sm:text-base', tagline: 'text-[10px]' },
   md: { icon: 36, text: 'text-lg', tagline: 'text-[11px]' },
   lg: { icon: 48, text: 'text-2xl', tagline: 'text-xs' },
   xl: { icon: 64, text: 'text-3xl', tagline: 'text-sm' },
@@ -181,7 +181,7 @@ export function SunShadeLogo({
   const content = (
     <div
       data-testid="sunshade-logo"
-      className={`inline-flex items-center gap-2.5 select-none shrink-0 min-w-0 ${
+      className={`inline-flex items-center gap-1.5 sm:gap-2.5 select-none shrink-0 min-w-0 ${
         variant === 'stacked' ? 'flex-col text-center' : 'flex-row'
       } transition-transform duration-200 group-hover:scale-[1.01] ${className}`}
     >
@@ -208,12 +208,12 @@ export function SunShadeLogo({
               : ''
           }`}
         >
-          <div className="flex items-center gap-2">
-            <span className={`font-extrabold tracking-tight text-white ${textClass}`}>
+          <div className="flex items-center gap-1.5 sm:gap-2">
+            <span className={`font-extrabold tracking-tight text-white whitespace-nowrap ${textClass}`}>
               SunShade <span className="text-emerald-400">Tracker</span>
             </span>
             {showBadge && (
-              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-950/80 text-emerald-300 border border-emerald-800/60 uppercase tracking-wider">
+              <span className="text-[9px] sm:text-[10px] font-bold px-1.5 sm:px-2 py-0.5 rounded-full bg-emerald-950/80 text-emerald-300 border border-emerald-800/60 uppercase tracking-wider whitespace-nowrap">
                 {badgeText}
               </span>
             )}
