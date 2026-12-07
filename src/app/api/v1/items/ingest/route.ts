@@ -1,3 +1,44 @@
+/**
+ * @fileoverview Batch Work Item Ingest Endpoint (`POST /api/v1/items/ingest`)
+ *
+ * Authenticates via Supabase session cookie or workspace API key:
+ *   - `Authorization: Bearer <YOUR_TENANT_API_KEY>` (or `x-api-key: <YOUR_TENANT_API_KEY>`)
+ *   - `Content-Type: application/json`
+ *
+ * Supports two mutually exclusive request modes:
+ * 1. **Single-project mode** (`project_slug` + non-empty `items` array):
+ *    ```json
+ *    {
+ *      "project_slug": "portfolio",
+ *      "items": [
+ *        {
+ *          "external_ref_id": "SPEC-HUB-11",
+ *          "title": "Deploy Sovereign Event Bus to PatchWork",
+ *          "description": "Auto-generate maintenance tasks from citizen reports.",
+ *          "item_type": "story",
+ *          "status": "in_progress",
+ *          "assignee": "tympollack",
+ *          "metadata": { "complexity": 3, "priority": "High", "origin_agent": "Gemini Spark" }
+ *        },
+ *        {
+ *          "external_ref_id": "TASK-HUB-11-A",
+ *          "parent_ref_id": "SPEC-HUB-11",
+ *          "title": "Implement POST /api/events Webhook Route",
+ *          "item_type": "task",
+ *          "status": "planned",
+ *          "metadata": { "complexity": 1 }
+ *        }
+ *      ]
+ *    }
+ *    ```
+ * 2. **Multi-project batch mode** (`batches`: up to 25 project batches, 500 items total).
+ *
+ * Behavior:
+ * - Idempotently upserts items by `(project_id, external_ref_id)` and clears `deleted_at` on restore.
+ * - Resolves `parent_ref_id` within the same batch first, then against existing active items.
+ * - Validates optional `override_project_slug`, `override_sprint`, and `override_assignee` fields.
+ * - Records audit logs, dispatches assignee notifications, and triggers project automations.
+ */
 import { NextRequest, NextResponse, after } from 'next/server';
 import { supabaseAdmin } from '@/lib/db';
 import { authenticate } from '@/lib/auth-guard';
