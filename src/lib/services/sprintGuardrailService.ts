@@ -154,6 +154,24 @@ export function isFeatureStory(
 }
 
 /**
+ * Checks whether an item carries a configured emergency override priority.
+ */
+export function isEmergencyPriority(
+  item?: Partial<WorkItem> | any,
+  rulesParam?: MetricRules
+): boolean {
+  if (!item) return false;
+  const rules = resolveMetricRules(rulesParam);
+  const itemPriority = String(item.metadata?.priority || item.priority || '')
+    .toUpperCase()
+    .trim();
+  if (!itemPriority) return false;
+  return (rules.emergency_priorities || []).some(
+    (p: string) => p.toUpperCase().trim() === itemPriority
+  );
+}
+
+/**
  * Pure validation engine for sprint intake. Isolated with 0 external database calls.
  */
 export function validateSprintIntakePure(params: {
@@ -179,11 +197,7 @@ export function validateSprintIntakePure(params: {
     sprint?.metadata?.work_unit_field;
 
   // 1. Check Emergency Override flag (using configured emergency priorities)
-  const itemPriority = String(
-    incomingItem.metadata?.priority || incomingItem.priority || ''
-  ).toUpperCase().trim();
-  const isP0Item = rules.emergency_priorities.some((p: string) => p.toUpperCase().trim() === itemPriority);
-  const isEmergency = isP0Item;
+  const isEmergency = isEmergencyPriority(incomingItem, rules);
 
   if (isEmergency) {
     return {

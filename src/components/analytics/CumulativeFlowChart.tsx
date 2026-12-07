@@ -76,13 +76,8 @@ export function clampSeriesToHorizon<T extends { date: string }>(
   });
 
   if (timeWindow === '14D' || timeWindow === '30D') {
-    const effectiveSeries =
-      clampedToDate.length > 0
-        ? clampedToDate
-        : capAtSprintEnd && (sprintStartISO || sprintEndISO)
-        ? []
-        : data;
-    if (effectiveSeries.length === 0) return [];
+    if (clampedToDate.length === 0) return [];
+    const effectiveSeries = clampedToDate;
     const windowDays = timeWindow === '14D' ? 14 : 30;
     const lastDateStr = effectiveSeries[effectiveSeries.length - 1]?.date;
     if (lastDateStr && /^\d{4}-\d{2}-\d{2}/.test(lastDateStr)) {

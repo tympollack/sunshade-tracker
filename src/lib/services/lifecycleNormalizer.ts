@@ -192,6 +192,22 @@ export function resolveItemLifecycle(
     return 'staging';
   }
 
+  const inProgressBucket =
+    projectSettings.in_progress_statuses || projectSettings.sprint_metrics?.in_progress_statuses;
+  if (
+    Array.isArray(inProgressBucket) &&
+    inProgressBucket.some((s) => typeof s === 'string' && s.trim().toLowerCase() === targetStatusId)
+  ) {
+    // Preserve canonical staging and verification/review routing when bundled inside in_progress_statuses
+    if (isStagingAlias(targetStatusId, normStatusId, matchedStatus?.label)) {
+      return 'staging';
+    }
+    if (isVerificationAlias(targetStatusId, normStatusId, matchedStatus?.label)) {
+      return 'verification';
+    }
+    return 'execution';
+  }
+
   // Legacy default backlog/completed IDs take precedence over the label-based alias heuristics below,
   // so renaming e.g. `planned` to "Planned for QA" does not reclassify backlog items as active work.
   if (matchedStatus) {
@@ -213,22 +229,13 @@ export function resolveItemLifecycle(
   }
 
   // Route canonical staging and verification/review statuses (e.g. in_review, review, qa, testing)
-  // before inProgressBucket/DEFAULT_METRIC_RULES.in_progress_statuses so they appear in Verification & Review
+  // before DEFAULT_METRIC_RULES.in_progress_statuses so they appear in Verification & Review
   // in Stage Flow whenever Project Lanes includes them as active items without explicit lifecycle_category.
   if (isStagingAlias(targetStatusId, normStatusId, matchedStatus?.label)) {
     return 'staging';
   }
   if (isVerificationAlias(targetStatusId, normStatusId, matchedStatus?.label)) {
     return 'verification';
-  }
-
-  const inProgressBucket =
-    projectSettings.in_progress_statuses || projectSettings.sprint_metrics?.in_progress_statuses;
-  if (
-    Array.isArray(inProgressBucket) &&
-    inProgressBucket.some((s) => typeof s === 'string' && s.trim().toLowerCase() === targetStatusId)
-  ) {
-    return 'execution';
   }
 
   // Compatibility fallback for already-persisted schemas whose status definitions omit lifecycle_category

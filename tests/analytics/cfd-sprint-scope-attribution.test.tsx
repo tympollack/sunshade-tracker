@@ -801,4 +801,45 @@ describe('TASK-TRK-CFD-SPRINT-STATUS-BREAKDOWN: Sprint-Scoped CFD vs Multi-Sprin
     expect(result.current.cfdProjectData.at(-1)?.date).toBe('2027-02-15');
     expect(result.current.cfdMembershipMode).toBe('current_membership');
   });
+
+  it('PR-184 Comment 6: does not fall back to future dates in All Sprints rolling windows (14D/30D) for upcoming sprints', () => {
+    const upcomingProjectSeries: CfdDataPoint[] = [
+      { date: '2026-12-14', complete: 0, in_review: 0, in_progress: 0, not_started: 4, unplanned: 0 },
+      { date: '2026-12-21', complete: 0, in_review: 0, in_progress: 0, not_started: 4, unplanned: 0 },
+      { date: '2026-12-28', complete: 0, in_review: 0, in_progress: 0, not_started: 4, unplanned: 0 },
+    ];
+
+    expect(
+      clampSeriesToHorizon(upcomingProjectSeries, '14D', {
+        sprintStartDate: null,
+        sprintEndDate: '2026-12-28',
+        today: '2026-12-07',
+        capAtSprintEnd: false,
+      })
+    ).toEqual([]);
+
+    expect(
+      clampSeriesToHorizon(upcomingProjectSeries, '30D', {
+        sprintStartDate: null,
+        sprintEndDate: '2026-12-28',
+        today: '2026-12-07',
+        capAtSprintEnd: false,
+      })
+    ).toEqual([]);
+
+    const { container } = render(
+      <CumulativeFlowChart
+        data={upcomingProjectSeries}
+        projectData={upcomingProjectSeries}
+        initialContextScope="project"
+        initialTimeWindow="14D"
+        sprintStartDate="2026-12-14"
+        sprintEndDate="2026-12-28"
+        today="2026-12-07"
+      />
+    );
+
+    expect(screen.getByTestId('cfd-empty-state')).toBeInTheDocument();
+    expect(container.querySelectorAll('rect[data-testid^="cfd-hover-column-"]')).toHaveLength(0);
+  });
 });

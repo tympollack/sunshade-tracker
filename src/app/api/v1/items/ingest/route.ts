@@ -386,7 +386,13 @@ async function ingestIntoProject(
     const batchRefMap = new Map<string, string>();
 
     // Retrieve prior states for existing external_ref_ids to correctly classify audits
-    const extRefIds = (items || []).map((it) => it.external_ref_id).filter(Boolean) as string[];
+    const extRefIds = Array.from(
+      new Set(
+        (items || [])
+          .map((it) => (typeof it.external_ref_id === 'string' ? it.external_ref_id.trim() : ''))
+          .filter(Boolean)
+      )
+    );
     const priorItemsMap = new Map<string, any>();
 
     if (extRefIds.length > 0) {
@@ -400,8 +406,8 @@ async function ingestIntoProject(
           priorQuery = priorQuery.in('external_ref_id', extRefIds);
           const { data: priorRows } = await priorQuery;
           for (const row of priorRows || []) {
-            if (row.external_ref_id) {
-              priorItemsMap.set(row.external_ref_id, row);
+            if (typeof row.external_ref_id === 'string' && row.external_ref_id.trim()) {
+              priorItemsMap.set(row.external_ref_id.trim(), row);
             }
           }
         }
@@ -427,7 +433,7 @@ async function ingestIntoProject(
       project.id,
       prefix,
       itemsNeedingRefs.length,
-      new Set(items.map((it) => it.external_ref_id).filter(Boolean) as string[])
+      new Set(extRefIds)
     );
     let genRefIdx = 0;
 

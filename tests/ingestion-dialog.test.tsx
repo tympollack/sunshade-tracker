@@ -363,5 +363,29 @@ describe('STORY-TRK-INGEST-RESILIENCE: IngestionDialog & SparkViewContainer', ()
       expect(screen.getByTestId('execute-ingestion-btn')).toBeInTheDocument();
       expect(screen.getByTestId('ingest-as-is-fallback-btn')).toBeInTheDocument();
     });
+
+    it('PR-184 Comment 8: renders multi-app batch preview when JSON5 payload starts with a comment', () => {
+      const commentedBatchPayload = `// Multi-project sprint plan
+/* Leading block comment */
+{
+  batches: [
+    {
+      project_slug: 'core-app',
+      items: [{ title: 'Ship core fix' }],
+    },
+    {
+      project_slug: 'docs-app',
+      items: [{ title: 'Update guide' }, { title: 'Add examples' }],
+    },
+  ],
+}`;
+
+      render(<IngestionDialog {...defaultProps} sparkPayload={commentedBatchPayload} />);
+
+      expect(screen.getByTestId('batch-preview')).toBeInTheDocument();
+      expect(screen.getByTestId('batch-preview-totals')).toHaveTextContent('2 batches · 3 items');
+      const badges = screen.getAllByTestId('batch-project-badge').map((el) => el.textContent);
+      expect(badges).toEqual(['core-app', 'docs-app']);
+    });
   });
 });

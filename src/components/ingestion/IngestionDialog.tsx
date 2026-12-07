@@ -118,7 +118,7 @@ export function IngestionDialog(props: IngestionDialogProps) {
   // Auto-detect single-project vs multi-project `batches` payloads for the preview
   const { payloadMode, batchPreview } = useMemo(() => {
     const trimmed = sparkPayload?.trim();
-    if (!trimmed || !trimmed.startsWith('{')) {
+    if (!trimmed) {
       return { payloadMode: 'unknown' as IngestPayloadMode, batchPreview: [] as BatchPreviewGroup[] };
     }
     const parsed = parseResilientJson(sparkPayload);
