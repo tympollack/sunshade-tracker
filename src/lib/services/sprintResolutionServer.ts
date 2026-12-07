@@ -164,19 +164,18 @@ export async function resolveProjectSprint(params: {
   identifiers.add(input);
   const relationalNames = new Set<string>();
   const relationalIds = new Set<string>();
-  for (const row of relationalRows) {
-    if (row?.id) {
-      identifiers.add(row.id);
-      relationalIds.add(row.id);
-    }
-    if (row?.name) {
-      identifiers.add(row.name);
-      relationalNames.add(row.name);
-    }
+  if (canonicalRow?.id) {
+    identifiers.add(canonicalRow.id);
+    relationalIds.add(canonicalRow.id);
+  }
+  if (canonicalRow?.name) {
+    identifiers.add(canonicalRow.name);
+    relationalNames.add(canonicalRow.name);
   }
 
-  const relevantProjects = effectiveProjectId
-    ? candidateProjects.filter((p) => !p?.id || p.id === effectiveProjectId)
+  const scopedProjectId = canonicalRow?.project_id || effectiveProjectId;
+  const relevantProjects = scopedProjectId
+    ? candidateProjects.filter((p) => !p?.id || p.id === scopedProjectId)
     : candidateProjects;
 
   let mergedSettingsMatch = directSettingsMatch;

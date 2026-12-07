@@ -1891,23 +1891,26 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     if (!item) return false;
 
     const itemProjectSettings = getItemProjectSettings(item);
-    if (isItemImmutableDueToCompletedSprint(item, itemProjectSettings, availableSprintDefs)) {
+    if (isItemImmutableDueToCompletedSprint(item, itemProjectSettings, rawSprintDefsForCollapse)) {
       setBulkToast('Completed items in closed sprints are immutable.');
       setTimeout(() => setBulkToast(null), 3000);
       return false;
     }
 
-    const descendantIds = getDescendantIds(items, itemId);
-    const targetIds = [itemId, ...descendantIds];
-    const targetIdSet = new Set(targetIds);
+    const mutableItems = expandMutableSprintMoveItems(
+      [item],
+      items,
+      getItemProjectSettings,
+      rawSprintDefsForCollapse
+    );
+    const mutableIdSet = new Set(mutableItems.map((it) => it.id));
 
     const isMovingToBacklog = !newSprint || newSprint === '__none__';
     const targetSprintName = isMovingToBacklog ? null : newSprint;
 
     if (targetSprintName) {
-      const enteringItems = items.filter((it) => targetIdSet.has(it.id));
       const validation = validateSprintMoveIntake({
-        itemsToMove: enteringItems,
+        itemsToMove: mutableItems,
         allItems: items,
         targetSprintName,
         resolveTargetSprint: resolveTargetSprintCallback,
@@ -1971,6 +1974,12 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
 
       const patchData = await res.json().catch(() => ({}));
       const updatedServerItem = patchData?.item;
+      const cascadedServerItems: WorkItem[] | null = Array.isArray(patchData?.cascaded_items)
+        ? patchData.cascaded_items
+        : null;
+      const cascadedItemMap = cascadedServerItems
+        ? new Map<string, WorkItem>(cascadedServerItems.map((it) => [it.id, it]))
+        : null;
 
       setItems((prev) =>
         prev.map((it) => {
@@ -1981,7 +1990,16 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
               metadata: updatedServerItem.metadata || {},
             };
           }
-          if (targetIdSet.has(it.id)) {
+          if (cascadedItemMap) {
+            const serverDescendant = cascadedItemMap.get(it.id);
+            if (!serverDescendant) return it;
+            return {
+              ...it,
+              ...serverDescendant,
+              metadata: serverDescendant.metadata || {},
+            };
+          }
+          if (mutableIdSet.has(it.id)) {
             const descendantResolved = resolveTargetSprintCallback(targetSprintName, it.project_id);
             const nextMeta = { ...(it.metadata || {}) };
             if (targetSprintName) {
@@ -2734,7 +2752,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   const handleBulkMoveSprint = async (targetSprint: string | null) => {
     const selectedList = items.filter((it) => selectedItemIds.has(it.id));
     const mutableSelected = selectedList.filter(
-      (it) => !isItemImmutableDueToCompletedSprint(it, getItemProjectSettings(it), availableSprintDefs)
+      (it) => !isItemImmutableDueToCompletedSprint(it, getItemProjectSettings(it), rawSprintDefsForCollapse)
     );
     if (mutableSelected.length === 0) {
       if (selectedList.length > 0) {
@@ -2777,7 +2795,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       mutableSelected,
       items,
       getItemProjectSettings,
-      availableSprintDefs
+      rawSprintDefsForCollapse
     );
 
     const isMovingToBacklog = !targetSprint || targetSprint === '__none__';

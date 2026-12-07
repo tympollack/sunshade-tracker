@@ -223,6 +223,28 @@ describe('Dynamic Taxonomy Normalizer & Lifecycle Classifier (TASK-TRK-LIFECYCLE
       expect(resolveItemLifecycle({ status: 'planned' }, renamedLegacy)).toBe('unstarted');
       expect(resolveItemLifecycle({ status: 'done' }, renamedLegacy)).toBe('terminal');
     });
+
+    it('PR-184 Comment 7: honors configured in_progress_statuses before built-in default backlog IDs on legacy schemas', () => {
+      const plannedAsActiveSchema: ProjectSettings = {
+        schema_version: '1.0',
+        hierarchy: [],
+        statuses: [
+          { id: 'not_started', label: 'Not Started', color: '#94a3b8', order: 1 },
+          { id: 'planned', label: 'Planned', color: '#a855f7', order: 2 },
+          { id: 'in_progress', label: 'In Progress', color: '#38bdf8', order: 3 },
+          { id: 'complete', label: 'Complete', color: '#22c55e', order: 4, is_completed: true },
+        ],
+        custom_fields: [],
+        sprint_metrics: {
+          unstarted_statuses: ['not_started'],
+          in_progress_statuses: ['in_progress', 'planned'],
+          completed_statuses: ['complete'],
+        },
+      };
+
+      expect(resolveItemLifecycle({ status: 'planned' }, plannedAsActiveSchema)).toBe('execution');
+      expect(resolveItemLifecycle({ status: 'not_started' }, plannedAsActiveSchema)).toBe('unstarted');
+    });
   });
 
   describe('isWithinTerminalGracePeriod', () => {
@@ -309,6 +331,36 @@ describe('Dynamic Taxonomy Normalizer & Lifecycle Classifier (TASK-TRK-LIFECYCLE
     it('returns empty array when inputs are malformed', () => {
       expect(filterInFlightItems(null as any, projectMap)).toEqual([]);
       expect(filterInFlightItems([], null as any)).toEqual([]);
+    });
+
+    it('retains items whose legacy status (e.g. planned) is explicitly configured in in_progress_statuses', () => {
+      const legacyActiveMap = new Map<string, ProjectSettings>([
+        [
+          'proj-legacy',
+          {
+            schema_version: '1.0',
+            hierarchy: [],
+            statuses: [
+              { id: 'not_started', label: 'Not Started', color: '#94a3b8', order: 1 },
+              { id: 'planned', label: 'Planned', color: '#a855f7', order: 2 },
+              { id: 'complete', label: 'Complete', color: '#22c55e', order: 3, is_completed: true },
+            ],
+            custom_fields: [],
+            unstarted_statuses: ['not_started'],
+            in_progress_statuses: ['planned'],
+          },
+        ],
+      ]);
+
+      const filtered = filterInFlightItems(
+        [
+          makeItem({ id: 'a1', project_id: 'proj-legacy', status: 'planned' }),
+          makeItem({ id: 'a2', project_id: 'proj-legacy', status: 'not_started' }),
+        ],
+        legacyActiveMap,
+        nowMs
+      );
+      expect(filtered.map((i) => i.id)).toEqual(['a1']);
     });
   });
 });

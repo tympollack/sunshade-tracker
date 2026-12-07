@@ -190,4 +190,267 @@ describe('PR #180 Review Fixes: Sprint Move Descendant Cascade & Capacity Valida
     });
     expect(plannedOk.ok).toBe(true);
   });
+
+  it('PR-184 Comment 3: evaluates late-runway caps and emergency priorities per item rather than combining points under the first item', () => {
+    const lateRunwaySettings: ProjectSettings = {
+      ...baseSettings,
+      sprint_metrics: {
+        ...baseSettings.sprint_metrics,
+        enforce_zero_sum: true,
+        runway_cutoff: 0.6,
+        late_inflow_cap: 5,
+        enforce_late_inflow_caps: true,
+        allowed_late_types: ['task'],
+        feature_story_types: ['story'],
+        emergency_priorities: ['P0'],
+      },
+      sprint_settings: {
+        sprints: [
+          {
+            id: 'sprint-late',
+            name: 'Sprint Late',
+            status: 'active',
+            is_current: true,
+            started_at: '2026-10-01T00:00:00Z',
+            ends_at: '2026-10-11T00:00:00Z', // 80% elapsed at Oct 9
+            committed_points: 20,
+          },
+        ],
+      },
+    };
+    const sprintDefs = lateRunwaySettings.sprint_settings?.sprints as SprintDefinition[];
+    const resolve = (name: string | null | undefined) => {
+      const def = sprintDefs.find((s) => s.name === name);
+      return {
+        targetSprintDef: def,
+        targetSprintId: def?.id || null,
+        isTargetActive: def?.status === 'active',
+      };
+    };
+
+    // Two 4-point stories each meet the 5-point late-runway cap and fit the 20-point commitment
+    const storyA = makeItem({
+      id: 'story-a',
+      item_type: 'story',
+      metadata: { story_points: 4 },
+    });
+    const storyB = makeItem({
+      id: 'story-b',
+      item_type: 'story',
+      metadata: { story_points: 4 },
+    });
+
+    const twoStoriesRes = validateSprintMoveIntake({
+      itemsToMove: [storyA, storyB],
+      allItems: [storyA, storyB],
+      targetSprintName: 'Sprint Late',
+      resolveTargetSprint: resolve,
+      getProjectSettings: () => lateRunwaySettings,
+      now: '2026-10-09T00:00:00Z',
+    });
+    expect(twoStoriesRes.ok).toBe(true);
+
+    // An allowed chore followed by an oversized 6-pt feature story must reject the 6-pt story
+    const smallChore = makeItem({
+      id: 'chore-1',
+      item_type: 'task',
+      metadata: { story_points: 2 },
+    });
+    const oversizedStory = makeItem({
+      id: 'story-big',
+      item_type: 'story',
+      metadata: { story_points: 6 },
+    });
+
+    const mixedTypeRes = validateSprintMoveIntake({
+      itemsToMove: [smallChore, oversizedStory],
+      allItems: [smallChore, oversizedStory],
+      targetSprintName: 'Sprint Late',
+      resolveTargetSprint: resolve,
+      getProjectSettings: () => lateRunwaySettings,
+      now: '2026-10-09T00:00:00Z',
+    });
+    expect(mixedTypeRes.ok).toBe(false);
+    expect(mixedTypeRes.error).toContain('Late-sprint runway threshold exceeded');
+
+    // A P0 item followed by a normal item must still enforce commitment capacity for the normal item
+    const existingUsed = makeItem({
+      id: 'existing-1',
+      status: 'in_progress',
+      metadata: { sprint: 'Sprint Late', story_points: 18 },
+    });
+    const p0Story = makeItem({
+      id: 'p0-story',
+      item_type: 'story',
+      metadata: { priority: 'P0', story_points: 3 },
+    });
+    const normalTask = makeItem({
+      id: 'normal-task',
+      item_type: 'task',
+      metadata: { story_points: 2 },
+    });
+
+    const mixedPriorityRes = validateSprintMoveIntake({
+      itemsToMove: [p0Story, normalTask],
+      allItems: [existingUsed, p0Story, normalTask],
+      targetSprintName: 'Sprint Late',
+      resolveTargetSprint: resolve,
+      getProjectSettings: () => lateRunwaySettings,
+      now: '2026-10-09T00:00:00Z',
+    });
+    expect(mixedPriorityRes.ok).toBe(false);
+    expect(mixedPriorityRes.overflow).toBeDefined();
+
+    // Moving the P0 item alone still bypasses capacity and runway rules
+    const p0OnlyRes = validateSprintMoveIntake({
+      itemsToMove: [p0Story],
+      allItems: [existingUsed, p0Story],
+      targetSprintName: 'Sprint Late',
+      resolveTargetSprint: resolve,
+      getProjectSettings: () => lateRunwaySettings,
+      now: '2026-10-09T00:00:00Z',
+    });
+    expect(p0OnlyRes.ok).toBe(true);
+  });
+
+  it('PR-184 Comment 4: deduplicates union of existing parent and incoming backlog children so parent estimates are not double-counted', () => {
+    const sprintDefs = baseSettings.sprint_settings?.sprints as SprintDefinition[];
+    const resolve = (name: string | null | undefined) => {
+      const def = sprintDefs.find((s) => s.name === name);
+      return {
+        targetSprintDef: def,
+        targetSprintId: def?.id || null,
+        isTargetActive: def?.status === 'active',
+      };
+    };
+
+    // Active sprint (committed: 10) already contains an 8-point parent story
+    const parentInSprint = makeItem({
+      id: 'parent-story',
+      item_type: 'story',
+      metadata: { sprint: 'Sprint 2026-Q4', story_points: 8 },
+    });
+    const child1 = makeItem({
+      id: 'child-1',
+      parent_id: 'parent-story',
+      item_type: 'task',
+      metadata: { story_points: 2 },
+    });
+    const child2 = makeItem({
+      id: 'child-2',
+      parent_id: 'parent-story',
+      item_type: 'task',
+      metadata: { story_points: 2 },
+    });
+
+    // Resulting leaf points = 2 + 2 = 4 <= 10 -> allowed!
+    const fitRes = validateSprintMoveIntake({
+      itemsToMove: [child1, child2],
+      allItems: [parentInSprint, child1, child2],
+      targetSprintName: 'Sprint 2026-Q4',
+      resolveTargetSprint: resolve,
+      getProjectSettings: () => baseSettings,
+    });
+    expect(fitRes.ok).toBe(true);
+
+    // If children exceed committed 10 (6 + 6 = 12), overflow requires ejecting 2 pts (12 - 10)
+    const bigChild1 = makeItem({ ...child1, metadata: { story_points: 6 } });
+    const bigChild2 = makeItem({ ...child2, metadata: { story_points: 6 } });
+    const overflowRes = validateSprintMoveIntake({
+      itemsToMove: [bigChild1, bigChild2],
+      allItems: [parentInSprint, bigChild1, bigChild2],
+      targetSprintName: 'Sprint 2026-Q4',
+      resolveTargetSprint: resolve,
+      getProjectSettings: () => baseSettings,
+    });
+    expect(overflowRes.ok).toBe(false);
+    expect(overflowRes.overflow?.requiredEjectionPoints).toBe(2);
+  });
+
+  it('PR-185 Comment 3: excludes items already assigned to the target sprint from late-runway intake caps during mixed selections', () => {
+    const lateRunwaySettings: ProjectSettings = {
+      ...baseSettings,
+      sprint_metrics: {
+        ...baseSettings.sprint_metrics,
+        enforce_zero_sum: true,
+        runway_cutoff: 0.6,
+        late_inflow_cap: 5,
+        enforce_late_inflow_caps: true,
+        allowed_late_types: ['task'],
+        feature_story_types: ['story'],
+      },
+      sprint_settings: {
+        sprints: [
+          {
+            id: '11111111-1111-4111-8111-111111111111',
+            name: 'Sprint Late',
+            status: 'active',
+            is_current: true,
+            started_at: '2026-10-01T00:00:00Z',
+            ends_at: '2026-10-11T00:00:00Z', // 80% elapsed at Oct 9
+            committed_points: 20,
+          },
+        ],
+      },
+    };
+    const sprintDefs = lateRunwaySettings.sprint_settings?.sprints as SprintDefinition[];
+    const resolve = (name: string | null | undefined) => {
+      const def = sprintDefs.find((s) => s.name === name);
+      return {
+        targetSprintDef: def,
+        targetSprintId: def?.id || null,
+        isTargetActive: def?.status === 'active',
+      };
+    };
+
+    // Oversized 8-point story already assigned to Sprint Late + its eligible 2-point backlog child
+    const existingStoryInSprint = makeItem({
+      id: 'story-existing',
+      item_type: 'story',
+      sprint_id: '11111111-1111-4111-8111-111111111111',
+      metadata: {
+        sprint: 'Sprint Late',
+        sprint_id: '11111111-1111-4111-8111-111111111111',
+        story_points: 8,
+      },
+    });
+    const backlogChildTask = makeItem({
+      id: 'task-backlog-child',
+      parent_id: 'story-existing',
+      item_type: 'task',
+      metadata: { story_points: 2 },
+    });
+
+    const mixedRes = validateSprintMoveIntake({
+      itemsToMove: [existingStoryInSprint, backlogChildTask],
+      allItems: [existingStoryInSprint, backlogChildTask],
+      targetSprintName: 'Sprint Late',
+      resolveTargetSprint: resolve,
+      getProjectSettings: () => lateRunwaySettings,
+      now: '2026-10-09T00:00:00Z',
+    });
+    expect(mixedRes.ok).toBe(true);
+
+    // An oversized 8-point story in a different sprint (same name or other UUID) is still treated as incoming and rejected
+    const foreignStory = makeItem({
+      id: 'story-foreign',
+      item_type: 'story',
+      sprint_id: '22222222-2222-4222-8222-222222222222',
+      metadata: {
+        sprint: 'Sprint Late',
+        sprint_id: '22222222-2222-4222-8222-222222222222',
+        story_points: 8,
+      },
+    });
+    const foreignRes = validateSprintMoveIntake({
+      itemsToMove: [foreignStory, backlogChildTask],
+      allItems: [foreignStory, backlogChildTask],
+      targetSprintName: 'Sprint Late',
+      resolveTargetSprint: resolve,
+      getProjectSettings: () => lateRunwaySettings,
+      now: '2026-10-09T00:00:00Z',
+    });
+    expect(foreignRes.ok).toBe(false);
+    expect(foreignRes.error).toContain('Late-sprint runway threshold exceeded');
+  });
 });
