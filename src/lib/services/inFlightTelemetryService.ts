@@ -11,48 +11,9 @@ import {
   InFlightTelemetryPayload,
   ROLLING_THROUGHPUT_WINDOW_MS,
 } from './inFlightTelemetryCore';
+import { fetchAllRows } from './postgrest-pagination';
 
 export * from './inFlightTelemetryCore';
-
-/**
- * Pages through Supabase PostgREST queries in 1000-row chunks to avoid the default
- * 1000-row server cap on large workspaces. Falls back to direct await when `.range()`
- * is not implemented on test doubles.
- */
-async function fetchAllRows<T = any>(queryBuilder: any): Promise<{ data: T[]; error: any }> {
-  if (!queryBuilder) {
-    return { data: [], error: null };
-  }
-
-  if (typeof queryBuilder.range !== 'function') {
-    const res = await queryBuilder;
-    if (res?.error) return { data: [], error: res.error };
-    return { data: (res?.data || []) as T[], error: null };
-  }
-
-  const CHUNK_SIZE = 1000;
-  const allData: T[] = [];
-  let from = 0;
-  let hasMore = true;
-
-  while (hasMore) {
-    const { data, error } = await queryBuilder.range(from, from + CHUNK_SIZE - 1);
-    if (error) {
-      return { data: allData, error };
-    }
-    if (!data || data.length === 0) {
-      break;
-    }
-    allData.push(...data);
-    if (data.length < CHUNK_SIZE) {
-      hasMore = false;
-    } else {
-      from += CHUNK_SIZE;
-    }
-  }
-
-  return { data: allData, error: null };
-}
 
 /**
  * Server-side service querying active in-flight items across all tenant projects

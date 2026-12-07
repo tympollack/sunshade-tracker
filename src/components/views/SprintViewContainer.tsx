@@ -49,6 +49,11 @@ export interface SprintViewContainerProps {
   items: WorkItem[];
   projectSettings: ProjectSettings;
   isReadOnly: boolean;
+  loading?: boolean;
+  isLoadingSession?: boolean;
+  isLoadingSchema?: boolean;
+  isLoadingItems?: boolean;
+  isHydrated?: boolean;
   pointMode: 'macro' | 'granular';
   handlePointModeChange: (mode: 'macro' | 'granular') => void;
   sprintViewMode: 'flat' | 'tree';
@@ -87,7 +92,7 @@ export interface SprintViewContainerProps {
   allProjects: { id: string; slug: string; name: string; settings?: ProjectSettings }[];
   handleUpdateStatus: (itemId: string, newStatus: string) => Promise<void> | void;
   handleUpdateAssignee?: (itemId: string, newAssignee: string | null) => Promise<void> | void;
-  handleUpdateItemSprint: (itemId: string, sprintName: string | null) => Promise<void> | void;
+  handleUpdateItemSprint: (itemId: string, sprintName: string | null) => Promise<boolean | void> | void;
   members?: Array<{ id: string; name: string }>;
   availableSprintDefs?: SprintDefinition[];
   onLazyLoadSprint?: (sprintIdentifier: string) => Promise<void>;
@@ -100,6 +105,10 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
     items,
     projectSettings,
     isReadOnly,
+    loading = false,
+    isLoadingSession = false,
+    isLoadingSchema = false,
+    isLoadingItems = false,
     pointMode,
     handlePointModeChange,
     sprintViewMode,
@@ -315,8 +324,11 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
       return sum;
     };
     const rollupPoints = childCount > 0 ? getSubtreePoints(node) : 0;
+    const canEvalHydrated = !loading && !isLoadingSchema && !isLoadingItems;
     const isImmutable =
-      isItemImmutableDueToCompletedSprint(node, projectSettings, availableSprintDefs) || isReadOnly;
+      (!isLoadingSession && isReadOnly) ||
+      (canEvalHydrated &&
+        isItemImmutableDueToCompletedSprint(node, projectSettings, availableSprintDefs));
     const descendantIds = getDescendantIds(items, node.id);
     const selectedDescendantsCount = descendantIds.filter((id) => selectedItemIds.has(id)).length;
     const isNodeSelected = selectedItemIds.has(node.id);
@@ -342,7 +354,7 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
           onEditItem={setEditingItem}
           getItemHierarchy={getItemHierarchy}
           getItemStatuses={getItemStatuses}
-          deviations={deviations}
+          deviations={canEvalHydrated ? deviations : []}
           onOpenReconciliation={(dev) => {
             setFocusedDeviationId(dev?.id || null);
             setIsReconciliationModalOpen(true);
@@ -564,7 +576,7 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
           )}
 
           {/* Configure Sprints / + New Sprint Button */}
-          {!isReadOnly && (
+          {!isLoadingSession && !isReadOnly && (
             <button
               type="button"
               onClick={() => setIsManageSprintsOpen(true)}
@@ -602,6 +614,29 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
       </div>
 
       {/* Sprint Groups */}
+      {loading || isLoadingItems ? (
+        <div className="space-y-4" data-testid="sprint-loading-skeleton">
+          {Array.from({ length: 2 }).map((_, laneIdx) => (
+            <div
+              key={laneIdx}
+              className="rounded-xl bg-slate-900/40 border border-slate-800/80 overflow-hidden"
+            >
+              <div className="p-4 border-b border-slate-800/80 flex items-center justify-between">
+                <div className="h-5 w-44 rounded bg-slate-800/80 animate-pulse" />
+                <div className="h-4 w-28 rounded bg-slate-800/60 animate-pulse" />
+              </div>
+              <div className="divide-y divide-slate-800/50 p-3 space-y-2.5">
+                {Array.from({ length: 3 }).map((__, rowIdx) => (
+                  <div
+                    key={rowIdx}
+                    className="h-10 rounded-lg bg-slate-950/80 border border-slate-800/70 animate-pulse"
+                  />
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : (
       <div className="space-y-6">
         {visibleSprints.length === 0 && availableSprints.length > 0 && (
           <div
@@ -868,7 +903,11 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
                   ) : (
                     sprintItems.map((item, itemIdx) => {
                       const isImmutable =
-                        isItemImmutableDueToCompletedSprint(item, projectSettings, availableSprintDefs) || isReadOnly;
+                        (!isLoadingSession && isReadOnly) ||
+                        (!loading &&
+                          !isLoadingSchema &&
+                          !isLoadingItems &&
+                          isItemImmutableDueToCompletedSprint(item, projectSettings, availableSprintDefs));
                       return (
                         <React.Fragment key={item.id}>
                         {renderProjectDivider(item, sprintItems[itemIdx - 1], sprintItems, 'in sprint', sprintLaneKey)}
@@ -882,7 +921,7 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
                           onEditItem={setEditingItem}
                           getItemHierarchy={getItemHierarchy}
                           getItemStatuses={getItemStatuses}
-                          deviations={deviations}
+                          deviations={!loading && !isLoadingSchema && !isLoadingItems ? deviations : []}
                           onOpenReconciliation={(dev) => {
                             setFocusedDeviationId(dev?.id || null);
                             setIsReconciliationModalOpen(true);
@@ -1057,7 +1096,11 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
                   ) : (
                     backlogItems.map((item, itemIdx) => {
                       const isImmutable =
-                        isItemImmutableDueToCompletedSprint(item, projectSettings, availableSprintDefs) || isReadOnly;
+                        (!isLoadingSession && isReadOnly) ||
+                        (!loading &&
+                          !isLoadingSchema &&
+                          !isLoadingItems &&
+                          isItemImmutableDueToCompletedSprint(item, projectSettings, availableSprintDefs));
                       return (
                         <React.Fragment key={item.id}>
                         {renderProjectDivider(item, backlogItems[itemIdx - 1], backlogItems, 'in backlog', 'lane:backlog')}
@@ -1071,7 +1114,7 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
                           onEditItem={setEditingItem}
                           getItemHierarchy={getItemHierarchy}
                           getItemStatuses={getItemStatuses}
-                          deviations={deviations}
+                          deviations={!loading && !isLoadingSchema && !isLoadingItems ? deviations : []}
                           onOpenReconciliation={(dev) => {
                             setFocusedDeviationId(dev?.id || null);
                             setIsReconciliationModalOpen(true);
@@ -1099,6 +1142,7 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
           );
         })()}
       </div>
+      )}
     </div>
   );
 }

@@ -48,6 +48,10 @@ export interface ProjectHeaderProps {
   items: WorkItem[];
   onSelectItem: (item: WorkItem) => void;
   loading: boolean;
+  isLoadingSession?: boolean;
+  isLoadingSchema?: boolean;
+  isLoadingItems?: boolean;
+  isHydrated?: boolean;
   currentUser: { email?: string; full_name?: string } | null;
   tenantInfo: WorkspaceItem | null;
   onArchiveProject: () => void;
@@ -72,6 +76,9 @@ export function ProjectHeader(props: ProjectHeaderProps) {
     items,
     onSelectItem,
     loading,
+    isLoadingSession = false,
+    isLoadingSchema = false,
+    isLoadingItems = false,
     currentUser,
     tenantInfo,
     onArchiveProject,
@@ -157,7 +164,7 @@ export function ProjectHeader(props: ProjectHeaderProps) {
         </button>
 
         {/* Add Item Quick Button (TASK-TRK-HEADER-ADD-BUTTON) */}
-        {!isReadOnly && (
+        {!isLoadingSession && !isReadOnly && (
           <button
             type="button"
             onClick={onOpenQuickAdd}
@@ -174,7 +181,7 @@ export function ProjectHeader(props: ProjectHeaderProps) {
         )}
 
         {/* Schema Deviations Quick Trigger */}
-        {!isReadOnly && deviations.length > 0 && (
+        {!isLoadingSession && !isLoadingSchema && !isLoadingItems && !isReadOnly && deviations.length > 0 && (
           <button
             type="button"
             onClick={onOpenReconciliation}
@@ -211,8 +218,11 @@ export function ProjectHeader(props: ProjectHeaderProps) {
         />
 
         {/* User Menu / Guest Mode */}
-        {loading ? (
-          <div className="w-20 h-7 bg-slate-900/60 rounded-lg animate-pulse shrink-0" />
+        {loading || isLoadingSession ? (
+          <div
+            data-testid="header-session-skeleton"
+            className="w-20 h-7 bg-slate-900/60 rounded-lg animate-pulse shrink-0"
+          />
         ) : currentUser === null ? (
           <div className="flex items-center space-x-1.5 sm:space-x-2 shrink-0">
             <span

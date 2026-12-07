@@ -604,4 +604,109 @@ describe('Headless Ingest API Endpoint (POST /api/v1/items/ingest)', () => {
       })
     );
   });
+
+  it('PR-184 Comment 1: normalizes padded explicit external_ref_id before reserving refs and checking prior rows', async () => {
+    const mockTenant = { id: 'tenant-123', slug: 'sunshade' };
+    const mockProject = {
+      id: 'proj-trk',
+      tenant_id: mockTenant.id,
+      slug: 'trk',
+      name: 'Tracker',
+      settings: {
+        schema_version: '1.0',
+        hierarchy: [{ type: 'task', label: 'Task', level: 1, allowed_parents: [] }],
+        statuses: [{ id: 'not_started', label: 'Not Started', color: '#94a3b8', order: 1 }],
+      },
+    };
+
+    const upsertedPayloads: any[] = [];
+    const priorInFilters: string[][] = [];
+
+    const fromMock = vi.mocked(supabaseAdmin.from);
+    fromMock.mockImplementation((table: string) => {
+      if (table === 'tenants') {
+        return {
+          select: vi.fn(() => ({
+            eq: vi.fn(() => ({
+              single: vi.fn().mockResolvedValue({ data: mockTenant, error: null }),
+            })),
+          })),
+        } as any;
+      }
+      if (table === 'projects') {
+        return {
+          select: vi.fn(() => ({
+            eq: vi.fn(() => ({
+              eq: vi.fn(() => ({
+                single: vi.fn().mockResolvedValue({ data: mockProject, error: null }),
+              })),
+            })),
+          })),
+        } as any;
+      }
+      if (table === 'work_items') {
+        return {
+          select: vi.fn(() => ({
+            eq: vi.fn(() => ({
+              is: vi.fn(() => ({
+                order: vi.fn(() => ({
+                  limit: vi.fn(() => ({
+                    single: vi.fn().mockResolvedValue({ data: null, error: null }),
+                  })),
+                })),
+              })),
+              in: vi.fn((_col: string, vals: string[]) => {
+                priorInFilters.push(vals);
+                return Promise.resolve({ data: [], error: null });
+              }),
+              then: (resolve: any) => Promise.resolve({ data: [], error: null }).then(resolve),
+            })),
+          })),
+          upsert: vi.fn((payload: any) => {
+            upsertedPayloads.push(payload);
+            return {
+              select: vi.fn(() => ({
+                single: vi.fn().mockResolvedValue({
+                  data: { id: `item-${upsertedPayloads.length}`, ...payload },
+                  error: null,
+                }),
+              })),
+            };
+          }),
+        } as any;
+      }
+      if (table === 'audit_logs') {
+        return {
+          insert: vi.fn().mockResolvedValue({ error: null }),
+        } as any;
+      }
+      return {} as any;
+    });
+
+    const req = new NextRequest('http://localhost:3000/api/v1/items/ingest', {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer tk_live_sunshade_master_key',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        project_slug: 'trk',
+        items: [
+          { title: 'Auto-generated item' },
+          { title: 'Explicit padded item', external_ref_id: ' TRK-01 ' },
+        ],
+      }),
+    });
+
+    const res = await ingestHandler(req);
+    expect(res.status).toBe(200);
+
+    // Prior-row lookup uses trimmed external_ref_id
+    expect(priorInFilters).toEqual([['TRK-01']]);
+
+    // Generated ref skips TRK-01 because padded " TRK-01 " was trimmed before reservation
+    expect(upsertedPayloads).toHaveLength(2);
+    expect(upsertedPayloads[0].external_ref_id).toBe('TRK-02');
+    expect(upsertedPayloads[1].external_ref_id).toBe('TRK-01');
+  });
 });

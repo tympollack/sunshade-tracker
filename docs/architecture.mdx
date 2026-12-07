@@ -52,7 +52,7 @@ Vercel builds it with `npm run build` and applies permissive API CORS headers fr
 
 Headless agents skip the browser flow.
 
-They call REST endpoints directly with `Authorization: Bearer tk_live_...` or the `x-api-key` header.
+They call REST endpoints directly with `Authorization: Bearer <YOUR_TENANT_API_KEY>` (workspace keys use the `tk_live_...` prefix) or the `x-api-key` header.
 
 ## Database schema ownership
 
@@ -249,6 +249,43 @@ The endpoint validates dynamic types and statuses against the target project set
 It resolves same-batch parent references before writing children.
 
 It uses external reference IDs for idempotent upserts.
+
+```http
+POST https://track.sunshade.icu/api/v1/items/ingest
+Authorization: Bearer <YOUR_TENANT_API_KEY>
+Content-Type: application/json
+
+{
+  "project_slug": "portfolio",
+  "items": [
+    {
+      "external_ref_id": "SPEC-HUB-11",
+      "title": "Deploy Sovereign Event Bus to PatchWork",
+      "description": "Auto-generate maintenance tasks from citizen reports.",
+      "item_type": "story",
+      "status": "in_progress",
+      "assignee": "tympollack",
+      "metadata": {
+        "complexity": 3,
+        "priority": "High",
+        "origin_agent": "Gemini Spark"
+      }
+    },
+    {
+      "external_ref_id": "TASK-HUB-11-A",
+      "parent_ref_id": "SPEC-HUB-11",
+      "title": "Implement POST /api/events Webhook Route",
+      "item_type": "task",
+      "status": "planned",
+      "metadata": {
+        "complexity": 1
+      }
+    }
+  ]
+}
+```
+
+Multi-project requests can pass `batches` (up to 25 project batches and 500 total items) instead of top-level `project_slug` and `items`.
 
 ### Sprints, analytics, statements, and telemetry
 

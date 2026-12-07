@@ -13,6 +13,8 @@ export interface KpiMetrics {
   remainingPoints: number;
   committedPoints?: number;
   deliveredPoints?: number;
+  projectCompletedPoints?: number;
+  projectTotalPoints?: number;
   isSubWindow?: boolean;
   windowStartDate?: string;
   windowEndDate?: string;
@@ -105,6 +107,7 @@ export function KpiMetricCards({ metrics, isLoading = false }: KpiMetricCardsPro
       <CommitmentCard
         committedPoints={metrics.committedPoints}
         deliveredPoints={metrics.deliveredPoints}
+        projectCompletedPoints={metrics.projectCompletedPoints}
         sayDoRatio={metrics.sayDoRatio}
         scopeVolatility={
           metrics.isSubWindow && typeof metrics.periodVolatilityPct === 'number'

@@ -171,10 +171,8 @@ describe('TASK-TRK-ROW-RESPONSIVE-CONTAINER: Responsive Two-Tier Layout for Spri
     expect(statusBtn).toHaveClass('w-5', 'h-5', 'rounded-full');
     expect(statusBtn).toHaveAttribute('title', 'Status: In Progress');
 
-    // Sprint dropdown
-    const sprintSelect = screen.getByDisplayValue('Sprint 2026-Q4');
-    expect(sprintSelect).toBeInTheDocument();
-    expect(sprintSelect).toHaveClass('max-w-[130px]');
+    // Per-row sprint dropdown removed in favor of swimlane header + bulk actions
+    expect(screen.queryByTestId(`sprint-reassign-select-${item.id}`)).not.toBeInTheDocument();
   });
 
   it('SprintWorkItemList renders items and handles empty list gracefully', () => {

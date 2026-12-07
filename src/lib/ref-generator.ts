@@ -113,7 +113,12 @@ export async function generateSequentialRefsForBatch(
   const { data: rows } = await query;
   const existingSet = new Set<string>();
   if (extraReservedRefs) {
-    extraReservedRefs.forEach((r) => existingSet.add(r.toUpperCase()));
+    extraReservedRefs.forEach((r) => {
+      if (typeof r === 'string') {
+        const trimmed = r.trim();
+        if (trimmed) existingSet.add(trimmed.toUpperCase());
+      }
+    });
   }
 
   let maxNum = 0;

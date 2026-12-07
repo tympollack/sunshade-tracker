@@ -15,6 +15,7 @@ export interface UseWorkItemFormProps {
   workspaceMembers?: { full_name: string; email?: string }[];
   tenantSlug?: string;
   isReadOnly?: boolean;
+  isHydrated?: boolean;
   isAllProjects?: boolean;
   projects?: Array<{ id: string; slug: string; name: string; settings?: ProjectSettings }>;
   onSave: (id: string, updates: Partial<WorkItem>) => Promise<void> | void;
@@ -31,6 +32,7 @@ export function useWorkItemForm({
   workspaceMembers = [],
   tenantSlug,
   isReadOnly = false,
+  isHydrated = true,
   isAllProjects = false,
   projects = [],
   onSave,
@@ -104,8 +106,11 @@ export function useWorkItemForm({
     }
   }, [selectedProjectId, effectiveProjectSettings]);
 
-  const isSprintLocked = item ? isItemImmutableDueToCompletedSprint(item, effectiveProjectSettings, availableSprintDefs) : false;
-  const isLocked = isSprintLocked || isReadOnly;
+  const isSprintLocked =
+    isHydrated && item
+      ? isItemImmutableDueToCompletedSprint(item, effectiveProjectSettings, availableSprintDefs)
+      : false;
+  const isLocked = isHydrated ? (isSprintLocked || isReadOnly) : false;
 
   // Sync form state when item changes
   useEffect(() => {
@@ -436,7 +441,7 @@ export function useWorkItemForm({
     if (!key) return;
 
     const lowerKey = key.toLowerCase();
-    if (shouldLockEstimates && isItemInActiveSprint && (lowerKey === 'story_points' || lowerKey === 'points')) {
+    if (isHydrated && shouldLockEstimates && isItemInActiveSprint && (lowerKey === 'story_points' || lowerKey === 'points')) {
       setSaveError('Estimates locked: cannot add or modify story points while item is assigned to an active sprint.');
       return;
     }

@@ -17,6 +17,7 @@ const TENANT = process.env.UI_AUDIT_TENANT_SLUG;
 const PROJECT = process.env.UI_AUDIT_PROJECT_SLUG;
 
 const VIEWPORTS = {
+  compact: { width: 320, height: 568 },
   mobile: { width: 375, height: 667 },
   desktop: { width: 1280, height: 800 },
 };
@@ -74,6 +75,9 @@ function domChecks() {
     const r = el.getBoundingClientRect();
     if ((r.left < -1 || r.right > vw + 1) && !isInsideHorizontalScroller(el)) {
       problems.push(`clipped control: ${name(el)} (${Math.round(r.left)}..${Math.round(r.right)})`);
+    }
+    if (el.tagName !== 'INPUT' && el.tagName !== 'SELECT' && el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 1) {
+      problems.push(`internal overflow: ${name(el)} scrollWidth ${el.scrollWidth} > clientWidth ${el.clientWidth}`);
     }
   }
   if (vw < 768) {

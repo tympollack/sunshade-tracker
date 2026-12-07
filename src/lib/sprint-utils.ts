@@ -20,16 +20,26 @@ export const DEFAULT_COMPLETED_STATUS_IDS = new Set([
  * Derives a comprehensive Set of completed status IDs based on default terminal
  * statuses and project schema definitions (FEAT-TRK-DYNAMIC-COMPLETION-STATUS).
  */
-export function getCompletedStatusSet(statuses?: Array<{ id?: string; label?: string; is_completed?: boolean }>): Set<string> {
+export function getCompletedStatusSet(
+  statuses?: Array<{ id?: string; label?: string; is_completed?: boolean; lifecycle_category?: string }>
+): Set<string> {
   const set = new Set(DEFAULT_COMPLETED_STATUS_IDS);
   if (Array.isArray(statuses) && statuses.length > 0) {
     for (const s of statuses) {
       const id = String(s.id || '').toLowerCase().trim();
       const label = String(s.label || '').toLowerCase().trim();
-      if (s.is_completed === false) {
+      const category = typeof s.lifecycle_category === 'string'
+        ? s.lifecycle_category.toLowerCase().trim()
+        : '';
+      const isExplicitNonTerminal =
+        s.is_completed === false ||
+        (s.is_completed === undefined && Boolean(category) && category !== 'terminal');
+      const isExplicitTerminal = s.is_completed === true || category === 'terminal';
+
+      if (isExplicitNonTerminal) {
         if (id) set.delete(id);
         if (label) set.delete(label);
-      } else if (s.is_completed === true) {
+      } else if (isExplicitTerminal) {
         if (id) set.add(id);
         if (label) set.add(label);
       } else if (s.is_completed === undefined) {
@@ -40,6 +50,49 @@ export function getCompletedStatusSet(statuses?: Array<{ id?: string; label?: st
     }
   }
   return set;
+}
+
+/**
+ * Resolves whether a work item status is terminal according to project settings.
+ * Explicit `statuses` entries (`is_completed` or `lifecycle_category`) take precedence
+ * over `completed_statuses` bucket lists and built-in defaults.
+ */
+export function isItemCompletedInSettings(
+  status?: string | null,
+  settings?: ProjectSettings
+): boolean {
+  if (!status) return false;
+  const normalized = String(status).toLowerCase().trim();
+  if (!normalized) return false;
+
+  if (Array.isArray(settings?.statuses) && settings.statuses.length > 0) {
+    const matched = settings.statuses.find(
+      (s) => s && typeof s.id === 'string' && s.id.toLowerCase().trim() === normalized
+    );
+    if (matched) {
+      if (matched.is_completed === false) return false;
+      if (matched.is_completed === true) return true;
+      if (typeof matched.lifecycle_category === 'string' && matched.lifecycle_category.trim()) {
+        return matched.lifecycle_category.toLowerCase().trim() === 'terminal';
+      }
+    }
+  }
+
+  const completedBuckets = [
+    ...(Array.isArray(settings?.completed_statuses) ? settings.completed_statuses : []),
+    ...(Array.isArray(settings?.sprint_metrics?.completed_statuses)
+      ? settings.sprint_metrics.completed_statuses
+      : []),
+  ];
+  if (
+    completedBuckets.some(
+      (s) => typeof s === 'string' && s.toLowerCase().trim() === normalized
+    )
+  ) {
+    return true;
+  }
+
+  return getCompletedStatusSet(settings?.statuses).has(normalized);
 }
 
 export function isItemCompleted(status?: string | null, completionSet?: Set<string>): boolean {
@@ -221,25 +274,84 @@ export function getSprintStatusBadge(status?: string | null): {
   }
 }
 
+const SPRINT_UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 /**
  * Checks whether a work item is immutable because it was completed as part of a completed sprint.
+ * Resolves status completion from project settings and sprint identity from relational `sprint_id`
+ * first, then scoped `metadata.sprint_id` and `metadata.sprint` fallbacks.
  */
 export function isItemImmutableDueToCompletedSprint(
   item: WorkItem,
   settings?: ProjectSettings,
   sprintDefs?: SprintDefinition[]
 ): boolean {
-  if (!item || !item.metadata?.sprint) return false;
+  if (!item) return false;
 
-  const itemStatus = (item.status || '').toLowerCase();
-  if (!COMPLETED_STATUSES.has(itemStatus)) {
+  const relationalSprintId = item.sprint_id ? String(item.sprint_id).trim() : '';
+  const metadataSprintId = item.metadata?.sprint_id ? String(item.metadata.sprint_id).trim() : '';
+  const metadataSprintName = item.metadata?.sprint ? String(item.metadata.sprint).trim() : '';
+
+  if (!relationalSprintId && !metadataSprintId && !metadataSprintName) {
     return false;
   }
 
-  const sprintName = String(item.metadata.sprint);
+  if (!isItemCompletedInSettings(item.status, settings)) {
+    return false;
+  }
+
+  const relationalPool = Array.isArray(sprintDefs) ? sprintDefs : [];
+  const settingsPool = Array.isArray(settings?.sprint_settings?.sprints)
+    ? settings.sprint_settings.sprints
+    : [];
+
+  const findById = (id: string): SprintDefinition | undefined =>
+    relationalPool.find((s) => s && s.id === id) ||
+    settingsPool.find((s) => s && s.id === id);
+
+  // 1. Relational sprint_id takes precedence over potentially ambiguous names
+  if (relationalSprintId) {
+    const matchedByRelId = findById(relationalSprintId);
+    if (matchedByRelId) {
+      return matchedByRelId.status === 'completed';
+    }
+    if (SPRINT_UUID_REGEX.test(relationalSprintId)) {
+      return false;
+    }
+  }
+
+  // 2. Scoped metadata.sprint_id fallback
+  if (metadataSprintId) {
+    const matchedByMetaId = findById(metadataSprintId);
+    if (matchedByMetaId) {
+      return matchedByMetaId.status === 'completed';
+    }
+    if (SPRINT_UUID_REGEX.test(metadataSprintId)) {
+      return false;
+    }
+  }
+
+  // 3. Scoped name / legacy ID fallback
+  if (!metadataSprintName) {
+    return false;
+  }
+
+  const findScopedByName = (pool: SprintDefinition[]): SprintDefinition | undefined => {
+    const matchesSelector = (s: SprintDefinition) =>
+      Boolean(s && (s.name === metadataSprintName || s.id === metadataSprintName));
+
+    if (item.project_id) {
+      return (
+        pool.find((s) => matchesSelector(s) && s.project_id === item.project_id) ||
+        pool.find((s) => matchesSelector(s) && !s.project_id)
+      );
+    }
+    return pool.find(matchesSelector);
+  };
+
   const sprintDef =
-    sprintDefs?.find((s) => s.name === sprintName || s.id === sprintName) ||
-    settings?.sprint_settings?.sprints?.find((s) => s.name === sprintName || s.id === sprintName);
+    findScopedByName(relationalPool) ||
+    findScopedByName(settingsPool);
 
   return sprintDef?.status === 'completed';
 }
@@ -356,4 +468,43 @@ export function calculateSprintMacroPoints(
   return rootItems.reduce((acc, it) => {
     return acc + getItemWorkMetric(it, metricKeyOrSettings);
   }, 0);
+}
+
+const SPRINT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Determines whether a work item belongs to a target sprint using relational `sprint_id`
+ * as the primary source of truth when present, falling back to `metadata.sprint` / `metadata.sprint_id`
+ * for legacy/settings-only sprints while preventing stale metadata from leaking items moved to another sprint.
+ */
+export function itemBelongsToSprint(
+  item: { sprint_id?: string | null; metadata?: Record<string, any> | null } | null | undefined,
+  identifiers: Set<string> | string[],
+  primarySprintId?: string | null
+): boolean {
+  if (!item) return false;
+  const idSet = identifiers instanceof Set ? identifiers : new Set(identifiers.filter(Boolean));
+  const relSprintId =
+    typeof item.sprint_id === 'string' && item.sprint_id.trim() ? item.sprint_id.trim() : null;
+
+  if (relSprintId) {
+    if (idSet.has(relSprintId)) return true;
+    if (primarySprintId && SPRINT_UUID_RE.test(primarySprintId)) {
+      return relSprintId === primarySprintId;
+    }
+    return false;
+  }
+
+  const metaSprintId =
+    typeof item.metadata?.sprint_id === 'string' && item.metadata.sprint_id.trim()
+      ? item.metadata.sprint_id.trim()
+      : null;
+  const metaSprintName =
+    typeof item.metadata?.sprint === 'string' && item.metadata.sprint.trim()
+      ? item.metadata.sprint.trim()
+      : null;
+
+  return Boolean(
+    (metaSprintId && idSet.has(metaSprintId)) || (metaSprintName && idSet.has(metaSprintName))
+  );
 }

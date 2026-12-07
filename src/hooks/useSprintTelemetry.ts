@@ -4,7 +4,7 @@ import { useState, useEffect, useCallback, useMemo } from 'react';
 import { KpiMetrics } from '@/components/analytics/KpiMetricCards';
 import { BurndownDataPoint } from '@/components/analytics/BurndownChart';
 import { ScopeChurnData } from '@/components/analytics/ScopeChurnWaterfall';
-import { CfdDataPoint } from '@/lib/analytics/flow-diagnostics';
+import type { CfdDataPoint, CfdSprintMembershipMode } from '@/lib/analytics/flow-diagnostics';
 import { MonteCarloSimulationResult, runMonteCarloSimulation } from '@/lib/analytics/monte-carlo';
 import { ProjectTelemetry, PortfolioFailedProject, alignFilteredHistoricalVelocities } from '@/lib/analytics/portfolio-aggregator';
 import { calculateRollingVelocity, calculateSayDoRatio, calculateSprintVolatility } from '@/lib/analytics/velocity-forecaster';
@@ -30,6 +30,8 @@ export interface UseSprintTelemetryResult {
   burndownData: BurndownDataPoint[];
   churnData: ScopeChurnData;
   cfdData: CfdDataPoint[];
+  cfdProjectData: CfdDataPoint[];
+  cfdMembershipMode: CfdSprintMembershipMode | null;
   monteCarlo: MonteCarloSimulationResult | null;
   simulationVelocities: number[];
   forecastStartDate: string;
@@ -72,6 +74,8 @@ export function useSprintTelemetry({
     finalDelivered: 0,
   });
   const [cfdData, setCfdData] = useState<CfdDataPoint[]>([]);
+  const [cfdProjectData, setCfdProjectData] = useState<CfdDataPoint[]>([]);
+  const [cfdMembershipMode, setCfdMembershipMode] = useState<CfdSprintMembershipMode | null>(null);
   const [isCfdLoading, setIsCfdLoading] = useState(false);
   const [cfdError, setCfdError] = useState<string | null>(null);
   const [monteCarlo, setMonteCarlo] = useState<MonteCarloSimulationResult | null>(null);
@@ -94,6 +98,8 @@ export function useSprintTelemetry({
 
       let committedPts = 0;
       let deliveredPts = 0;
+      let projectCompletedPts: number | undefined;
+      let projectTotalPts: number | undefined;
       let remainingPts = 0;
       let addedPts = 0;
       let droppedPts = 0;
@@ -117,6 +123,15 @@ export function useSprintTelemetry({
         const sprintData = await sprintRes.json();
         committedPts = sprintData.committedPoints ?? sprintData.committed_points ?? 0;
         deliveredPts = sprintData.completedPoints ?? sprintData.completed_points ?? 0;
+        const rawProjectCompleted =
+          sprintData.projectCompletedPoints ?? sprintData.project_completed_points;
+        if (typeof rawProjectCompleted === 'number') {
+          projectCompletedPts = rawProjectCompleted;
+        }
+        const rawProjectTotal = sprintData.projectTotalPoints ?? sprintData.project_total_points;
+        if (typeof rawProjectTotal === 'number') {
+          projectTotalPts = rawProjectTotal;
+        }
         remainingPts = sprintData.remainingPoints ?? sprintData.remaining_points ?? 0;
         addedPts = sprintData.pointsAddedMidSprint ?? sprintData.churn_added_points ?? 0;
         droppedPts = sprintData.churn_dropped_points ?? sprintData.pointsDroppedMidSprint ?? 0;
@@ -199,6 +214,8 @@ export function useSprintTelemetry({
         remainingPoints: remainingPts,
         committedPoints: committedPts,
         deliveredPoints: deliveredPts,
+        ...(projectCompletedPts !== undefined ? { projectCompletedPoints: projectCompletedPts } : {}),
+        ...(projectTotalPts !== undefined ? { projectTotalPoints: projectTotalPts } : {}),
         isSubWindow,
         windowStartDate,
         windowEndDate,
@@ -217,6 +234,7 @@ export function useSprintTelemetry({
         addedPoints: isSubWindow && typeof periodAddedPoints === 'number' ? periodAddedPoints : addedPts,
         droppedPoints: isSubWindow && typeof periodDroppedPoints === 'number' ? periodDroppedPoints : droppedPts,
         finalDelivered: isSubWindow && typeof periodDeliveredPoints === 'number' ? periodDeliveredPoints : deliveredPts,
+        ...(projectCompletedPts !== undefined ? { projectCompletedPoints: projectCompletedPts } : {}),
       });
 
       // Snapshot and CFD endpoints are project-scoped; the virtual all/portfolio slug has no such data
@@ -248,27 +266,82 @@ export function useSprintTelemetry({
         setBurndownData([]);
       }
 
-      // 3. Fetch CFD series
+      // 3. Fetch CFD series (scoped to selected sprint by default, preserving project-wide series).
+      // When a sprint or custom range spans more than the server's 120-day limit, fetch contiguous
+      // <=120-day chunks so Full Sprint retains its full runway without silent truncation.
       setIsCfdLoading(true);
       setCfdError(null);
       try {
-        const cfdRes = isPortfolioView
-          ? null
-          : await fetch(
-              `/api/v1/projects/${encodeURIComponent(projectSlug)}/analytics/cfd?startDate=${encodeURIComponent(startDate)}&endDate=${encodeURIComponent(endDate)}&tenant_slug=${encodeURIComponent(tenantSlug)}`
-            );
-        if (!cfdRes) {
-          setCfdData([]);
-        } else if (cfdRes.ok) {
-          const cfdJson = await cfdRes.json();
-          if (Array.isArray(cfdJson.series)) {
-            setCfdData(cfdJson.series);
-          } else {
-            setCfdData([]);
+        const cfdSprintParam = selectedSprintId
+          ? `&sprint_id=${encodeURIComponent(selectedSprintId)}`
+          : '';
+        const MAX_CFD_CHUNK_DAYS = 120;
+        const DAY_MS = 24 * 60 * 60 * 1000;
+        const startMs = new Date(`${startDate}T00:00:00.000Z`).getTime();
+        const endMs = new Date(`${endDate}T00:00:00.000Z`).getTime();
+        const totalDays =
+          !isNaN(startMs) && !isNaN(endMs) && endMs >= startMs
+            ? Math.floor((endMs - startMs) / DAY_MS) + 1
+            : 0;
+
+        const dateChunks: Array<{ start: string; end: string }> = [];
+        if (totalDays > MAX_CFD_CHUNK_DAYS && totalDays <= MAX_CFD_CHUNK_DAYS * 4) {
+          let cursorMs = startMs;
+          while (cursorMs <= endMs) {
+            const chunkEndMs = Math.min(endMs, cursorMs + (MAX_CFD_CHUNK_DAYS - 1) * DAY_MS);
+            dateChunks.push({
+              start: new Date(cursorMs).toISOString().slice(0, 10),
+              end: new Date(chunkEndMs).toISOString().slice(0, 10),
+            });
+            cursorMs = chunkEndMs + DAY_MS;
           }
         } else {
-          const errData = await cfdRes.json().catch(() => ({}));
-          setCfdError(errData.error || `Failed to fetch CFD telemetry (${cfdRes.status})`);
+          dateChunks.push({ start: startDate, end: endDate });
+        }
+
+        if (isPortfolioView) {
+          setCfdData([]);
+          setCfdProjectData([]);
+          setCfdMembershipMode(null);
+        } else {
+          const chunkResponses = await Promise.all(
+            dateChunks.map((chunk) =>
+              fetch(
+                `/api/v1/projects/${encodeURIComponent(projectSlug)}/analytics/cfd?startDate=${encodeURIComponent(chunk.start)}&endDate=${encodeURIComponent(chunk.end)}&tenant_slug=${encodeURIComponent(tenantSlug)}${cfdSprintParam}`
+              )
+            )
+          );
+
+          const failedRes = chunkResponses.find((r) => !r.ok);
+          if (failedRes) {
+            const errData = await failedRes.json().catch(() => ({}));
+            setCfdError(errData.error || `Failed to fetch CFD telemetry (${failedRes.status})`);
+          } else {
+            const chunkPayloads = await Promise.all(chunkResponses.map((r) => r.json()));
+            const mergedSeries: CfdDataPoint[] = [];
+            const mergedProjectSeries: CfdDataPoint[] = [];
+            let detectedMode: 'event_reconstructed' | 'current_membership' | null = null;
+
+            for (const cfdJson of chunkPayloads) {
+              if (Array.isArray(cfdJson.series)) {
+                mergedSeries.push(...cfdJson.series);
+              }
+              if (Array.isArray(cfdJson.project_series)) {
+                mergedProjectSeries.push(...cfdJson.project_series);
+              }
+              if (
+                !detectedMode &&
+                (cfdJson.sprint_membership_mode === 'event_reconstructed' ||
+                  cfdJson.sprint_membership_mode === 'current_membership')
+              ) {
+                detectedMode = cfdJson.sprint_membership_mode;
+              }
+            }
+
+            setCfdData(mergedSeries);
+            setCfdProjectData(mergedProjectSeries);
+            setCfdMembershipMode(detectedMode);
+          }
         }
       } catch (err: any) {
         setCfdError(err.message || 'Network error fetching CFD telemetry');
@@ -325,6 +398,8 @@ export function useSprintTelemetry({
     burndownData,
     churnData,
     cfdData,
+    cfdProjectData,
+    cfdMembershipMode,
     monteCarlo,
     simulationVelocities,
     forecastStartDate,

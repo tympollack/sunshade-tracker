@@ -6,7 +6,7 @@ import { BurndownChart, BurndownDataPoint } from './BurndownChart';
 import { ScopeChurnWaterfall, ScopeChurnData } from './ScopeChurnWaterfall';
 import { CumulativeFlowChart } from './CumulativeFlowChart';
 import { MonteCarloSimulator } from './MonteCarloSimulator';
-import { CfdDataPoint } from '@/lib/analytics/flow-diagnostics';
+import type { CfdDataPoint, CfdSprintMembershipMode } from '@/lib/analytics/flow-diagnostics';
 import { MonteCarloSimulationResult, runMonteCarloSimulation } from '@/lib/analytics/monte-carlo';
 import { AnalyticsDashboardSkeleton } from './AnalyticsDashboardSkeleton';
 import { PortfolioHealthMatrix } from './PortfolioHealthMatrix';
@@ -33,12 +33,15 @@ export interface SprintAnalyticsViewProps {
   burndownData?: BurndownDataPoint[];
   churnData?: ScopeChurnData;
   cfdData?: CfdDataPoint[];
+  cfdProjectData?: CfdDataPoint[];
+  cfdMembershipMode?: CfdSprintMembershipMode | null;
   monteCarlo?: MonteCarloSimulationResult | null;
   projectSlug: string;
   tenantSlug?: string;
   projectsTelemetry?: ProjectTelemetry[];
   failedProjects?: PortfolioFailedProject[];
   selectedSprintId: string;
+  sprintName?: string;
   simulationVelocities?: number[];
   forecastStartDate: string;
   isCustomDateRange?: boolean;
@@ -60,12 +63,15 @@ function SprintAnalyticsViewContent({
   burndownData = [],
   churnData,
   cfdData = [],
+  cfdProjectData = [],
+  cfdMembershipMode = null,
   monteCarlo = null,
   projectSlug,
   tenantSlug,
   projectsTelemetry = [],
   failedProjects = [],
   selectedSprintId,
+  sprintName,
   simulationVelocities = [],
   forecastStartDate,
   isCustomDateRange = false,
@@ -271,6 +277,7 @@ function SprintAnalyticsViewContent({
               isLoading={false}
               sprintStartDate={sprintStartDate}
               sprintEndDate={sprintEndDate}
+              today={forecastStartDate}
               onApplyWindowToPage={handleApplyWindowToPage}
             />
           </div>
@@ -287,11 +294,15 @@ function SprintAnalyticsViewContent({
         <section className="w-full">
           <CumulativeFlowChart
             data={cfdData}
+            projectData={cfdProjectData}
+            sprintMembershipMode={cfdMembershipMode}
+            sprintName={sprintName || selectedSprintId}
             isLoading={isCfdLoading && (!cfdData || cfdData.length === 0)}
             isValidating={isValidating || isRefreshing || isCfdLoading}
             error={cfdError}
             sprintStartDate={sprintStartDate}
             sprintEndDate={sprintEndDate}
+            today={forecastStartDate}
             onApplyWindowToPage={handleApplyWindowToPage}
           />
         </section>
@@ -322,12 +333,15 @@ export function SprintAnalyticsView({
   burndownData = [],
   churnData,
   cfdData = [],
+  cfdProjectData = [],
+  cfdMembershipMode = null,
   monteCarlo = null,
   projectSlug,
   tenantSlug,
   projectsTelemetry = [],
   failedProjects = [],
   selectedSprintId,
+  sprintName,
   simulationVelocities = [],
   forecastStartDate,
   isCustomDateRange = false,
@@ -354,12 +368,15 @@ export function SprintAnalyticsView({
         burndownData={burndownData}
         churnData={churnData}
         cfdData={cfdData}
+        cfdProjectData={cfdProjectData}
+        cfdMembershipMode={cfdMembershipMode}
         monteCarlo={monteCarlo}
         projectSlug={projectSlug}
         tenantSlug={tenantSlug}
         projectsTelemetry={projectsTelemetry}
         failedProjects={failedProjects}
         selectedSprintId={selectedSprintId}
+        sprintName={sprintName}
         simulationVelocities={simulationVelocities}
         forecastStartDate={forecastStartDate}
         isCustomDateRange={isCustomDateRange}

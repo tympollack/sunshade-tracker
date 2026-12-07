@@ -46,6 +46,8 @@ export default function ProjectSprintAnalyticsPage(props: PageProps) {
     burndownData,
     churnData,
     cfdData,
+    cfdProjectData,
+    cfdMembershipMode,
     monteCarlo,
     simulationVelocities,
     forecastStartDate,
@@ -356,12 +358,15 @@ export default function ProjectSprintAnalyticsPage(props: PageProps) {
           burndownData={burndownData}
           churnData={churnData}
           cfdData={cfdData}
+          cfdProjectData={cfdProjectData}
+          cfdMembershipMode={cfdMembershipMode}
           monteCarlo={monteCarlo}
           projectSlug={projectSlug}
           tenantSlug={tenantSlug}
           projectsTelemetry={projectsTelemetry}
           failedProjects={failedProjects}
           selectedSprintId={selectedSprintId}
+          sprintName={activeSprintOption?.name || selectedSprintId}
           simulationVelocities={simulationVelocities}
           forecastStartDate={forecastStartDate}
           isCustomDateRange={isCustomDateRange}

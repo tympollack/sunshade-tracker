@@ -7,6 +7,7 @@ import { ProjectSchemaView } from '@/components/schema/ProjectSchemaView';
 
 export interface SchemaViewContainerProps {
   isReadOnly: boolean;
+  isLoadingSession?: boolean;
   isAllProjects: boolean;
   allProjects: { id: string; slug: string; name: string }[];
   selectedSchemaProjectSlug: string | null;
@@ -23,6 +24,7 @@ export interface SchemaViewContainerProps {
 export function SchemaViewContainer(props: SchemaViewContainerProps) {
   const {
     isReadOnly,
+    isLoadingSession = false,
     isAllProjects,
     allProjects,
     selectedSchemaProjectSlug,
@@ -46,8 +48,11 @@ export function SchemaViewContainer(props: SchemaViewContainerProps) {
         </p>
       </div>
 
-      {isReadOnly && (
-        <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-xs text-amber-200/90 flex items-center space-x-2">
+      {!isLoadingSession && isReadOnly && (
+        <div
+          data-testid="schema-readonly-banner"
+          className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-xs text-amber-200/90 flex items-center space-x-2"
+        >
           <Eye className="w-4 h-4 text-amber-400 shrink-0" />
           <span>You are viewing this project schema in read-only mode. Workspace schema modifications require member or owner privileges.</span>
         </div>
@@ -88,7 +93,7 @@ export function SchemaViewContainer(props: SchemaViewContainerProps) {
       />
 
       {/* Danger Zone: Archive Project */}
-      {!isAllProjects && !isReadOnly && (
+      {!isLoadingSession && !isAllProjects && !isReadOnly && (
         <div className="p-5 rounded-xl bg-red-950/20 border border-red-900/40 space-y-3">
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
             <div>

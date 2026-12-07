@@ -2,14 +2,22 @@
 
 import React, { useState } from 'react';
 import { AreaChart, HelpCircle, ChevronLeft, ChevronRight, RotateCcw, X, ArrowUpRight } from 'lucide-react';
-import { CfdDataPoint } from '@/lib/analytics/flow-diagnostics';
+import type { CfdDataPoint, CfdSprintMembershipMode } from '@/lib/analytics/flow-diagnostics';
 import { useChartDateZoom, type ChunkWindowPreset } from '@/hooks/useChartDateZoom';
 
 export type CfdTimeWindow = '14D' | '30D' | 'Sprint to Date' | 'Full Sprint';
 export type CfdScopeMode = 'all' | 'wip_only';
+export type CfdContextScope = 'sprint' | 'project';
 
 export interface CumulativeFlowChartProps {
   data: CfdDataPoint[];
+  /** Optional project-wide multi-sprint CFD series to enable switching between sprint scope and project totals. */
+  projectData?: CfdDataPoint[];
+  /** Describes whether sprint membership was reconstructed from scope events or uses current membership fallback. */
+  sprintMembershipMode?: CfdSprintMembershipMode | null;
+  sprintName?: string;
+  initialContextScope?: CfdContextScope;
+  onContextScopeChange?: (scope: CfdContextScope) => void;
   isLoading?: boolean;
   isValidating?: boolean;
   error?: string | null;
@@ -24,7 +32,7 @@ export interface CumulativeFlowChartProps {
 
 /**
  * Slices a date-indexed telemetry series according to the selected range preset:
- * - 'Sprint to Date': clamps the series at min(sprintEndDate, todayISO) so unelapsed future dates do not compress active curves.
+ * - 'Sprint to Date': clamps the series to [sprintStartDate, min(sprintEndDate, todayISO)] so unelapsed future dates do not compress active curves.
  * - 'Full Sprint': preserves the full sprint timeline up to sprintEndDate (including remaining runway).
  * - '14D' / '30D': takes the most recent 14 or 30 elapsed days up to the horizon ceiling.
  */
@@ -32,27 +40,44 @@ export function clampSeriesToHorizon<T extends { date: string }>(
   data: T[],
   timeWindow: CfdTimeWindow,
   options?: {
+    sprintStartDate?: string | null;
     sprintEndDate?: string | null;
     today?: string;
+    /** Sprint scope caps elapsed rolling windows at sprint end; project scope uses latest elapsed project data. */
+    capAtSprintEnd?: boolean;
   }
 ): T[] {
   if (!data || data.length === 0) return [];
-  const todayISO = (options?.today || new Date().toISOString()).split('T')[0];
-  const sprintEndISO = options?.sprintEndDate ? options.sprintEndDate.split('T')[0] : null;
-  const horizonEndISO = sprintEndISO && sprintEndISO < todayISO ? sprintEndISO : todayISO;
+  const todayISO = (options?.today || new Date().toISOString()).slice(0, 10);
+  const sprintStartISO = options?.sprintStartDate ? options.sprintStartDate.slice(0, 10) : null;
+  const sprintEndISO = options?.sprintEndDate ? options.sprintEndDate.slice(0, 10) : null;
+  const capAtSprintEnd = options?.capAtSprintEnd !== false;
+  const horizonEndISO = capAtSprintEnd && sprintEndISO && sprintEndISO < todayISO ? sprintEndISO : todayISO;
 
   if (timeWindow === 'Full Sprint') {
-    if (sprintEndISO) {
-      const withinSprint = data.filter((d) => !d.date || d.date <= sprintEndISO);
-      return withinSprint.length > 0 ? withinSprint : data;
+    if (capAtSprintEnd && (sprintStartISO || sprintEndISO)) {
+      return data.filter((d) => {
+        if (!d.date) return true;
+        const dateKey = d.date.slice(0, 10);
+        if (sprintStartISO && dateKey < sprintStartISO) return false;
+        if (sprintEndISO && dateKey > sprintEndISO) return false;
+        return true;
+      });
     }
     return data;
   }
 
-  const clampedToDate = data.filter((d) => !d.date || d.date <= horizonEndISO);
-  const effectiveSeries = clampedToDate.length > 0 ? clampedToDate : data;
+  const clampedToDate = data.filter((d) => {
+    if (!d.date) return true;
+    const dateKey = d.date.slice(0, 10);
+    if (dateKey > horizonEndISO) return false;
+    if (capAtSprintEnd && sprintStartISO && dateKey < sprintStartISO) return false;
+    return true;
+  });
 
   if (timeWindow === '14D' || timeWindow === '30D') {
+    if (clampedToDate.length === 0) return [];
+    const effectiveSeries = clampedToDate;
     const windowDays = timeWindow === '14D' ? 14 : 30;
     const lastDateStr = effectiveSeries[effectiveSeries.length - 1]?.date;
     if (lastDateStr && /^\d{4}-\d{2}-\d{2}/.test(lastDateStr)) {
@@ -71,7 +96,8 @@ export function clampSeriesToHorizon<T extends { date: string }>(
     }
     return effectiveSeries.slice(-windowDays);
   }
-  return effectiveSeries;
+
+  return clampedToDate;
 }
 
 interface StatusLayer {
@@ -183,6 +209,11 @@ const LOCAL_STORAGE_HIDE_UNSTARTED_KEY = 'trk_cfd_hide_unstarted';
 
 export function CumulativeFlowChart({
   data,
+  projectData = [],
+  sprintMembershipMode = null,
+  sprintName,
+  initialContextScope = 'sprint',
+  onContextScopeChange,
   isLoading = false,
   isValidating = false,
   error = null,
@@ -196,6 +227,7 @@ export function CumulativeFlowChart({
 }: CumulativeFlowChartProps) {
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
   const [timeWindow, setTimeWindow] = useState<CfdTimeWindow>(initialTimeWindow);
+  const [contextScope, setContextScope] = useState<CfdContextScope>(initialContextScope);
   const [hiddenLayers, setHiddenLayers] = useState<Set<string>>(() => {
     if (typeof window !== 'undefined') {
       try {
@@ -252,20 +284,43 @@ export function CumulativeFlowChart({
     });
   };
 
+  const hasProjectScopeSeries = Array.isArray(projectData) && projectData.length > 0;
+  const effectiveContextScope: CfdContextScope =
+    hasProjectScopeSeries && contextScope === 'project' ? 'project' : 'sprint';
+  const scopedData =
+    effectiveContextScope === 'project' && hasProjectScopeSeries ? projectData : data;
+
+  const handleContextScopeChange = (nextScope: CfdContextScope) => {
+    setContextScope(nextScope);
+    setHoveredIndex(null);
+    onContextScopeChange?.(nextScope);
+  };
+
   // Slices the telemetry series based on selected quick-filter preset:
   // - 'Sprint to Date' (default): clamps at min(sprint.end_date, today) so future unelapsed dates do not compress active curves.
   // - '14D' and '30D': filter down to the most recent 14 or 30 elapsed days.
   // - 'Full Sprint': preserves the entire timeline series up to sprint.end_date.
+  const capAtSprintEnd = effectiveContextScope !== 'project';
   const presetData = React.useMemo(() => {
-    return clampSeriesToHorizon(data, timeWindow, { sprintEndDate, today });
-  }, [data, timeWindow, sprintEndDate, today]);
+    return clampSeriesToHorizon(scopedData, timeWindow, {
+      sprintStartDate: capAtSprintEnd ? sprintStartDate : null,
+      sprintEndDate,
+      today,
+      capAtSprintEnd,
+    });
+  }, [scopedData, timeWindow, sprintStartDate, sprintEndDate, today, capAtSprintEnd]);
 
   const zoom = useChartDateZoom({
     data: presetData,
-    sprintStartDate,
-    sprintEndDate,
+    sprintStartDate: capAtSprintEnd ? sprintStartDate : null,
+    sprintEndDate: capAtSprintEnd ? sprintEndDate : null,
     today,
   });
+
+  React.useEffect(() => {
+    zoom.resetZoom();
+    setHoveredIndex(null);
+  }, [effectiveContextScope, sprintStartDate, sprintEndDate, zoom.resetZoom]);
 
   const displayData = zoom.visibleData;
 
@@ -318,7 +373,8 @@ export function CumulativeFlowChart({
     );
   }
 
-  if (!displayData || displayData.length === 0) {
+  const hasRawOrProjectData = Boolean((data && data.length > 0) || hasProjectScopeSeries);
+  if ((!displayData || displayData.length === 0) && !hasRawOrProjectData) {
     return (
       <div
         data-testid="cfd-empty-state"
@@ -404,12 +460,18 @@ export function CumulativeFlowChart({
               </span>
             )}
           </h2>
-          <p className="text-xs text-slate-400 mt-0.5">
-            WIP inventory, bottleneck discovery, and delivery flow progression
+          <p className="text-xs text-slate-400 mt-0.5" data-testid="cfd-scope-subtitle">
+            {hasProjectScopeSeries
+              ? effectiveContextScope === 'sprint'
+                ? sprintMembershipMode === 'event_reconstructed'
+                  ? 'Scoped to selected sprint; scope events applied where recorded, current membership otherwise'
+                  : 'Scoped to selected sprint using current membership when scope events are unavailable'
+                : 'Project-wide multi-sprint totals across all sprints & backlog'
+              : 'WIP inventory, bottleneck discovery, and delivery flow progression'}
           </p>
         </div>
 
-        {/* Right Controls: Zoom Nav, Scope Toggle, Range Filter & Pinned Legend */}
+        {/* Right Controls: Zoom Nav, Sprint Attribution Toggle, Layer Scope Toggle, Range Filter & Legend */}
         <div className="flex flex-wrap items-center gap-3 ml-auto">
           {/* Active Zoom Stepper & Promotion Controls */}
           {zoom.isZoomed && zoom.zoomedRange && (
@@ -477,6 +539,43 @@ export function CumulativeFlowChart({
             </div>
           )}
 
+          {/* Sprint vs Multi-Sprint Attribution Toggle */}
+          {hasProjectScopeSeries && (
+            <div
+              className="flex items-center bg-slate-800/80 p-0.5 rounded-lg border border-slate-700/60"
+              role="group"
+              aria-label="CFD attribution scope"
+              data-testid="cfd-context-scope-toggle"
+            >
+              <button
+                type="button"
+                onClick={() => handleContextScopeChange('sprint')}
+                className={`px-2 py-0.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                  effectiveContextScope === 'sprint'
+                    ? 'bg-emerald-700/80 text-white shadow-sm font-semibold'
+                    : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800'
+                }`}
+                data-testid="cfd-context-sprint"
+                title={sprintName ? `Scope CFD series strictly to ${sprintName}` : 'Scope CFD series strictly to selected sprint'}
+              >
+                This Sprint
+              </button>
+              <button
+                type="button"
+                onClick={() => handleContextScopeChange('project')}
+                className={`px-2 py-0.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                  effectiveContextScope === 'project'
+                    ? 'bg-purple-700/80 text-white shadow-sm font-semibold'
+                    : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800'
+                }`}
+                data-testid="cfd-context-project"
+                title="Show project-wide multi-sprint totals including backlog and other sprints"
+              >
+                All Sprints
+              </button>
+            </div>
+          )}
+
           {/* Segmented Scope Toggle: All Scope vs WIP & Delivery Only */}
           <div
             className="flex items-center bg-slate-800/80 p-0.5 rounded-lg border border-slate-700/60"
@@ -523,12 +622,15 @@ export function CumulativeFlowChart({
                   setTimeWindow(preset);
                   zoom.resetZoom();
                   setHoveredIndex(null);
-                  if (preset === 'Full Sprint' && sprintStartDate && sprintEndDate) {
+                  if ((preset === 'Full Sprint' || (preset === 'Sprint to Date' && capAtSprintEnd)) && sprintStartDate && sprintEndDate) {
                     const spStart = sprintStartDate.slice(0, 10);
                     const spEnd = sprintEndDate.slice(0, 10);
-                    const firstDate = data[0]?.date?.slice(0, 10);
-                    const lastDate = data[data.length - 1]?.date?.slice(0, 10);
-                    if ((firstDate && firstDate > spStart) || (lastDate && lastDate < spEnd)) {
+                    const todayISO = (today || new Date().toISOString()).slice(0, 10);
+                    const targetEnd =
+                      preset === 'Full Sprint' ? spEnd : spEnd < todayISO ? spEnd : todayISO;
+                    const firstDate = scopedData[0]?.date?.slice(0, 10);
+                    const lastDate = scopedData[scopedData.length - 1]?.date?.slice(0, 10);
+                    if ((firstDate && firstDate > spStart) || (lastDate && lastDate < targetEnd)) {
                       onApplyWindowToPage?.(spStart, spEnd);
                     }
                   }
@@ -578,6 +680,19 @@ export function CumulativeFlowChart({
 
       {/* SVG Canvas */}
       <div className="relative flex-1 w-full overflow-hidden">
+        {!hasData ? (
+          <div
+            data-testid="cfd-empty-state"
+            className="h-full flex flex-col items-center justify-center text-center"
+          >
+            <AreaChart className="w-10 h-10 text-slate-600 mb-3" />
+            <h3 className="text-sm font-semibold text-slate-300">No Flow Telemetry Available</h3>
+            <p className="text-xs text-slate-500 mt-1 max-w-sm">
+              No sprint-attributed flow data falls inside the active date window. Adjust the preset or switch to All Sprints.
+            </p>
+          </div>
+        ) : (
+        <>
         <svg
           viewBox={`0 0 ${svgWidth} ${svgHeight}`}
           className="w-full h-full select-none"
@@ -837,6 +952,8 @@ export function CumulativeFlowChart({
               </div>
             </div>
           </div>
+        )}
+        </>
         )}
       </div>
     </div>

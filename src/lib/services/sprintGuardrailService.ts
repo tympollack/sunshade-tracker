@@ -19,11 +19,106 @@ export interface SprintScopeData {
 export interface IntakeValidationOptions {
   ejectedItemIds?: string[];
   ejectedItems?: WorkItem[];
+  enteringItems?: WorkItem[];
+  effectiveEjectedItems?: WorkItem[];
   overrideP0?: boolean;
   isEmergency?: boolean;
   rules?: MetricRules;
   now?: Date | string | number;
   metricKey?: string;
+}
+
+export interface SprintCapacityProjection {
+  baselinePoints: number;
+  projectedPoints: number;
+  afterSwapPoints: number;
+  remainingCapacity: number;
+  requiredEjectionPoints: number;
+  isOverflow: boolean;
+  isSwapSatisfied: boolean;
+}
+
+/**
+ * Shared leaf-point capacity projection for both the move planner and server-side
+ * atomic swap validation so parent-child leaf replacement is evaluated identically.
+ */
+export function evaluateProjectedSprintCapacity(params: {
+  currentSprintItems: WorkItem[];
+  incomingItems: WorkItem[];
+  ejectedItems?: WorkItem[];
+  committedPoints: number;
+  metricKeyOrSettings?: string | ProjectSettings;
+}): SprintCapacityProjection {
+  const {
+    currentSprintItems,
+    incomingItems,
+    ejectedItems = [],
+    committedPoints,
+    metricKeyOrSettings,
+  } = params;
+
+  const baselineMap = new Map<string, WorkItem>();
+  for (const it of currentSprintItems) {
+    if (it?.id) baselineMap.set(it.id, it);
+  }
+
+  const baselineList = Array.from(baselineMap.values());
+  const baselinePoints = calculateSprintLeafPoints(baselineList, metricKeyOrSettings);
+
+  const projectedMap = new Map<string, WorkItem>(baselineMap);
+  for (const it of incomingItems) {
+    if (it?.id) {
+      projectedMap.set(it.id, it);
+    }
+  }
+  const projectedList =
+    incomingItems.some((it) => !it?.id)
+      ? [...baselineList, ...incomingItems.filter((it) => !it?.id || !baselineMap.has(it.id))]
+      : Array.from(projectedMap.values());
+  const projectedPoints = calculateSprintLeafPoints(projectedList, metricKeyOrSettings);
+
+  const ejectedIdSet = new Set(ejectedItems.map((it) => it?.id).filter(Boolean) as string[]);
+  const afterSwapMap = new Map<string, WorkItem>();
+  for (const it of baselineList) {
+    if (!ejectedIdSet.has(it.id)) {
+      afterSwapMap.set(it.id, it);
+    }
+  }
+  for (const it of incomingItems) {
+    if (it?.id) {
+      afterSwapMap.set(it.id, it);
+    }
+  }
+  const afterSwapList =
+    incomingItems.some((it) => !it?.id)
+      ? [
+          ...baselineList.filter((it) => !ejectedIdSet.has(it.id)),
+          ...incomingItems.filter((it) => !it?.id || !baselineMap.has(it.id)),
+        ]
+      : Array.from(afterSwapMap.values());
+  const afterSwapPoints = calculateSprintLeafPoints(afterSwapList, metricKeyOrSettings);
+
+  const remainingCapacity = Math.max(0, committedPoints - baselinePoints);
+  const netAddedPoints = Math.max(0, projectedPoints - baselinePoints);
+  const isOverflow = projectedPoints > committedPoints && projectedPoints > baselinePoints;
+  const requiredEjectionPoints = isOverflow
+    ? Math.max(1, Math.min(netAddedPoints, projectedPoints - committedPoints))
+    : 0;
+  const ejectedReduction = projectedPoints - afterSwapPoints;
+  const isSwapSatisfied =
+    !isOverflow ||
+    afterSwapPoints <= committedPoints ||
+    (baselinePoints > committedPoints && ejectedReduction >= requiredEjectionPoints);
+
+  return {
+    baselinePoints,
+    projectedPoints,
+    afterSwapPoints,
+    remainingCapacity,
+    requiredEjectionPoints,
+    isOverflow,
+    isSwapSatisfied,
+  };
 }
 
 export interface IntakeValidationResult {
@@ -154,6 +249,24 @@ export function isFeatureStory(
 }
 
 /**
+ * Checks whether an item carries a configured emergency override priority.
+ */
+export function isEmergencyPriority(
+  item?: Partial<WorkItem> | any,
+  rulesParam?: MetricRules
+): boolean {
+  if (!item) return false;
+  const rules = resolveMetricRules(rulesParam);
+  const itemPriority = String(item.metadata?.priority || item.priority || '')
+    .toUpperCase()
+    .trim();
+  if (!itemPriority) return false;
+  return (rules.emergency_priorities || []).some(
+    (p: string) => p.toUpperCase().trim() === itemPriority
+  );
+}
+
+/**
  * Pure validation engine for sprint intake. Isolated with 0 external database calls.
  */
 export function validateSprintIntakePure(params: {
@@ -179,11 +292,7 @@ export function validateSprintIntakePure(params: {
     sprint?.metadata?.work_unit_field;
 
   // 1. Check Emergency Override flag (using configured emergency priorities)
-  const itemPriority = String(
-    incomingItem.metadata?.priority || incomingItem.priority || ''
-  ).toUpperCase().trim();
-  const isP0Item = rules.emergency_priorities.some((p: string) => p.toUpperCase().trim() === itemPriority);
-  const isEmergency = isP0Item;
+  const isEmergency = isEmergencyPriority(incomingItem, rules);
 
   if (isEmergency) {
     return {
@@ -251,17 +360,21 @@ export function validateSprintIntakePure(params: {
   const committedPoints = sprint.committed_points ?? sprint.metadata?.committed_points;
 
   if (rules.enforce_zero_sum && committedPoints !== undefined && committedPoints !== null) {
-    // Current points in sprint (filtering out incomingItem if it was already in currentSprintItems)
+    const enteringItems: WorkItem[] =
+      options?.enteringItems && options.enteringItems.length > 0
+        ? options.enteringItems
+        : [incomingItem as WorkItem];
+    const enteringIdSet = new Set(enteringItems.map((it) => it?.id).filter(Boolean));
+    const enteringExtSet = new Set(enteringItems.map((it) => it?.external_ref_id).filter(Boolean));
+
+    // Current points in sprint (filtering out entering items if already present in currentSprintItems)
     const existingSprintItems = (currentSprintItems || []).filter((it) => {
-      if (incomingItem.id && it.id === incomingItem.id) return false;
-      if (incomingItem.external_ref_id && it.external_ref_id && it.external_ref_id === incomingItem.external_ref_id) {
+      if (it.id && enteringIdSet.has(it.id)) return false;
+      if (it.external_ref_id && enteringExtSet.has(it.external_ref_id)) {
         return false;
       }
       return true;
     });
-    const currentActivePoints = calculateSprintLeafPoints(existingSprintItems, metricKey);
-    const incomingPoints = extractStoryPoints(incomingItem, metricKey);
-    const remainingCapacity = Math.max(0, committedPoints - currentActivePoints);
 
     // Check if ejection candidates are provided for atomic ejection
     const candidateEjections: WorkItem[] = [];
@@ -313,22 +426,40 @@ export function validateSprintIntakePure(params: {
       totalEjectedPoints += extractStoryPoints(ejected, metricKey);
     }
 
-    if (incomingPoints > remainingCapacity) {
-      const requiredEjectionPoints = incomingPoints - remainingCapacity;
+    const effectiveEjected =
+      options?.effectiveEjectedItems && options.effectiveEjectedItems.length > 0
+        ? options.effectiveEjectedItems
+        : candidateEjections;
 
-      if (totalEjectedPoints < requiredEjectionPoints) {
+    const projection = evaluateProjectedSprintCapacity({
+      currentSprintItems: existingSprintItems,
+      incomingItems: enteringItems,
+      ejectedItems: effectiveEjected,
+      committedPoints,
+      metricKeyOrSettings: metricKey,
+    });
+
+    const incomingPoints =
+      options?.enteringItems && options.enteringItems.length > 0
+        ? Math.max(0, projection.projectedPoints - projection.baselinePoints)
+        : extractStoryPoints(incomingItem, metricKey);
+
+    if (projection.isOverflow) {
+      if (!projection.isSwapSatisfied) {
         throw new SprintGuardrailError({
           code: 'SCOPE_OVERFLOW',
           status: 409,
-          required_ejection_points: requiredEjectionPoints,
-          message: `Sprint capacity exceeded by ${requiredEjectionPoints} points (Committed: ${committedPoints}, Current: ${currentActivePoints}, Incoming: ${incomingPoints}, Remaining: ${remainingCapacity}). Required ejection: at least ${requiredEjectionPoints} unstarted points. Provided: ${totalEjectedPoints} points.`,
+          required_ejection_points: projection.requiredEjectionPoints,
+          message: `Sprint capacity exceeded by ${projection.requiredEjectionPoints} points (Committed: ${committedPoints}, Current: ${projection.baselinePoints}, Incoming: ${incomingPoints}, Remaining: ${projection.remainingCapacity}). Required ejection: at least ${projection.requiredEjectionPoints} unstarted points. Provided: ${totalEjectedPoints} points.`,
           details: {
             code: 'SCOPE_OVERFLOW',
-            required_ejection_points: requiredEjectionPoints,
+            required_ejection_points: projection.requiredEjectionPoints,
             committed_points: committedPoints,
-            current_active_points: currentActivePoints,
-            remaining_capacity: remainingCapacity,
+            current_active_points: projection.baselinePoints,
+            remaining_capacity: projection.remainingCapacity,
             incoming_points: incomingPoints,
+            projected_points: projection.projectedPoints,
+            after_swap_points: projection.afterSwapPoints,
             ejected_points: totalEjectedPoints,
           },
         });
@@ -337,9 +468,9 @@ export function validateSprintIntakePure(params: {
       return {
         valid: true,
         elapsed_ratio: elapsedRatio,
-        required_ejection_points: requiredEjectionPoints,
-        remaining_capacity: remainingCapacity,
-        current_active_points: currentActivePoints,
+        required_ejection_points: projection.requiredEjectionPoints,
+        remaining_capacity: projection.remainingCapacity,
+        current_active_points: projection.baselinePoints,
         committed_points: committedPoints,
         ejected_items: candidateEjections,
         ejected_item_ids: candidateEjections.map((it) => it.id),
@@ -350,8 +481,8 @@ export function validateSprintIntakePure(params: {
       valid: true,
       elapsed_ratio: elapsedRatio,
       required_ejection_points: 0,
-      remaining_capacity: remainingCapacity,
-      current_active_points: currentActivePoints,
+      remaining_capacity: projection.remainingCapacity,
+      current_active_points: projection.baselinePoints,
       committed_points: committedPoints,
       ejected_items: candidateEjections,
       ejected_item_ids: candidateEjections.map((it) => it.id),

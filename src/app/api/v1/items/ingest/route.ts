@@ -1,3 +1,44 @@
+/**
+ * @fileoverview Batch Work Item Ingest Endpoint (`POST /api/v1/items/ingest`)
+ *
+ * Authenticates via Supabase session cookie or workspace API key:
+ *   - `Authorization: Bearer <YOUR_TENANT_API_KEY>` (or `x-api-key: <YOUR_TENANT_API_KEY>`)
+ *   - `Content-Type: application/json`
+ *
+ * Supports two mutually exclusive request modes:
+ * 1. **Single-project mode** (`project_slug` + non-empty `items` array):
+ *    ```json
+ *    {
+ *      "project_slug": "portfolio",
+ *      "items": [
+ *        {
+ *          "external_ref_id": "SPEC-HUB-11",
+ *          "title": "Deploy Sovereign Event Bus to PatchWork",
+ *          "description": "Auto-generate maintenance tasks from citizen reports.",
+ *          "item_type": "story",
+ *          "status": "in_progress",
+ *          "assignee": "tympollack",
+ *          "metadata": { "complexity": 3, "priority": "High", "origin_agent": "Gemini Spark" }
+ *        },
+ *        {
+ *          "external_ref_id": "TASK-HUB-11-A",
+ *          "parent_ref_id": "SPEC-HUB-11",
+ *          "title": "Implement POST /api/events Webhook Route",
+ *          "item_type": "task",
+ *          "status": "planned",
+ *          "metadata": { "complexity": 1 }
+ *        }
+ *      ]
+ *    }
+ *    ```
+ * 2. **Multi-project batch mode** (`batches`: up to 25 project batches, 500 items total).
+ *
+ * Behavior:
+ * - Idempotently upserts items by `(project_id, external_ref_id)` and clears `deleted_at` on restore.
+ * - Resolves `parent_ref_id` within the same batch first, then against existing active items.
+ * - Validates optional `override_project_slug`, `override_sprint`, and `override_assignee` fields.
+ * - Records audit logs, dispatches assignee notifications, and triggers project automations.
+ */
 import { NextRequest, NextResponse, after } from 'next/server';
 import { supabaseAdmin } from '@/lib/db';
 import { authenticate } from '@/lib/auth-guard';
@@ -10,16 +51,193 @@ import { recordArtifactTelemetry } from '@/lib/services/efficiencyMintBridge';
 import { hasVerifiableArtifactProof, PR_URL_REGEX } from '@/lib/services/valueLedgerService';
 
 
+const MAX_INGEST_BATCHES = 25;
+const MAX_INGEST_BATCH_ITEMS = 500;
+
+interface IngestStats {
+  created: number;
+  updated: number;
+}
+
+function isPlainObject(v: unknown): v is Record<string, any> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
 export async function POST(req: NextRequest) {
   try {
     // 1. Authenticate — supports both session cookies (dashboard Spark tab)
     //    and Bearer API keys (headless pipeline clients like Gemini Spark agents)
     const auth = await authenticate(req);
     if (auth.errorResponse) return auth.errorResponse;
+
+    const body = await req.json();
+    if (!isPlainObject(body)) {
+      return NextResponse.json({ error: 'Request body must be a JSON object' }, { status: 400 });
+    }
+
+    // 2. Envelope validation: single-project mode and multi-project `batches` mode are mutually exclusive
+    const hasBatches = body.batches !== undefined;
+    const hasSingle = body.project_slug !== undefined || body.items !== undefined;
+
+    if (hasBatches && hasSingle) {
+      return NextResponse.json(
+        { error: 'Send either "batches" or top-level "project_slug"/"items", not both' },
+        { status: 400 }
+      );
+    }
+    if (!hasBatches && !hasSingle) {
+      return NextResponse.json(
+        { error: 'Body must include either "batches" or "project_slug" with "items"' },
+        { status: 400 }
+      );
+    }
+    for (const flag of ['override_capacity', 'override_schema'] as const) {
+      if (body[flag] !== undefined && typeof body[flag] !== 'boolean') {
+        return NextResponse.json({ error: `"${flag}" must be a boolean` }, { status: 400 });
+      }
+    }
+
+    if (!hasBatches) {
+      // Backwards-compatible single-project mode (response shape unchanged)
+      return await ingestIntoProject(auth.context, body);
+    }
+
+    // 3. Multi-project batch mode
+    const batches = body.batches;
+    if (!Array.isArray(batches) || batches.length === 0) {
+      return NextResponse.json({ error: '"batches" must be a non-empty array' }, { status: 400 });
+    }
+    if (batches.length > MAX_INGEST_BATCHES) {
+      return NextResponse.json(
+        { error: `Too many batches: ${batches.length} submitted, maximum is ${MAX_INGEST_BATCHES} per request` },
+        { status: 400 }
+      );
+    }
+    const totalItems = batches.reduce(
+      (sum: number, b: any) => sum + (isPlainObject(b) && Array.isArray(b.items) ? b.items.length : 0),
+      0
+    );
+    if (totalItems > MAX_INGEST_BATCH_ITEMS) {
+      return NextResponse.json(
+        { error: `Too many items: ${totalItems} submitted across all batches, maximum is ${MAX_INGEST_BATCH_ITEMS} per request` },
+        { status: 400 }
+      );
+    }
+
+    const results: Array<{
+      project_slug: string;
+      ok: boolean;
+      created: number;
+      updated: number;
+      items: any[];
+      errors: Array<{ message: string; status?: number }>;
+    }> = [];
+    let failedItems = 0;
+
+    // Each batch is processed independently so one failure never aborts the others
+    for (const batch of batches) {
+      const slug = isPlainObject(batch) && typeof batch.project_slug === 'string' ? batch.project_slug : '';
+      const itemCount = isPlainObject(batch) && Array.isArray(batch.items) ? batch.items.length : 0;
+      const stats: IngestStats = { created: 0, updated: 0 };
+      // `savedItems` are rows written before the batch failed; they are reported so the
+      // caller can see them and avoid resubmitting (and duplicating) them.
+      const fail = (message: string, status?: number, savedItems: any[] = []) => {
+        failedItems += Math.max(itemCount - savedItems.length, 0);
+        results.push({
+          project_slug: slug,
+          ok: false,
+          created: stats.created,
+          updated: stats.updated,
+          items: savedItems,
+          errors: [{ message, ...(status ? { status } : {}) }],
+        });
+      };
+
+      if (!isPlainObject(batch)) {
+        fail('Batch entry must be an object');
+        continue;
+      }
+      if (!slug.trim()) {
+        fail('Batch entry requires a non-empty "project_slug"');
+        continue;
+      }
+      if (!Array.isArray(batch.items) || batch.items.length === 0) {
+        fail('Batch entry requires a non-empty "items" array');
+        continue;
+      }
+      const badFlag = (['override_capacity', 'override_schema'] as const).find(
+        (f) => batch[f] !== undefined && typeof batch[f] !== 'boolean'
+      );
+      if (badFlag) {
+        fail(`"${badFlag}" must be a boolean`);
+        continue;
+      }
+
+      // Per-batch flags take precedence over top-level defaults
+      const overrideCapacity = batch.override_capacity ?? body.override_capacity ?? false;
+      const overrideSchema = batch.override_schema ?? body.override_schema ?? false;
+
+      try {
+        const res = await ingestIntoProject(
+          auth.context,
+          { project_slug: slug, items: batch.items, override_capacity: overrideCapacity, override_schema: overrideSchema },
+          stats
+        );
+        const json: any = await res.json().catch(() => ({}));
+        if (res.ok) {
+          results.push({
+            project_slug: slug,
+            ok: true,
+            created: stats.created,
+            updated: stats.updated,
+            items: Array.isArray(json.items) ? json.items : [],
+            errors: [],
+          });
+        } else {
+          fail(json.error || 'Batch ingestion failed', res.status, Array.isArray(json.items) ? json.items : []);
+        }
+      } catch (err: any) {
+        fail(err?.message || 'Batch ingestion failed', 500);
+      }
+    }
+
+    const succeeded = results.filter((r) => r.ok).length;
+    const failed = results.length - succeeded;
+    const status = failed === 0 ? 200 : succeeded === 0 ? 400 : 207;
+
+    return NextResponse.json(
+      {
+        ok: failed === 0,
+        summary: {
+          total_batches: results.length,
+          succeeded_batches: succeeded,
+          failed_batches: failed,
+          created: results.reduce((s, r) => s + r.created, 0),
+          updated: results.reduce((s, r) => s + r.updated, 0),
+          failed_items: failedItems,
+        },
+        results,
+      },
+      { status }
+    );
+  } catch (error: any) {
+    return NextResponse.json({ error: error.message || 'Internal Server Error' }, { status: 500 });
+  }
+}
+
+// Ingests one project's items. `override_capacity` / `override_schema` are accepted and
+// forwarded; ingest currently enforces no WIP/sprint capacity or schema gate of its own,
+// so they are no-ops until such validation exists.
+async function ingestIntoProject(
+  authContext: any,
+  body: Record<string, any>,
+  stats?: IngestStats
+): Promise<NextResponse> {
+  try {
+    const auth = { context: authContext };
     const { tenant } = auth.context;
 
-    // 2. Parse Body & Resolve Target Project (with optional TRK-08 overrides)
-    const body = await req.json();
+    // Resolve Target Project (with optional TRK-08 overrides)
     const { project_slug, items, override_project_slug, override_sprint, override_assignee } = body as {
       project_slug: string;
       items: IngestItemPayload[];
@@ -209,7 +427,13 @@ export async function POST(req: NextRequest) {
     const batchRefMap = new Map<string, string>();
 
     // Retrieve prior states for existing external_ref_ids to correctly classify audits
-    const extRefIds = (items || []).map((it) => it.external_ref_id).filter(Boolean) as string[];
+    const extRefIds = Array.from(
+      new Set(
+        (items || [])
+          .map((it) => (typeof it.external_ref_id === 'string' ? it.external_ref_id.trim() : ''))
+          .filter(Boolean)
+      )
+    );
     const priorItemsMap = new Map<string, any>();
 
     if (extRefIds.length > 0) {
@@ -223,8 +447,8 @@ export async function POST(req: NextRequest) {
           priorQuery = priorQuery.in('external_ref_id', extRefIds);
           const { data: priorRows } = await priorQuery;
           for (const row of priorRows || []) {
-            if (row.external_ref_id) {
-              priorItemsMap.set(row.external_ref_id, row);
+            if (typeof row.external_ref_id === 'string' && row.external_ref_id.trim()) {
+              priorItemsMap.set(row.external_ref_id.trim(), row);
             }
           }
         }
@@ -250,155 +474,164 @@ export async function POST(req: NextRequest) {
       project.id,
       prefix,
       itemsNeedingRefs.length,
-      new Set(items.map((it) => it.external_ref_id).filter(Boolean) as string[])
+      new Set(extRefIds)
     );
     let genRefIdx = 0;
 
-    for (const item of items) {
-      const resolvedExternalRefId = (item.external_ref_id && item.external_ref_id.trim())
-        ? item.external_ref_id.trim()
-        : generatedBatchRefs[genRefIdx++];
+    // Items are written one at a time, so a mid-loop failure cannot roll back earlier writes.
+    // Stop at the first failure, still run audit/notification/automation follow-ups for the
+    // items already saved, and report them so callers do not resubmit (and duplicate) them.
+    let writeError: any = null;
 
-      // Resolve Parent ID if parent_ref_id is supplied
-      let resolvedParentId: string | null = null;
-      if (item.parent_ref_id) {
-        if (batchRefMap.has(item.parent_ref_id)) {
-          resolvedParentId = batchRefMap.get(item.parent_ref_id)!;
-        } else {
-          let parentQuery: any = supabaseAdmin
-            .from('work_items')
-            .select('id')
-            .eq('project_id', project.id)
-            .eq('external_ref_id', item.parent_ref_id);
+    try {
+      for (const item of items) {
+        const resolvedExternalRefId = (item.external_ref_id && item.external_ref_id.trim())
+          ? item.external_ref_id.trim()
+          : generatedBatchRefs[genRefIdx++];
 
-          if (typeof parentQuery.is === 'function') {
-            parentQuery = parentQuery.is('deleted_at', null); // don't link to soft-deleted parents
-          }
+        // Resolve Parent ID if parent_ref_id is supplied
+        let resolvedParentId: string | null = null;
+        if (item.parent_ref_id) {
+          if (batchRefMap.has(item.parent_ref_id)) {
+            resolvedParentId = batchRefMap.get(item.parent_ref_id)!;
+          } else {
+            let parentQuery: any = supabaseAdmin
+              .from('work_items')
+              .select('id')
+              .eq('project_id', project.id)
+              .eq('external_ref_id', item.parent_ref_id);
 
-          const { data: parentItem } = await parentQuery.maybeSingle();
+            if (typeof parentQuery.is === 'function') {
+              parentQuery = parentQuery.is('deleted_at', null); // don't link to soft-deleted parents
+            }
 
-          if (parentItem) {
-            resolvedParentId = parentItem.id;
+            const { data: parentItem } = await parentQuery.maybeSingle();
+
+            if (parentItem) {
+              resolvedParentId = parentItem.id;
+            }
           }
         }
-      }
 
-      const effectiveMetadata = { ...(item.metadata || {}) };
-      if (override_sprint !== undefined) {
-        if (override_sprint === '__none__' || override_sprint === null) {
+        const effectiveMetadata = { ...(item.metadata || {}) };
+        if (override_sprint !== undefined) {
+          if (override_sprint === '__none__' || override_sprint === null) {
+            delete effectiveMetadata.sprint;
+          } else if (override_sprint) {
+            effectiveMetadata.sprint = override_sprint;
+          }
+        }
+
+        // If incoming item references a completed, closed, or locked sprint, fall back to unplanned
+        if (effectiveMetadata.sprint && isSprintClosed(effectiveMetadata.sprint)) {
           delete effectiveMetadata.sprint;
-        } else if (override_sprint) {
-          effectiveMetadata.sprint = override_sprint;
         }
-      }
 
-      // If incoming item references a completed, closed, or locked sprint, fall back to unplanned
-      if (effectiveMetadata.sprint && isSprintClosed(effectiveMetadata.sprint)) {
-        delete effectiveMetadata.sprint;
-      }
+        let effectiveAssignee = item.assignee || null;
+        if (override_assignee !== undefined) {
+          if (override_assignee === '__unassigned__' || override_assignee === null || override_assignee === '') {
+            effectiveAssignee = null;
+          } else {
+            effectiveAssignee = override_assignee;
+          }
+        }
 
-      let effectiveAssignee = item.assignee || null;
-      if (override_assignee !== undefined) {
-        if (override_assignee === '__unassigned__' || override_assignee === null || override_assignee === '') {
-          effectiveAssignee = null;
+        const itemPayload = {
+          tenant_id: tenant.id,
+          project_id: project.id,
+          parent_id: resolvedParentId,
+          external_ref_id: resolvedExternalRefId || null,
+          item_type: item.item_type || defaultType,
+          status: item.status || defaultStatus,
+          title: item.title,
+          description: item.description || null,
+          assignee: effectiveAssignee,
+          order_index: item.order_index ?? currentOrder,
+          metadata: effectiveMetadata,
+          updated_at: new Date().toISOString()
+        };
+
+        currentOrder += 1000.0;
+
+        // Upsert by project_id and external_ref_id if provided; otherwise insert.
+        // Explicitly setting deleted_at: null restores any previously soft-deleted row
+        // with the same external_ref_id rather than silently updating a hidden record.
+        if (resolvedExternalRefId) {
+          const prior = priorItemsMap.get(resolvedExternalRefId) || null;
+
+          const { data: upserted, error: upsertErr } = await supabaseAdmin
+            .from('work_items')
+            .upsert(
+              { ...itemPayload, deleted_at: null }, // clear deleted_at to restore soft-deleted rows
+              { onConflict: 'project_id, external_ref_id' }
+            )
+            .select()
+            .single();
+
+          if (upsertErr) throw upsertErr;
+          insertedItems.push(upserted);
+          itemMutationSnapshots.push({ item: upserted, prior });
+
+          if (upserted?.id && resolvedExternalRefId) {
+            batchRefMap.set(resolvedExternalRefId, upserted.id);
+          }
+
+          // Classify audit action: create, restore, or update
+          let action: 'create' | 'update' | 'restore' = 'create';
+          let changed_fields: Record<string, any> = {};
+
+          if (!prior) {
+            action = 'create';
+            changed_fields = { created: { before: null, after: upserted } };
+          } else if (prior.deleted_at !== null) {
+            action = 'restore';
+            changed_fields = {
+              deleted_at: { before: prior.deleted_at, after: null },
+              ...computeChangedFields(prior, upserted),
+            };
+          } else {
+            action = 'update';
+            changed_fields = computeChangedFields(prior, upserted);
+          }
+
+          // Keep local cache up to date for subsequent items in batch
+          priorItemsMap.set(resolvedExternalRefId, upserted);
+
+          if (action === 'create' || action === 'restore' || Object.keys(changed_fields).length > 0) {
+            auditEntries.push({
+              tenant_id: tenant.id,
+              project_id: upserted.project_id,
+              item_id: upserted.id,
+              actor_id: auth.context.userId || null,
+              actor_name: auth.context.userName || (auth.context.userId ? 'User' : 'Ingest Pipeline'),
+              action,
+              changed_fields,
+            });
+          }
         } else {
-          effectiveAssignee = override_assignee;
-        }
-      }
+          const { data: inserted, error: insertErr } = await supabaseAdmin
+            .from('work_items')
+            .insert(itemPayload)
+            .select()
+            .single();
 
-      const itemPayload = {
-        tenant_id: tenant.id,
-        project_id: project.id,
-        parent_id: resolvedParentId,
-        external_ref_id: resolvedExternalRefId || null,
-        item_type: item.item_type || defaultType,
-        status: item.status || defaultStatus,
-        title: item.title,
-        description: item.description || null,
-        assignee: effectiveAssignee,
-        order_index: item.order_index ?? currentOrder,
-        metadata: effectiveMetadata,
-        updated_at: new Date().toISOString()
-      };
+          if (insertErr) throw insertErr;
+          insertedItems.push(inserted);
+          itemMutationSnapshots.push({ item: inserted, prior: null });
 
-      currentOrder += 1000.0;
-
-      // Upsert by project_id and external_ref_id if provided; otherwise insert.
-      // Explicitly setting deleted_at: null restores any previously soft-deleted row
-      // with the same external_ref_id rather than silently updating a hidden record.
-      if (resolvedExternalRefId) {
-        const prior = priorItemsMap.get(resolvedExternalRefId) || null;
-
-        const { data: upserted, error: upsertErr } = await supabaseAdmin
-          .from('work_items')
-          .upsert(
-            { ...itemPayload, deleted_at: null }, // clear deleted_at to restore soft-deleted rows
-            { onConflict: 'project_id, external_ref_id' }
-          )
-          .select()
-          .single();
-
-        if (upsertErr) throw upsertErr;
-        insertedItems.push(upserted);
-        itemMutationSnapshots.push({ item: upserted, prior });
-
-        if (upserted?.id && resolvedExternalRefId) {
-          batchRefMap.set(resolvedExternalRefId, upserted.id);
-        }
-
-        // Classify audit action: create, restore, or update
-        let action: 'create' | 'update' | 'restore' = 'create';
-        let changed_fields: Record<string, any> = {};
-
-        if (!prior) {
-          action = 'create';
-          changed_fields = { created: { before: null, after: upserted } };
-        } else if (prior.deleted_at !== null) {
-          action = 'restore';
-          changed_fields = {
-            deleted_at: { before: prior.deleted_at, after: null },
-            ...computeChangedFields(prior, upserted),
-          };
-        } else {
-          action = 'update';
-          changed_fields = computeChangedFields(prior, upserted);
-        }
-
-        // Keep local cache up to date for subsequent items in batch
-        priorItemsMap.set(resolvedExternalRefId, upserted);
-
-        if (action === 'create' || action === 'restore' || Object.keys(changed_fields).length > 0) {
           auditEntries.push({
             tenant_id: tenant.id,
-            project_id: upserted.project_id,
-            item_id: upserted.id,
+            project_id: inserted.project_id,
+            item_id: inserted.id,
             actor_id: auth.context.userId || null,
             actor_name: auth.context.userName || (auth.context.userId ? 'User' : 'Ingest Pipeline'),
-            action,
-            changed_fields,
+            action: 'create',
+            changed_fields: { created: { before: null, after: inserted } },
           });
         }
-      } else {
-        const { data: inserted, error: insertErr } = await supabaseAdmin
-          .from('work_items')
-          .insert(itemPayload)
-          .select()
-          .single();
-
-        if (insertErr) throw insertErr;
-        insertedItems.push(inserted);
-        itemMutationSnapshots.push({ item: inserted, prior: null });
-
-        auditEntries.push({
-          tenant_id: tenant.id,
-          project_id: inserted.project_id,
-          item_id: inserted.id,
-          actor_id: auth.context.userId || null,
-          actor_name: auth.context.userName || (auth.context.userId ? 'User' : 'Ingest Pipeline'),
-          action: 'create',
-          changed_fields: { created: { before: null, after: inserted } },
-        });
       }
+    } catch (err: any) {
+      writeError = err;
     }
 
     if (auditEntries.length > 0) {
@@ -580,6 +813,26 @@ export async function POST(req: NextRequest) {
       } catch {
         queueMicrotask(runArtifactTelemetry);
       }
+    }
+
+    if (stats) {
+      for (const { prior } of itemMutationSnapshots) {
+        if (prior) stats.updated += 1;
+        else stats.created += 1;
+      }
+    }
+
+    if (writeError) {
+      return NextResponse.json(
+        {
+          error: writeError?.message || 'Internal Server Error',
+          partial: insertedItems.length > 0,
+          count: insertedItems.length,
+          failed_count: items.length - insertedItems.length,
+          items: insertedItems,
+        },
+        { status: 500 }
+      );
     }
 
     return NextResponse.json({

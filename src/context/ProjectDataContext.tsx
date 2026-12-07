@@ -13,6 +13,7 @@ export interface ProjectCacheEntry {
   latestAt: string;
   tenantSlug?: string;
   isPartial?: boolean;
+  hasSchema?: boolean;
 }
 
 const STORAGE_PREFIX = 'sunshade_project_cache_';
@@ -46,6 +47,7 @@ function safeLoadFromStorage(key: string): ProjectCacheEntry | undefined {
         latestAt: typeof parsed.latestAt === 'string' ? parsed.latestAt : new Date().toISOString(),
         tenantSlug: typeof parsed.tenantSlug === 'string' ? parsed.tenantSlug : undefined,
         isPartial: Boolean(parsed.isPartial),
+        hasSchema: Boolean(parsed.hasSchema),
       };
     }
   } catch {
@@ -408,6 +410,7 @@ export async function preloadPortfolioItems(tenantSlug?: string): Promise<void> 
             latestAt,
             tenantSlug,
             isPartial: true,
+            hasSchema: false,
           },
           undefined,
           tenantSlug
@@ -448,15 +451,19 @@ export async function prefetchProjectData(projectIdOrSlug: string, tenantSlug?: 
       const latestAt = data.latest_at || new Date().toISOString();
       const projId = data.project?.id || projectIdOrSlug;
       const projSlug = data.project?.slug || projectIdOrSlug;
+      const hasRealSchema = Boolean(data.project?.settings);
 
       setProjectCache(
         projId,
         {
           items,
-          settings: DEFAULT_PROJECT_SETTINGS,
+          settings: hasRealSchema
+            ? normalizeProjectSettings(data.project.settings)
+            : DEFAULT_PROJECT_SETTINGS,
           latestAt,
           tenantSlug,
           isPartial: false,
+          hasSchema: hasRealSchema,
         },
         projSlug,
         tenantSlug
