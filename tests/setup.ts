@@ -1,4 +1,4 @@
-import '@testing-library/jest-dom';
+import '@testing-library/jest-dom/vitest';
 import { vi } from 'vitest';
 
 process.env.NEXT_PUBLIC_SUPABASE_URL = 'https://test-supabase-tracker.supabase.co';
