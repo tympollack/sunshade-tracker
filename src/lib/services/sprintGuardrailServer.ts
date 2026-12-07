@@ -1,6 +1,9 @@
 import { supabaseAdmin } from '@/lib/db';
 import { WorkItem, SprintDefinition } from '@/types/tracker';
-import { calculateSprintLeafPoints } from '@/lib/sprint-utils';
+import {
+  calculateSprintLeafPoints,
+  isItemImmutableDueToCompletedSprint,
+} from '@/lib/sprint-utils';
 import {
   SprintScopeData,
   IntakeValidationOptions,
@@ -157,13 +160,16 @@ export async function validateSprintIntake(
     projectSettings?.work_unit_field ||
     options?.metricKey;
 
-  // 5. Calculate entering subtree leaf metric if incomingItem has active descendants
+  // 5. Calculate entering subtree and ejected descendants so leaf-point projection matches planner & atomic swaps
   let validatedIncomingItem = incomingItem;
+  let enteringItemsForProjection: WorkItem[] | undefined;
+  let effectiveEjectedItems: WorkItem[] | undefined;
+
   if (incomingItem?.id) {
     const isItemInTargetSprint = (it: any) => {
       if (!it) return false;
       const sprintIdentifier = sprintData?.id || sprintData?.name;
-      const itSprint = it.metadata?.sprint || it.sprint_id || it.sprint;
+      const itSprint = it.sprint_id || it.metadata?.sprint_id || it.metadata?.sprint || it.sprint;
       if (sprintIdentifier && (itSprint === sprintData?.id || itSprint === sprintData?.name)) {
         return true;
       }
@@ -174,44 +180,58 @@ export async function validateSprintIntake(
       );
     };
 
-    const collectedDescendantIds = new Set<string>();
-    const allDescendants: any[] = [];
+    const collectSubtreeDescendants = (root: any): any[] => {
+      const collectedIds = new Set<string>();
+      const collected: any[] = [];
 
-    const collectDescendants = (parent: any) => {
-      const parentId = parent.id;
-      const parentExt = parent.external_ref_id;
+      const collect = (parent: any) => {
+        const parentId = parent.id;
+        const parentExt = parent.external_ref_id;
 
-      for (const it of allItems || []) {
-        if (!it.id || collectedDescendantIds.has(it.id)) continue;
-        if (
-          it.id === incomingItem.id ||
-          Boolean(incomingItem.external_ref_id && it.external_ref_id === incomingItem.external_ref_id)
-        ) {
-          continue;
+        for (const it of allItems || []) {
+          if (!it.id || collectedIds.has(it.id)) continue;
+          if (
+            it.id === root.id ||
+            Boolean(root.external_ref_id && it.external_ref_id === root.external_ref_id)
+          ) {
+            continue;
+          }
+
+          const matchesParent =
+            (parentId && it.parent_id === parentId) ||
+            Boolean(parentExt && it.parent_id === parentExt);
+
+          if (matchesParent) {
+            collectedIds.add(it.id);
+            collected.push(it);
+            collect(it);
+          }
         }
+      };
 
-        const matchesParent =
-          (parentId && it.parent_id === parentId) ||
-          Boolean(parentExt && it.parent_id === parentExt);
-
-        if (matchesParent) {
-          collectedDescendantIds.add(it.id);
-          allDescendants.push(it);
-          collectDescendants(it);
-        }
-      }
+      collect(root);
+      return collected;
     };
 
-    collectDescendants(incomingItem);
+    const allDescendants = collectSubtreeDescendants(incomingItem);
+    const sprintDefsForLock = sprintData ? [sprintData as SprintDefinition] : undefined;
 
     if (allDescendants.length > 0) {
-      // Exclude descendants already in the target sprint so capacity is not double-counted
-      const enteringDescendants = allDescendants.filter((d) => !isItemInTargetSprint(d));
+      // Exclude descendants already in the target sprint or locked in completed sprints
+      const enteringDescendants = allDescendants.filter(
+        (d) =>
+          !isItemInTargetSprint(d) &&
+          !isItemImmutableDueToCompletedSprint(d, projectSettings, sprintDefsForLock)
+      );
+
+      enteringItemsForProjection = [incomingItem as WorkItem, ...enteringDescendants];
 
       let subtreeLeafPoints = 0;
       if (enteringDescendants.length > 0) {
-        const enteringSubtree = [incomingItem, ...enteringDescendants];
-        subtreeLeafPoints = calculateSprintLeafPoints(enteringSubtree, metricKey || projectSettings);
+        subtreeLeafPoints = calculateSprintLeafPoints(
+          enteringItemsForProjection,
+          metricKey || projectSettings
+        );
       } else {
         // All child descendants already belong to the sprint; parent move adds 0 net points
         subtreeLeafPoints = 0;
@@ -226,6 +246,38 @@ export async function validateSprintIntake(
           [effectiveKey]: subtreeLeafPoints,
         },
       };
+    } else {
+      enteringItemsForProjection = [incomingItem as WorkItem];
+    }
+
+    // Expand requested ejections to include their mutable in-sprint descendants (matching atomicSprintSwapAction)
+    const requestedEjections: WorkItem[] = [];
+    if (options?.ejectedItems && options.ejectedItems.length > 0) {
+      requestedEjections.push(...options.ejectedItems);
+    } else if (options?.ejectedItemIds && options.ejectedItemIds.length > 0) {
+      const idSet = new Set(options.ejectedItemIds);
+      for (const it of currentSprintItems || []) {
+        if (idSet.has(it.id) || (it.external_ref_id && idSet.has(it.external_ref_id))) {
+          requestedEjections.push(it);
+        }
+      }
+    }
+
+    if (requestedEjections.length > 0) {
+      const ejectedMap = new Map<string, WorkItem>();
+      for (const ej of requestedEjections) {
+        if (ej?.id) ejectedMap.set(ej.id, ej);
+        for (const desc of collectSubtreeDescendants(ej)) {
+          if (
+            desc?.id &&
+            isItemInTargetSprint(desc) &&
+            !isItemImmutableDueToCompletedSprint(desc, projectSettings, sprintDefsForLock)
+          ) {
+            ejectedMap.set(desc.id, desc);
+          }
+        }
+      }
+      effectiveEjectedItems = Array.from(ejectedMap.values());
     }
   }
 
@@ -236,6 +288,8 @@ export async function validateSprintIntake(
     options: {
       ...options,
       metricKey,
+      enteringItems: enteringItemsForProjection,
+      effectiveEjectedItems,
     },
     rules: effectiveRules,
   });

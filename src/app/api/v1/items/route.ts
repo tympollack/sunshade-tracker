@@ -1221,7 +1221,53 @@ export async function PATCH(req: NextRequest) {
 
     const projectSettings = project?.settings;
 
-    if (isItemImmutableDueToCompletedSprint(existingItem, projectSettings)) {
+    const effectiveMetadataInput = metadata !== undefined
+      ? metadata
+      : body.sprint_id !== undefined
+      ? { sprint_id: body.sprint_id }
+      : undefined;
+
+    // Load relational sprints alongside settings sprints so completed-sprint lock resolution
+    // distinguishes same-name sprints by relational ID even when settings.sprints is populated.
+    let resolvedAvailableSprints: any[] = Array.isArray(projectSettings?.sprint_settings?.sprints)
+      ? [...projectSettings.sprint_settings.sprints]
+      : [];
+    const loadTenantSprints = async (projId?: string | null) => {
+      try {
+        const sprintsTable = supabaseAdmin.from('sprints');
+        if (typeof sprintsTable?.select !== 'function') return;
+        let q: any = sprintsTable.select('*');
+        if (typeof q?.eq === 'function') {
+          q = q.eq('tenant_id', authCtx.tenant.id);
+          if (projId) {
+            if (typeof q?.or === 'function') {
+              q = q.or(`project_id.eq.${projId},project_id.is.null`);
+            } else {
+              q = q.eq('project_id', projId);
+            }
+          }
+        }
+        const res = await q;
+        if (Array.isArray(res?.data) && res.data.length > 0) {
+          const seenIds = new Set(res.data.map((s: any) => s?.id).filter(Boolean));
+          const settingsTail = resolvedAvailableSprints.filter(
+            (s: any) => !s?.id || !seenIds.has(s.id)
+          );
+          resolvedAvailableSprints = [...res.data, ...settingsTail];
+        }
+      } catch {
+        // Compatibility fallback for test mocks or environments without sprints table
+      }
+    };
+
+    const existingHasSprintRef = Boolean(
+      existingItem.sprint_id || existingItem.metadata?.sprint_id || existingItem.metadata?.sprint
+    );
+    if (existingHasSprintRef || effectiveMetadataInput !== undefined) {
+      await loadTenantSprints(existingItem.project_id);
+    }
+
+    if (isItemImmutableDueToCompletedSprint(existingItem, projectSettings, resolvedAvailableSprints)) {
       return NextResponse.json(
         { error: `Item "${existingItem.title || existingItem.id}" was completed in closed sprint "${existingItem.metadata?.sprint}" and is immutable.` },
         { status: 403 }
@@ -1281,38 +1327,20 @@ export async function PATCH(req: NextRequest) {
 
     const isGovernanceBypassed = isCallerAdmin && requestedGovernanceBypass;
     let resolvedMetadata: any = undefined;
-    let resolvedAvailableSprints: any[] = effectiveProjectSettings?.sprint_settings?.sprints || [];
-
-    const effectiveMetadataInput = metadata !== undefined
-      ? metadata
-      : body.sprint_id !== undefined
-      ? { sprint_id: body.sprint_id }
-      : undefined;
 
     if (effectiveMetadataInput !== undefined) {
       if (typeof effectiveMetadataInput !== 'object' || effectiveMetadataInput === null || Array.isArray(effectiveMetadataInput)) {
         return NextResponse.json({ error: '"metadata" must be an object' }, { status: 400 });
       }
 
-      // Collect available sprints from settings and database
-      let availableSprints = effectiveProjectSettings?.sprint_settings?.sprints || [];
-      if (availableSprints.length === 0) {
-        try {
-          const sprintsTable = supabaseAdmin.from('sprints');
-          if (typeof sprintsTable?.select === 'function') {
-            const { data: dbSprints } = await sprintsTable
-              .select('*')
-              .eq('tenant_id', authCtx.tenant.id)
-              .eq('project_id', targetProjectId);
-            if (dbSprints && dbSprints.length > 0) {
-              availableSprints = dbSprints;
-            }
-          }
-        } catch {
-          // Compatibility fallback for test mocks without sprints table
-        }
+      if (isProjectReassignment) {
+        resolvedAvailableSprints = Array.isArray(effectiveProjectSettings?.sprint_settings?.sprints)
+          ? [...effectiveProjectSettings.sprint_settings.sprints]
+          : [];
+        await loadTenantSprints(targetProjectId);
       }
-      resolvedAvailableSprints = availableSprints;
+
+      const availableSprints = resolvedAvailableSprints;
 
       const { reconcileSprintMetadata, isMovingIntoActiveSprint } = await import('@/lib/bulk-items');
       resolvedMetadata = reconcileSprintMetadata(
@@ -1746,10 +1774,19 @@ export async function PATCH(req: NextRequest) {
     const cascadedItems: any[] = [];
 
     if (sprintChanged) {
-      const { data: tenantItems, error: fetchDescendantsErr } = await supabaseAdmin
+      let { data: tenantItems, error: fetchDescendantsErr } = await supabaseAdmin
         .from('work_items')
         .select('id, parent_id, status, project_id, sprint_id, metadata')
         .eq('tenant_id', authCtx.tenant.id);
+
+      if (fetchDescendantsErr && isMissingSprintIdColumnError(fetchDescendantsErr)) {
+        const retryDescendants = await supabaseAdmin
+          .from('work_items')
+          .select('id, parent_id, status, project_id, metadata')
+          .eq('tenant_id', authCtx.tenant.id);
+        tenantItems = retryDescendants.data as any;
+        fetchDescendantsErr = retryDescendants.error;
+      }
 
       if (fetchDescendantsErr) {
         console.error('Failed to query items for descendant cascade:', fetchDescendantsErr);

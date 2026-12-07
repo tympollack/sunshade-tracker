@@ -1891,7 +1891,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     if (!item) return false;
 
     const itemProjectSettings = getItemProjectSettings(item);
-    if (isItemImmutableDueToCompletedSprint(item, itemProjectSettings, availableSprintDefs)) {
+    if (isItemImmutableDueToCompletedSprint(item, itemProjectSettings, rawSprintDefsForCollapse)) {
       setBulkToast('Completed items in closed sprints are immutable.');
       setTimeout(() => setBulkToast(null), 3000);
       return false;
@@ -1901,7 +1901,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       [item],
       items,
       getItemProjectSettings,
-      availableSprintDefs
+      rawSprintDefsForCollapse
     );
     const mutableIdSet = new Set(mutableItems.map((it) => it.id));
 
@@ -2752,7 +2752,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   const handleBulkMoveSprint = async (targetSprint: string | null) => {
     const selectedList = items.filter((it) => selectedItemIds.has(it.id));
     const mutableSelected = selectedList.filter(
-      (it) => !isItemImmutableDueToCompletedSprint(it, getItemProjectSettings(it), availableSprintDefs)
+      (it) => !isItemImmutableDueToCompletedSprint(it, getItemProjectSettings(it), rawSprintDefsForCollapse)
     );
     if (mutableSelected.length === 0) {
       if (selectedList.length > 0) {
@@ -2795,7 +2795,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       mutableSelected,
       items,
       getItemProjectSettings,
-      availableSprintDefs
+      rawSprintDefsForCollapse
     );
 
     const isMovingToBacklog = !targetSprint || targetSprint === '__none__';

@@ -11,6 +11,7 @@ import {
 } from '@/lib/sprint-utils';
 import {
   SprintGuardrailError,
+  evaluateProjectedSprintCapacity,
   isEmergencyPriority,
   isSprintActive,
   isUnstartedStatus,
@@ -76,6 +77,41 @@ export function expandMutableSprintMoveItems(
 }
 
 /**
+ * Checks whether an item already belongs to the resolved target sprint.
+ * Relational `sprint_id` takes precedence over `metadata.sprint_id`, followed by
+ * legacy `metadata.sprint` name/id matching when no conflicting ID is present.
+ */
+export function isItemAssignedToTargetSprint(
+  item: Pick<WorkItem, 'sprint_id' | 'metadata'>,
+  targetSprintName: string | null | undefined,
+  targetSprintDef?: Partial<SprintDefinition> | null,
+  targetSprintId?: string | null
+): boolean {
+  if (!item) return false;
+  const resolvedId = targetSprintId || targetSprintDef?.id || null;
+  const resolvedName = targetSprintDef?.name || targetSprintName || null;
+
+  const relId = item.sprint_id ? String(item.sprint_id).trim() : '';
+  if (relId) {
+    return Boolean(resolvedId && relId === resolvedId);
+  }
+
+  const metaId = item.metadata?.sprint_id ? String(item.metadata.sprint_id).trim() : '';
+  if (metaId) {
+    return Boolean(resolvedId && metaId === resolvedId);
+  }
+
+  const metaSprint = item.metadata?.sprint ? String(item.metadata.sprint).trim() : '';
+  if (!metaSprint) return false;
+
+  return Boolean(
+    (resolvedName && metaSprint === resolvedName) ||
+      (targetSprintName && metaSprint === targetSprintName) ||
+      (resolvedId && metaSprint === resolvedId)
+  );
+}
+
+/**
  * Validates active-sprint capacity and intake guardrails before executing
  * single-item or multi-item sprint moves via the toolbar.
  */
@@ -113,7 +149,7 @@ export function validateSprintMoveIntake(params: {
 
   for (const [projKey, groupItems] of groups.entries()) {
     const projectId = projKey === '__default__' ? null : projKey;
-    const { targetSprintDef } = resolveTargetSprint(targetSprintName, projectId);
+    const { targetSprintDef, targetSprintId } = resolveTargetSprint(targetSprintName, projectId);
     if (!targetSprintDef || !isSprintActive(targetSprintDef)) {
       continue;
     }
@@ -133,9 +169,19 @@ export function validateSprintMoveIntake(params: {
         targetSprintDef?.metadata
     );
 
+    // Filter out items already assigned to the target sprint so existing sprint members
+    // are not re-evaluated against late-runway intake caps.
+    const incomingItems = groupItems.filter(
+      (item) =>
+        !isItemAssignedToTargetSprint(item, targetSprintName, targetSprintDef, targetSprintId)
+    );
+    if (incomingItems.length === 0) {
+      continue;
+    }
+
     // 1. Evaluate per-item intake guardrails (emergency priority & late-runway limits)
-    // against each entering item individually using its own priority, type, and estimate.
-    for (const item of groupItems) {
+    // against each genuine incoming item individually using its own priority, type, and estimate.
+    for (const item of incomingItems) {
       try {
         validateSprintIntakePure({
           sprint: targetSprintDef,
@@ -158,11 +204,11 @@ export function validateSprintMoveIntake(params: {
       }
     }
 
-    // 2. Evaluate sprint-wide zero-sum commitment capacity on the deduplicated union
-    // of existing sprint items and proposed moves so parent estimates are never double-counted.
+    // 2. Evaluate sprint-wide zero-sum commitment capacity via the shared projection helper
+    // on the deduplicated union of existing sprint items and genuine incoming moves.
     const emergencyItems: WorkItem[] = [];
     const nonEmergencyItems: WorkItem[] = [];
-    for (const item of groupItems) {
+    for (const item of incomingItems) {
       if (isEmergencyPriority(item, resolvedRules)) {
         emergencyItems.push(item);
       } else {
@@ -187,10 +233,7 @@ export function validateSprintMoveIntake(params: {
       const baselineMap = new Map<string, WorkItem>();
       for (const it of allItems) {
         if (projectId && it.project_id !== projectId) continue;
-        const inTargetSprint =
-          it.metadata?.sprint === targetSprintName ||
-          (targetSprintDef.id && it.metadata?.sprint_id === targetSprintDef.id);
-        if (inTargetSprint) {
+        if (isItemAssignedToTargetSprint(it, targetSprintName, targetSprintDef, targetSprintId)) {
           baselineMap.set(it.id, it);
         }
       }
@@ -198,33 +241,22 @@ export function validateSprintMoveIntake(params: {
         baselineMap.set(it.id, it);
       }
 
-      const resultingMap = new Map<string, WorkItem>(baselineMap);
-      for (const it of nonEmergencyItems) {
-        resultingMap.set(it.id, it);
-      }
+      const baselineItems = Array.from(baselineMap.values());
+      const projection = evaluateProjectedSprintCapacity({
+        currentSprintItems: baselineItems,
+        incomingItems: nonEmergencyItems,
+        ejectedItems: [],
+        committedPoints,
+        metricKeyOrSettings: effectiveSettings,
+      });
 
-      const baselinePoints = calculateSprintLeafPoints(
-        Array.from(baselineMap.values()),
-        effectiveSettings
-      );
-      const resultingPoints = calculateSprintLeafPoints(
-        Array.from(resultingMap.values()),
-        effectiveSettings
-      );
-
-      if (resultingPoints > committedPoints && resultingPoints > baselinePoints) {
-        const netAddedPoints = resultingPoints - baselinePoints;
-        const requiredEjectionPoints = Math.max(
-          1,
-          Math.min(netAddedPoints, resultingPoints - committedPoints)
-        );
-        const remainingCapacity = Math.max(0, committedPoints - baselinePoints);
+      if (projection.isOverflow) {
         const primaryItem = nonEmergencyItems[0];
         const incomingLeafPoints = calculateSprintLeafPoints(nonEmergencyItems, effectiveSettings);
 
         return {
           ok: false,
-          error: `Sprint capacity exceeded by ${requiredEjectionPoints} points (Committed: ${committedPoints}, Current: ${baselinePoints}, Resulting: ${resultingPoints}, Remaining: ${remainingCapacity}). Required ejection: at least ${requiredEjectionPoints} unstarted points.`,
+          error: `Sprint capacity exceeded by ${projection.requiredEjectionPoints} points (Committed: ${committedPoints}, Current: ${projection.baselinePoints}, Resulting: ${projection.projectedPoints}, Remaining: ${projection.remainingCapacity}). Required ejection: at least ${projection.requiredEjectionPoints} unstarted points.`,
           overflow: {
             incomingItem: {
               ...primaryItem,
@@ -235,8 +267,8 @@ export function validateSprintMoveIntake(params: {
               },
             },
             sprintName: targetSprintName,
-            requiredEjectionPoints,
-            availableUnstartedItems: Array.from(baselineMap.values()).filter(
+            requiredEjectionPoints: projection.requiredEjectionPoints,
+            availableUnstartedItems: baselineItems.filter(
               (it) =>
                 !movingIds.has(it.id) &&
                 isUnstartedStatus(it.status, resolvedRules.unstarted_statuses)

@@ -809,14 +809,49 @@ export async function atomicSprintSwapAction(params: {
       ejectedItems = ejects;
     }
 
-    // 4. Gather project items for hierarchical descendant resolution
-    const { data: projectItems } = await service
+    // 4. Gather project items, settings, and relational sprints for hierarchical descendant & lock resolution
+    let projectItemsRes: { data: any[] | null; error: any } = await service
       .from('work_items')
-      .select('id, parent_id, metadata, external_ref_id')
+      .select('id, parent_id, status, project_id, sprint_id, metadata, external_ref_id')
       .eq('project_id', incomingItem.project_id)
       .eq('tenant_id', tenant.id);
 
-    const allProjectItems = projectItems || [];
+    if (projectItemsRes.error) {
+      projectItemsRes = await service
+        .from('work_items')
+        .select('id, parent_id, status, project_id, metadata, external_ref_id')
+        .eq('project_id', incomingItem.project_id)
+        .eq('tenant_id', tenant.id);
+    }
+
+    const allProjectItems = projectItemsRes.data || [];
+
+    let swapProjectSettings: any = undefined;
+    try {
+      const { data: projRow } = await service
+        .from('projects')
+        .select('settings')
+        .eq('id', incomingItem.project_id)
+        .maybeSingle();
+      swapProjectSettings = projRow?.settings;
+    } catch {
+      // Non-critical fallback
+    }
+
+    let swapSprintDefs: any[] | undefined;
+    try {
+      const { data: dbSprints } = await service
+        .from('sprints')
+        .select('*')
+        .eq('tenant_id', tenant.id);
+      if (Array.isArray(dbSprints) && dbSprints.length > 0) {
+        swapSprintDefs = dbSprints;
+      }
+    } catch {
+      // Non-critical fallback for legacy environments
+    }
+
+    const { isItemImmutableDueToCompletedSprint } = await import('@/lib/sprint-utils');
 
     const getDescendantIds = (root: any): string[] => {
       const rootId = typeof root === 'string' ? root : root?.id;
@@ -837,7 +872,9 @@ export async function atomicSprintSwapAction(params: {
 
           if (matches) {
             visited.add(it.id);
-            result.push(it.id);
+            if (!isItemImmutableDueToCompletedSprint(it as any, swapProjectSettings, swapSprintDefs)) {
+              result.push(it.id);
+            }
             collect(it.id, it.external_ref_id);
           }
         }
