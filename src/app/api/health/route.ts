@@ -1,11 +1,6 @@
-import { NextResponse } from 'next/server';
+import { createHealthRouteHandler } from '@digitalcanopy/health';
 
-export async function GET() {
-  return NextResponse.json({
-    status: 'ok',
-    service: 'sunshade-tracker',
-    version: '1.0.0',
-    timestamp: new Date().toISOString(),
-    uptime: process.uptime(),
-  });
-}
+export const GET = createHealthRouteHandler({
+  appId: 'sunshade-tracker',
+  displayName: 'SunShade Tracker',
+});
