@@ -4,12 +4,15 @@ import React, { useEffect, useState } from 'react';
 import { usePathname } from 'next/navigation';
 import { AnalyticsProvider, useAnalytics } from '@digitalcanopy/analytics/react';
 
-function resolveTrackerTelemetryEndpoint(): string {
+export function resolveTrackerTelemetryEndpoint(): string {
   const configured = process.env.NEXT_PUBLIC_HUB_API_URL?.trim();
   if (configured) {
     return `${configured.replace(/\/$/, '')}/api/telemetry`;
   }
   const host = typeof window !== 'undefined' ? window.location.hostname.toLowerCase() : '';
+  if (host === 'track.sunshade.icu') {
+    return 'https://hub.sunshade.icu/api/telemetry';
+  }
   const isStaging =
     host.includes('-stag') ||
     host.includes('staging') ||
