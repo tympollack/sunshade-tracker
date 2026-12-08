@@ -11,7 +11,7 @@ export interface ProjectSummary {
 
 export interface SaveModalItemParams {
   itemId: string;
-  updates: Partial<WorkItem>;
+  updates: Partial<WorkItem> & { override_capacity?: boolean };
   items: WorkItem[];
   editingItem: WorkItem | null;
   allProjects: ProjectSummary[];
@@ -72,7 +72,7 @@ export async function saveModalItem({
       throw new Error(moveResult.error || 'Failed to reassign work item project');
     }
 
-    const otherUpdates = { ...updates };
+    const { override_capacity: _overrideCap, ...otherUpdates } = updates;
     delete otherUpdates.project_id;
     if (otherUpdates.status === updates.status) delete otherUpdates.status;
     if (otherUpdates.item_type === updates.item_type) delete otherUpdates.item_type;
@@ -80,7 +80,11 @@ export async function saveModalItem({
     if (Object.keys(otherUpdates).length > 0) {
       const res = await apiFetch('/api/v1/items', {
         method: 'PATCH',
-        body: JSON.stringify({ id: itemId, ...otherUpdates }),
+        body: JSON.stringify({
+          id: itemId,
+          ...otherUpdates,
+          ...(updates.override_capacity ? { override_capacity: true } : {}),
+        }),
       });
       if (!res.ok) {
         const parsedErr = await parseItemMutationError(res, 'Failed to save changes');
@@ -119,7 +123,8 @@ export async function saveModalItem({
   }
 
   const data = await res.json().catch(() => ({}));
-  const itemUpdates = { ...updates, ...(data?.item || {}) };
+  const { override_capacity: _overrideCap, ...cleanUpdates } = updates;
+  const itemUpdates = { ...cleanUpdates, ...(data?.item || {}) };
 
   // Normal save (within same project)
   setItems((prev) =>

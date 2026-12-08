@@ -328,7 +328,7 @@ export interface WorkItemInspectorDrawerProps {
   onClose: () => void;
   onUpdateItem?: (
     id: string,
-    updates: Partial<WorkItem> & { metadata?: Record<string, any> }
+    updates: Partial<WorkItem> & { metadata?: Record<string, any>; override_capacity?: boolean }
   ) => Promise<void> | void;
   onExpandFull?: (item: WorkItem) => void;
   availableStatuses?: StatusDefinition[];
@@ -336,6 +336,7 @@ export interface WorkItemInspectorDrawerProps {
   availableAssignees?: string[];
   allItems?: WorkItem[];
   isReadOnly?: boolean;
+  isWorkspaceAdmin?: boolean;
   tenantSlug: string;
   projectSlug?: string;
   projectSettings?: ProjectSettings | null;
@@ -353,6 +354,7 @@ export function WorkItemInspectorDrawer({
   availableAssignees = [],
   allItems = [],
   isReadOnly = false,
+  isWorkspaceAdmin = false,
   tenantSlug,
   projectSlug,
   projectSettings,
@@ -421,6 +423,9 @@ export function WorkItemInspectorDrawer({
   const lastConfirmedItemRef = useRef<WorkItem | null>(null);
   const currentDrawerItemIdRef = useRef<string | null>(null);
   const hydratedDrawerDetailsRef = useRef<{ id: string; description: string; metadata: Record<string, any> } | null>(null);
+  const lastFailedPayloadRef = useRef<
+    (Partial<WorkItem> & { metadata?: Record<string, any>; override_capacity?: boolean }) | null
+  >(null);
 
   useEffect(() => {
     if (item) {
@@ -440,6 +445,7 @@ export function WorkItemInspectorDrawer({
       if (!isSameItem) {
         setErrorMessage(null);
         setErrorState(null);
+        lastFailedPayloadRef.current = null;
       }
 
       if (!isSameItem) {
@@ -528,7 +534,7 @@ export function WorkItemInspectorDrawer({
   };
 
   const handleFieldChange = async (
-    updates: Partial<WorkItem> & { metadata?: Record<string, any> }
+    updates: Partial<WorkItem> & { metadata?: Record<string, any>; override_capacity?: boolean }
   ) => {
     if (isReadOnly || !onUpdateItem || !item) return;
 
@@ -620,10 +626,12 @@ export function WorkItemInspectorDrawer({
         if (result && typeof (result as any).then === 'function') {
           return (result as Promise<any>)
             .then(() => {
+              lastFailedPayloadRef.current = null;
               recordSaveSuccess();
             })
             .catch((err: any) => {
               const parsed = toItemMutationError(err, 'Failed to update field');
+              lastFailedPayloadRef.current = payload;
               setErrorMessage(parsed.error);
               setErrorState(parsed);
               rollback();
@@ -635,6 +643,7 @@ export function WorkItemInspectorDrawer({
               }
             });
         } else {
+          lastFailedPayloadRef.current = null;
           recordSaveSuccess();
           pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
           if (pendingSavesRef.current === 0) {
@@ -643,6 +652,7 @@ export function WorkItemInspectorDrawer({
         }
       } catch (err: any) {
         const parsed = toItemMutationError(err, 'Failed to update field');
+        lastFailedPayloadRef.current = payload;
         setErrorMessage(parsed.error);
         setErrorState(parsed);
         rollback();
@@ -674,6 +684,23 @@ export function WorkItemInspectorDrawer({
     }
 
     await currentExecution;
+  };
+
+  const handleRetryWithCapacityOverride = async () => {
+    if (isReadOnly || !onUpdateItem || !item || !lastFailedPayloadRef.current || isSaving) {
+      return;
+    }
+    const retryPayload = {
+      ...lastFailedPayloadRef.current,
+      override_capacity: true,
+    };
+    if ('assignee' in retryPayload) {
+      setAssignee(normalizeAssignee(retryPayload.assignee) || '');
+    }
+    if (retryPayload.status) {
+      setStatus(retryPayload.status);
+    }
+    await handleFieldChange(retryPayload);
   };
 
   const handleStatusChange = (newStatus: string) => {
@@ -854,8 +881,13 @@ export function WorkItemInspectorDrawer({
             onDismiss={() => {
               setErrorMessage(null);
               setErrorState(null);
+              lastFailedPayloadRef.current = null;
             }}
+            canOverrideCapacity={isWorkspaceAdmin}
+            onOverrideCapacity={handleRetryWithCapacityOverride}
+            isOverridingCapacity={isSaving}
             testId="inspector-error-banner"
+            overrideTestId="inspector-capacity-override-btn"
           />
         )}
 

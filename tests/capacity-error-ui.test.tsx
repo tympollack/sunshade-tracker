@@ -181,3 +181,241 @@ describe('BUG-TRK-SURFACE-ASSIGNMENT-CAPACITY-ERROR: UI capacity & mutation erro
     expect(onDismiss).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('FEAT-TRK-ADMIN-CAPACITY-OVERRIDE: UI Admin Capacity Override Flow', () => {
+  const sampleSettings: ProjectSettings = {
+    schema_version: '1.0',
+    hierarchy: [{ type: 'task', label: 'Task', level: 1, allowed_parents: [] }],
+    statuses: [
+      { id: 'not_started', label: 'Not Started', color: '#94a3b8', order: 1 },
+      { id: 'in_progress', label: 'In Progress', color: '#38bdf8', order: 2 },
+    ],
+    custom_fields: [],
+  };
+
+  const baseItem: WorkItem = {
+    id: 'item-cap-2',
+    tenant_id: 't-1',
+    project_id: 'p-1',
+    external_ref_id: 'TASK-CAP-2',
+    item_type: 'task',
+    status: 'not_started',
+    title: 'Admin Override Task',
+    description: 'Full description already hydrated',
+    assignee: null,
+    order_index: 1000,
+    metadata: {},
+    created_at: '2026-12-01T00:00:00Z',
+    updated_at: '2026-12-01T00:00:00Z',
+  };
+
+  const capErr = new ItemMutationError({
+    status: 422,
+    code: 'WEEKLY_CAPACITY_EXCEEDED',
+    error: 'Exceeds 20-hour weekly sovereign capacity',
+    details: {
+      weeklyTokensCap: 1200000,
+      weeklyHoursCap: 20,
+      currentWeeklyTokens: 1200000,
+      currentWeeklyHours: 20,
+    },
+    formattedCapacitySummary:
+      'Current weekly utilization: 1,200,000 / 1,200,000 tokens (20 / 20 hrs)',
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({ item: baseItem, audit_logs: [] }),
+      })
+    );
+  });
+
+  it('WorkItemModal renders "Assign Anyway (Admin Override)" for admins and retries with override_capacity: true', async () => {
+    const onSave = vi
+      .fn()
+      .mockRejectedValueOnce(capErr)
+      .mockResolvedValueOnce(undefined);
+    const onClose = vi.fn();
+
+    await act(async () => {
+      render(
+        <WorkItemModal
+          item={baseItem}
+          isOpen={true}
+          onClose={onClose}
+          onSave={onSave}
+          onDelete={vi.fn()}
+          projectSettings={sampleSettings}
+          allItems={[baseItem]}
+          workspaceMembers={[{ full_name: 'tympollack' }]}
+          isWorkspaceAdmin={true}
+        />
+      );
+    });
+
+    await act(async () => {
+      fireEvent.change(screen.getByTestId('item-assignee-select'), {
+        target: { value: 'tympollack' },
+      });
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByText('Save Changes'));
+    });
+
+    const overrideBtn = screen.getByTestId('modal-capacity-override-btn');
+    expect(overrideBtn).toHaveTextContent('Assign Anyway (Admin Override)');
+
+    await act(async () => {
+      fireEvent.click(overrideBtn);
+    });
+
+    expect(onSave).toHaveBeenCalledTimes(2);
+    expect(onSave).toHaveBeenLastCalledWith(
+      'item-cap-2',
+      expect.objectContaining({
+        assignee: 'tympollack',
+        override_capacity: true,
+      })
+    );
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('WorkItemModal hides override button for non-admin users', async () => {
+    const onSave = vi.fn().mockRejectedValue(capErr);
+
+    await act(async () => {
+      render(
+        <WorkItemModal
+          item={baseItem}
+          isOpen={true}
+          onClose={vi.fn()}
+          onSave={onSave}
+          onDelete={vi.fn()}
+          projectSettings={sampleSettings}
+          allItems={[baseItem]}
+          workspaceMembers={[{ full_name: 'tympollack' }]}
+          isWorkspaceAdmin={false}
+        />
+      );
+    });
+
+    await act(async () => {
+      fireEvent.change(screen.getByTestId('item-assignee-select'), {
+        target: { value: 'tympollack' },
+      });
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByText('Save Changes'));
+    });
+
+    expect(screen.getByTestId('modal-save-error-banner')).toBeInTheDocument();
+    expect(screen.queryByTestId('modal-capacity-override-btn')).toBeNull();
+  });
+
+  it('WorkItemInspectorDrawer allows admin one-click override retry and hides button for non-admins', async () => {
+    const onUpdateItem = vi
+      .fn()
+      .mockRejectedValueOnce(capErr)
+      .mockResolvedValueOnce(undefined);
+
+    const { rerender } = render(
+      <WorkItemInspectorDrawer
+        item={baseItem}
+        isOpen={true}
+        onClose={vi.fn()}
+        onUpdateItem={onUpdateItem}
+        availableAssignees={['tympollack']}
+        isWorkspaceAdmin={true}
+        tenantSlug="pym-energy"
+      />
+    );
+
+    await act(async () => {
+      fireEvent.change(screen.getByLabelText('Assignee'), {
+        target: { value: 'tympollack' },
+      });
+    });
+
+    const overrideBtn = screen.getByTestId('inspector-capacity-override-btn');
+    expect(overrideBtn).toHaveTextContent('Assign Anyway (Admin Override)');
+
+    await act(async () => {
+      fireEvent.click(overrideBtn);
+    });
+
+    expect(onUpdateItem).toHaveBeenCalledTimes(2);
+    expect(onUpdateItem).toHaveBeenLastCalledWith(
+      'item-cap-2',
+      expect.objectContaining({
+        assignee: 'tympollack',
+        override_capacity: true,
+      })
+    );
+    expect((screen.getByLabelText('Assignee') as HTMLSelectElement).value).toBe('tympollack');
+
+    // Non-admin check
+    const nonAdminUpdate = vi.fn().mockRejectedValueOnce(capErr);
+    rerender(
+      <WorkItemInspectorDrawer
+        item={{ ...baseItem, id: 'item-cap-3' }}
+        isOpen={true}
+        onClose={vi.fn()}
+        onUpdateItem={nonAdminUpdate}
+        availableAssignees={['tympollack']}
+        isWorkspaceAdmin={false}
+        tenantSlug="pym-energy"
+      />
+    );
+
+    await act(async () => {
+      fireEvent.change(screen.getByLabelText('Assignee'), {
+        target: { value: 'tympollack' },
+      });
+    });
+
+    expect(screen.getByTestId('inspector-error-banner')).toBeInTheDocument();
+    expect(screen.queryByTestId('inspector-capacity-override-btn')).toBeNull();
+  });
+
+  it('MutationErrorToast shows admin override action only when canOverrideCapacity is true', () => {
+    const onOverride = vi.fn();
+    const { rerender } = render(
+      <MutationErrorToast
+        error={{
+          status: 422,
+          code: 'WEEKLY_CAPACITY_EXCEEDED',
+          error: 'Exceeds capacity',
+        }}
+        onDismiss={vi.fn()}
+        canOverrideCapacity={false}
+        onOverrideCapacity={onOverride}
+      />
+    );
+
+    expect(screen.queryByTestId('toast-capacity-override-btn')).toBeNull();
+
+    rerender(
+      <MutationErrorToast
+        error={{
+          status: 422,
+          code: 'WEEKLY_CAPACITY_EXCEEDED',
+          error: 'Exceeds capacity',
+        }}
+        onDismiss={vi.fn()}
+        canOverrideCapacity={true}
+        onOverrideCapacity={onOverride}
+      />
+    );
+
+    const btn = screen.getByTestId('toast-capacity-override-btn');
+    expect(btn).toHaveTextContent('Assign Anyway (Admin Override)');
+    fireEvent.click(btn);
+    expect(onOverride).toHaveBeenCalledTimes(1);
+  });
+});

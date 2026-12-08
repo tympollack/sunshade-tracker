@@ -19,7 +19,7 @@ export interface UseWorkItemFormProps {
   isHydrated?: boolean;
   isAllProjects?: boolean;
   projects?: Array<{ id: string; slug: string; name: string; settings?: ProjectSettings }>;
-  onSave: (id: string, updates: Partial<WorkItem>) => Promise<void> | void;
+  onSave: (id: string, updates: Partial<WorkItem> & { override_capacity?: boolean }) => Promise<void> | void;
   onClose: () => void;
   availableSprintDefs?: SprintDefinition[];
 }
@@ -59,6 +59,7 @@ export function useWorkItemForm({
   const [isSaving, setIsSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saveErrorDetails, setSaveErrorDetails] = useState<ParsedItemMutationError | null>(null);
+  const lastFailedUpdatesRef = useRef<(Partial<WorkItem> & { override_capacity?: boolean }) | null>(null);
 
   // Dynamic project settings resolution
   const effectiveProjectSettings = useMemo(() => {
@@ -141,6 +142,7 @@ export function useWorkItemForm({
       setShowAddMeta(false);
       setSaveError(null);
       setSaveErrorDetails(null);
+      lastFailedUpdatesRef.current = null;
       isDescriptionTouchedRef.current = false;
       deletedMetaKeysRef.current.clear();
     }
@@ -400,7 +402,7 @@ export function useWorkItemForm({
         finalDescription = description.trim() || fullItem?.description || null;
       }
 
-      const updates: Partial<WorkItem> = {
+      const updates: Partial<WorkItem> & { override_capacity?: boolean } = {
         title: title.trim(),
         description: finalDescription,
         status,
@@ -416,7 +418,30 @@ export function useWorkItemForm({
           updates.project_id = matchedProj.id;
         }
       }
+      lastFailedUpdatesRef.current = updates;
       await onSave(item.id, updates);
+      lastFailedUpdatesRef.current = null;
+      onClose();
+    } catch (err: any) {
+      const parsed = toItemMutationError(err, 'Failed to save changes');
+      setSaveError(parsed.error);
+      setSaveErrorDetails(parsed);
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleRetryWithCapacityOverride = async () => {
+    if (isLocked || !item || !lastFailedUpdatesRef.current || isSaving) return;
+    setIsSaving(true);
+    setSaveError(null);
+    setSaveErrorDetails(null);
+    try {
+      await onSave(item.id, {
+        ...lastFailedUpdatesRef.current,
+        override_capacity: true,
+      });
+      lastFailedUpdatesRef.current = null;
       onClose();
     } catch (err: any) {
       const parsed = toItemMutationError(err, 'Failed to save changes');
@@ -626,7 +651,9 @@ export function useWorkItemForm({
     dismissSaveError: () => {
       setSaveError(null);
       setSaveErrorDetails(null);
+      lastFailedUpdatesRef.current = null;
     },
+    handleRetryWithCapacityOverride,
     effectiveProjectSettings,
     allowedParentTypes,
     eligibleParents,

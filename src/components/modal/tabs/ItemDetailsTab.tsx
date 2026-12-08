@@ -59,9 +59,12 @@ export interface ItemDetailsTabProps {
   onAddMetaField: () => void;
   isLocked: boolean;
   isReadOnly: boolean;
+  isWorkspaceAdmin?: boolean;
   saveError: string | null;
   saveErrorDetails?: ParsedItemMutationError | null;
   onDismissSaveError?: () => void;
+  onOverrideCapacity?: () => void | Promise<void>;
+  isOverridingCapacity?: boolean;
   modalPrUrl?: string | null;
   modalCommitHash?: string | null;
   modalRepo?: string | null;
@@ -109,9 +112,12 @@ export function ItemDetailsTab({
   onAddMetaField,
   isLocked,
   isReadOnly,
+  isWorkspaceAdmin = false,
   saveError,
   saveErrorDetails,
   onDismissSaveError,
+  onOverrideCapacity,
+  isOverridingCapacity = false,
   modalPrUrl,
   modalCommitHash,
   modalRepo,
@@ -177,7 +183,11 @@ export function ItemDetailsTab({
           message={saveError}
           errorDetails={saveErrorDetails}
           onDismiss={onDismissSaveError}
+          canOverrideCapacity={isWorkspaceAdmin}
+          onOverrideCapacity={onOverrideCapacity}
+          isOverridingCapacity={isOverridingCapacity}
           testId="modal-save-error-banner"
+          overrideTestId="modal-capacity-override-btn"
         />
       )}
 
