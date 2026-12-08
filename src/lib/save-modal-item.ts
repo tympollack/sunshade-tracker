@@ -1,6 +1,7 @@
 import { WorkItem } from '@/types/tracker';
 import { reassignWorkItemProject } from '@/app/actions/trackerActions';
 import { broadcastItemMutation } from '@/lib/sync-channel';
+import { ItemMutationError, parseItemMutationError } from '@/lib/item-mutation-error';
 
 export interface ProjectSummary {
   id: string;
@@ -82,8 +83,8 @@ export async function saveModalItem({
         body: JSON.stringify({ id: itemId, ...otherUpdates }),
       });
       if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.error || `Failed to save changes (${res.status})`);
+        const parsedErr = await parseItemMutationError(res, 'Failed to save changes');
+        throw new ItemMutationError(parsedErr);
       }
     }
 
@@ -113,8 +114,8 @@ export async function saveModalItem({
     body: JSON.stringify({ id: itemId, ...updates }),
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.error || `Failed to save changes (${res.status})`);
+    const parsedErr = await parseItemMutationError(res, 'Failed to save changes');
+    throw new ItemMutationError(parsedErr);
   }
 
   const data = await res.json().catch(() => ({}));

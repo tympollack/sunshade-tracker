@@ -27,7 +27,9 @@ import {
 import { CopyableRefId } from '@/components/CopyableRefId';
 import { normalizeAssignee } from '@/lib/assignee-utils';
 import { TransitionGuardWarningBanner } from '@/components/board/TransitionGuardFeedback';
+import { InlineMutationErrorBanner } from '@/components/board/MutationErrorFeedback';
 import { TransitionChecklist } from '@/components/work-items/TransitionChecklist';
+import { ParsedItemMutationError, toItemMutationError } from '@/lib/item-mutation-error';
 
 export const RESERVED_METADATA_KEYS = new Set([
   'sprint',
@@ -368,6 +370,7 @@ export function WorkItemInspectorDrawer({
   const [parentId, setParentId] = useState(item?.parent_id || '');
   const [isSaving, setIsSaving] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [errorState, setErrorState] = useState<ParsedItemMutationError | null>(null);
 
   const [addedCustomFieldKeys, setAddedCustomFieldKeys] = useState<string[]>([]);
 
@@ -423,7 +426,9 @@ export function WorkItemInspectorDrawer({
     if (item) {
       const isSameItem = currentDrawerItemIdRef.current === item.id;
       currentDrawerItemIdRef.current = item.id;
-      lastConfirmedItemRef.current = item;
+      if (!isSameItem || pendingSavesRef.current === 0) {
+        lastConfirmedItemRef.current = item;
+      }
 
       setTitle(item.title || '');
       setStatus(item.status || '');
@@ -432,7 +437,10 @@ export function WorkItemInspectorDrawer({
       setPoints(pts !== undefined && pts !== null ? Number(pts) : '');
       setSprint(item.metadata?.sprint || '');
       setParentId(item.parent_id || '');
-      setErrorMessage(null);
+      if (!isSameItem) {
+        setErrorMessage(null);
+        setErrorState(null);
+      }
 
       if (!isSameItem) {
         // Switching to a different item: clear cached hydration details and reset fields from new item
@@ -551,6 +559,7 @@ export function WorkItemInspectorDrawer({
 
     setIsSaving(true);
     setErrorMessage(null);
+    setErrorState(null);
 
     const rollback = () => {
       // Only reset local UI state if current item is still the one being rolled back and no subsequent saves are queued
@@ -614,7 +623,9 @@ export function WorkItemInspectorDrawer({
               recordSaveSuccess();
             })
             .catch((err: any) => {
-              setErrorMessage(err?.message || 'Failed to update field');
+              const parsed = toItemMutationError(err, 'Failed to update field');
+              setErrorMessage(parsed.error);
+              setErrorState(parsed);
               rollback();
             })
             .finally(() => {
@@ -631,7 +642,9 @@ export function WorkItemInspectorDrawer({
           }
         }
       } catch (err: any) {
-        setErrorMessage(err?.message || 'Failed to update field');
+        const parsed = toItemMutationError(err, 'Failed to update field');
+        setErrorMessage(parsed.error);
+        setErrorState(parsed);
         rollback();
         pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
         if (pendingSavesRef.current === 0) {
@@ -643,6 +656,7 @@ export function WorkItemInspectorDrawer({
     pendingSavesRef.current++;
     setIsSaving(true);
     setErrorMessage(null);
+    setErrorState(null);
 
     let currentExecution: Promise<any>;
     if (pendingSavesRef.current === 1) {
@@ -833,20 +847,16 @@ export function WorkItemInspectorDrawer({
 
       {/* ── Main Body: Scrollable properties & triage ── */}
       <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar p-4 space-y-4">
-        {errorMessage && (
-          <div
-            data-testid="inspector-error-banner"
-            className="p-2.5 rounded bg-red-950/60 border border-red-800/60 text-xs text-red-300 flex items-center justify-between"
-          >
-            <span>{errorMessage}</span>
-            <button
-              type="button"
-              onClick={() => setErrorMessage(null)}
-              className="ml-2 text-red-400 hover:text-red-200"
-            >
-              ✕
-            </button>
-          </div>
+        {(errorMessage || errorState) && (
+          <InlineMutationErrorBanner
+            message={errorMessage}
+            errorDetails={errorState}
+            onDismiss={() => {
+              setErrorMessage(null);
+              setErrorState(null);
+            }}
+            testId="inspector-error-banner"
+          />
         )}
 
         {/* Transition Guard Blank Field Warnings */}

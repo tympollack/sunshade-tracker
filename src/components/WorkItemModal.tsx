@@ -282,6 +282,8 @@ export function WorkItemModal(props: WorkItemModalProps) {
               isLocked={form.isLocked}
               isReadOnly={isReadOnly}
               saveError={form.saveError}
+              saveErrorDetails={form.saveErrorDetails}
+              onDismissSaveError={form.dismissSaveError}
               modalPrUrl={prUrl}
               modalCommitHash={commitHash}
               modalRepo={repo}

@@ -5,6 +5,7 @@ import { WorkItem, ProjectSettings, HierarchyLevel, SprintDefinition, CustomFiel
 import { isItemImmutableDueToCompletedSprint } from '@/lib/sprint-utils';
 import { getHierarchyLevelColor } from '@/lib/hierarchy-colors';
 import { normalizeAssignee } from '@/lib/assignee-utils';
+import { ParsedItemMutationError, toItemMutationError } from '@/lib/item-mutation-error';
 
 export interface UseWorkItemFormProps {
   item: WorkItem | null;
@@ -57,6 +58,7 @@ export function useWorkItemForm({
 
   const [isSaving, setIsSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [saveErrorDetails, setSaveErrorDetails] = useState<ParsedItemMutationError | null>(null);
 
   // Dynamic project settings resolution
   const effectiveProjectSettings = useMemo(() => {
@@ -138,6 +140,7 @@ export function useWorkItemForm({
       setMetaErrors({});
       setShowAddMeta(false);
       setSaveError(null);
+      setSaveErrorDetails(null);
       isDescriptionTouchedRef.current = false;
       deletedMetaKeysRef.current.clear();
     }
@@ -346,6 +349,7 @@ export function useWorkItemForm({
 
     setIsSaving(true);
     setSaveError(null);
+    setSaveErrorDetails(null);
     try {
       // 1. Verify and await detail hydration for THIS specific item to prevent cross-item copy or destructive save
       let fullItem: WorkItem | null =
@@ -415,7 +419,9 @@ export function useWorkItemForm({
       await onSave(item.id, updates);
       onClose();
     } catch (err: any) {
-      setSaveError(err.message || 'Failed to save changes');
+      const parsed = toItemMutationError(err, 'Failed to save changes');
+      setSaveError(parsed.error);
+      setSaveErrorDetails(parsed);
     } finally {
       setIsSaving(false);
     }
@@ -616,6 +622,11 @@ export function useWorkItemForm({
     isSaving,
     saveError,
     setSaveError,
+    saveErrorDetails,
+    dismissSaveError: () => {
+      setSaveError(null);
+      setSaveErrorDetails(null);
+    },
     effectiveProjectSettings,
     allowedParentTypes,
     eligibleParents,
