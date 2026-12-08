@@ -1,6 +1,9 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   reactStrictMode: true,
+  outputFileTracingIncludes: {
+    '/api/health': ['./package.json', './package-lock.json'],
+  },
   eslint: {
     ignoreDuringBuilds: true,
   },

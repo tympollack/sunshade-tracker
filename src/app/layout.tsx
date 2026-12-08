@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from 'next';
 import './globals.css';
+import { TrackerTelemetryProvider } from '@/components/telemetry/TrackerTelemetryProvider';
 
 export const viewport: Viewport = {
   width: 'device-width',
@@ -50,7 +51,7 @@ export default function RootLayout({
   return (
     <html lang="en" className="dark">
       <body className="min-h-screen bg-[#090d16] text-slate-100 antialiased selection:bg-emerald-500/30 selection:text-emerald-300">
-        {children}
+        <TrackerTelemetryProvider>{children}</TrackerTelemetryProvider>
       </body>
     </html>
   );
