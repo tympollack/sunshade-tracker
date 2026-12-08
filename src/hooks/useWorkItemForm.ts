@@ -75,6 +75,7 @@ export function useWorkItemForm({
         externalRef,
         selectedProjectId,
         metadata,
+        metaDrafts,
       }),
     [
       item?.id,
@@ -87,6 +88,7 @@ export function useWorkItemForm({
       externalRef,
       selectedProjectId,
       metadata,
+      metaDrafts,
     ]
   );
   const currentDraftFingerprintRef = useRef(currentDraftFingerprint);
@@ -487,6 +489,7 @@ export function useWorkItemForm({
       !item ||
       !lastFailedUpdatesRef.current ||
       lastFailedDraftFingerprintRef.current !== currentDraftFingerprintRef.current ||
+      Object.values(metaErrors).some(Boolean) ||
       isSaving
     ) {
       return;
