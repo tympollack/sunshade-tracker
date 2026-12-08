@@ -587,4 +587,49 @@ describe('FEAT-TRK-ADMIN-CAPACITY-OVERRIDE: UI Admin Capacity Override Flow', ()
     expect(onSave.mock.calls[1][1].override_capacity).toBeUndefined();
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it('WorkItemModal invalidates capacity override when editing a JSON metadata field to invalid JSON', async () => {
+    const itemWithMeta: WorkItem = {
+      ...baseItem,
+      metadata: { config: { tier: 1 } },
+    };
+    const onSave = vi.fn().mockRejectedValueOnce(capErr);
+
+    await act(async () => {
+      render(
+        <WorkItemModal
+          item={itemWithMeta}
+          isOpen={true}
+          onClose={vi.fn()}
+          onSave={onSave}
+          onDelete={vi.fn()}
+          projectSettings={sampleSettings}
+          allItems={[itemWithMeta]}
+          workspaceMembers={[{ full_name: 'tympollack' }]}
+          isWorkspaceAdmin={true}
+        />
+      );
+    });
+
+    await act(async () => {
+      fireEvent.change(screen.getByTestId('item-assignee-select'), {
+        target: { value: 'tympollack' },
+      });
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByText('Save Changes'));
+    });
+
+    expect(screen.getByTestId('modal-capacity-override-btn')).toBeInTheDocument();
+
+    // Edit JSON metadata field to invalid JSON (parsed metadata stays { tier: 1 }, metaDrafts changes)
+    const metaJsonInput = screen.getByDisplayValue(/"tier": 1/);
+    await act(async () => {
+      fireEvent.change(metaJsonInput, { target: { value: '{"tier":' } });
+    });
+
+    expect(screen.getByText(/Invalid JSON format/)).toBeInTheDocument();
+    expect(screen.queryByTestId('modal-capacity-override-btn')).toBeNull();
+  });
 });
