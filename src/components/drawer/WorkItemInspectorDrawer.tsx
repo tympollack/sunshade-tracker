@@ -423,9 +423,10 @@ export function WorkItemInspectorDrawer({
   const lastConfirmedItemRef = useRef<WorkItem | null>(null);
   const currentDrawerItemIdRef = useRef<string | null>(null);
   const hydratedDrawerDetailsRef = useRef<{ id: string; description: string; metadata: Record<string, any> } | null>(null);
-  const lastFailedPayloadRef = useRef<
-    (Partial<WorkItem> & { metadata?: Record<string, any>; override_capacity?: boolean }) | null
-  >(null);
+  const lastFailedPayloadRef = useRef<{
+    itemId: string;
+    payload: Partial<WorkItem> & { metadata?: Record<string, any>; override_capacity?: boolean };
+  } | null>(null);
 
   useEffect(() => {
     if (item) {
@@ -443,6 +444,8 @@ export function WorkItemInspectorDrawer({
       setSprint(item.metadata?.sprint || '');
       setParentId(item.parent_id || '');
       if (!isSameItem) {
+        pendingSavesRef.current = 0;
+        setIsSaving(false);
         setErrorMessage(null);
         setErrorState(null);
         lastFailedPayloadRef.current = null;
@@ -534,11 +537,13 @@ export function WorkItemInspectorDrawer({
   };
 
   const handleFieldChange = async (
-    updates: Partial<WorkItem> & { metadata?: Record<string, any>; override_capacity?: boolean }
+    updates: Partial<WorkItem> & { metadata?: Record<string, any>; override_capacity?: boolean },
+    targetItemIdOverride?: string
   ) => {
     if (isReadOnly || !onUpdateItem || !item) return;
 
-    const saveItemId = item.id;
+    const saveItemId = targetItemIdOverride || item.id;
+    if (targetItemIdOverride && item.id !== targetItemIdOverride) return;
 
     if (updates.metadata) {
       latestMetadataRef.current = {
@@ -621,44 +626,58 @@ export function WorkItemInspectorDrawer({
 
     const doSave = (): Promise<void> | void => {
       try {
-        const result = onUpdateItem(item.id, payload);
+        const result = onUpdateItem(saveItemId, payload);
 
         if (result && typeof (result as any).then === 'function') {
           return (result as Promise<any>)
             .then(() => {
-              lastFailedPayloadRef.current = null;
+              if (lastFailedPayloadRef.current?.itemId === saveItemId) {
+                lastFailedPayloadRef.current = null;
+              }
               recordSaveSuccess();
             })
             .catch((err: any) => {
-              const parsed = toItemMutationError(err, 'Failed to update field');
-              lastFailedPayloadRef.current = payload;
-              setErrorMessage(parsed.error);
-              setErrorState(parsed);
+              if (currentDrawerItemIdRef.current === saveItemId) {
+                const parsed = toItemMutationError(err, 'Failed to update field');
+                lastFailedPayloadRef.current = { itemId: saveItemId, payload };
+                setErrorMessage(parsed.error);
+                setErrorState(parsed);
+              }
               rollback();
             })
             .finally(() => {
-              pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
-              if (pendingSavesRef.current === 0) {
-                setIsSaving(false);
+              if (currentDrawerItemIdRef.current === saveItemId) {
+                pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
+                if (pendingSavesRef.current === 0) {
+                  setIsSaving(false);
+                }
               }
             });
         } else {
-          lastFailedPayloadRef.current = null;
+          if (lastFailedPayloadRef.current?.itemId === saveItemId) {
+            lastFailedPayloadRef.current = null;
+          }
           recordSaveSuccess();
+          if (currentDrawerItemIdRef.current === saveItemId) {
+            pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
+            if (pendingSavesRef.current === 0) {
+              setIsSaving(false);
+            }
+          }
+        }
+      } catch (err: any) {
+        if (currentDrawerItemIdRef.current === saveItemId) {
+          const parsed = toItemMutationError(err, 'Failed to update field');
+          lastFailedPayloadRef.current = { itemId: saveItemId, payload };
+          setErrorMessage(parsed.error);
+          setErrorState(parsed);
+        }
+        rollback();
+        if (currentDrawerItemIdRef.current === saveItemId) {
           pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
           if (pendingSavesRef.current === 0) {
             setIsSaving(false);
           }
-        }
-      } catch (err: any) {
-        const parsed = toItemMutationError(err, 'Failed to update field');
-        lastFailedPayloadRef.current = payload;
-        setErrorMessage(parsed.error);
-        setErrorState(parsed);
-        rollback();
-        pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
-        if (pendingSavesRef.current === 0) {
-          setIsSaving(false);
         }
       }
     };
@@ -687,11 +706,12 @@ export function WorkItemInspectorDrawer({
   };
 
   const handleRetryWithCapacityOverride = async () => {
-    if (isReadOnly || !onUpdateItem || !item || !lastFailedPayloadRef.current || isSaving) {
+    const failed = lastFailedPayloadRef.current;
+    if (isReadOnly || !onUpdateItem || !item || !failed || failed.itemId !== item.id || isSaving) {
       return;
     }
     const retryPayload = {
-      ...lastFailedPayloadRef.current,
+      ...failed.payload,
       override_capacity: true,
     };
     if ('assignee' in retryPayload) {
@@ -700,7 +720,7 @@ export function WorkItemInspectorDrawer({
     if (retryPayload.status) {
       setStatus(retryPayload.status);
     }
-    await handleFieldChange(retryPayload);
+    await handleFieldChange(retryPayload, failed.itemId);
   };
 
   const handleStatusChange = (newStatus: string) => {

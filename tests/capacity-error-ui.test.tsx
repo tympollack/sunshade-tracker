@@ -418,4 +418,173 @@ describe('FEAT-TRK-ADMIN-CAPACITY-OVERRIDE: UI Admin Capacity Override Flow', ()
     fireEvent.click(btn);
     expect(onOverride).toHaveBeenCalledTimes(1);
   });
+
+  it('WorkItemInspectorDrawer ignores late capacity rejection after switching to another item', async () => {
+    let rejectFirstSave!: (err: unknown) => void;
+    const firstSavePromise = new Promise<void>((_resolve, reject) => {
+      rejectFirstSave = reject;
+    });
+    const onUpdateItem = vi.fn().mockReturnValueOnce(firstSavePromise);
+
+    const taskA: WorkItem = { ...baseItem, id: 'task-A', external_ref_id: 'TASK-A', title: 'Task A' };
+    const taskB: WorkItem = { ...baseItem, id: 'task-B', external_ref_id: 'TASK-B', title: 'Task B' };
+
+    const { rerender } = render(
+      <WorkItemInspectorDrawer
+        item={taskA}
+        isOpen={true}
+        onClose={vi.fn()}
+        onUpdateItem={onUpdateItem}
+        availableAssignees={['tympollack']}
+        isWorkspaceAdmin={true}
+        tenantSlug="pym-energy"
+      />
+    );
+
+    await act(async () => {
+      fireEvent.change(screen.getByLabelText('Assignee'), {
+        target: { value: 'tympollack' },
+      });
+    });
+
+    // Admin switches to Task B before Task A's save rejects
+    await act(async () => {
+      rerender(
+        <WorkItemInspectorDrawer
+          item={taskB}
+          isOpen={true}
+          onClose={vi.fn()}
+          onUpdateItem={onUpdateItem}
+          availableAssignees={['tympollack']}
+          isWorkspaceAdmin={true}
+          tenantSlug="pym-energy"
+        />
+      );
+    });
+
+    // Late rejection for Task A arrives
+    await act(async () => {
+      rejectFirstSave(capErr);
+      await firstSavePromise.catch(() => {});
+    });
+
+    expect(screen.queryByTestId('inspector-error-banner')).toBeNull();
+    expect(screen.queryByTestId('inspector-capacity-override-btn')).toBeNull();
+    expect((screen.getByLabelText('Assignee') as HTMLSelectElement).value).toBe('');
+  });
+
+  it('WorkItemModal invalidates capacity override when assignee changes after rejection', async () => {
+    const onSave = vi
+      .fn()
+      .mockRejectedValueOnce(capErr)
+      .mockResolvedValueOnce(undefined);
+    const onClose = vi.fn();
+
+    await act(async () => {
+      render(
+        <WorkItemModal
+          item={baseItem}
+          isOpen={true}
+          onClose={onClose}
+          onSave={onSave}
+          onDelete={vi.fn()}
+          projectSettings={sampleSettings}
+          allItems={[baseItem]}
+          workspaceMembers={[{ full_name: 'tympollack' }, { full_name: 'casey' }]}
+          isWorkspaceAdmin={true}
+        />
+      );
+    });
+
+    await act(async () => {
+      fireEvent.change(screen.getByTestId('item-assignee-select'), {
+        target: { value: 'tympollack' },
+      });
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByText('Save Changes'));
+    });
+
+    expect(screen.getByTestId('modal-capacity-override-btn')).toBeInTheDocument();
+
+    // Admin changes assignee to Casey -> stale override banner disappears
+    await act(async () => {
+      fireEvent.change(screen.getByTestId('item-assignee-select'), {
+        target: { value: 'casey' },
+      });
+    });
+
+    expect(screen.queryByTestId('modal-capacity-override-btn')).toBeNull();
+
+    await act(async () => {
+      fireEvent.click(screen.getByText('Save Changes'));
+    });
+
+    expect(onSave).toHaveBeenCalledTimes(2);
+    expect(onSave.mock.calls[1][1]).toEqual(
+      expect.objectContaining({ assignee: 'casey' })
+    );
+    expect(onSave.mock.calls[1][1].override_capacity).toBeUndefined();
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('WorkItemModal invalidates capacity override when an unrelated field changes after rejection', async () => {
+    const onSave = vi
+      .fn()
+      .mockRejectedValueOnce(capErr)
+      .mockResolvedValueOnce(undefined);
+    const onClose = vi.fn();
+
+    await act(async () => {
+      render(
+        <WorkItemModal
+          item={baseItem}
+          isOpen={true}
+          onClose={onClose}
+          onSave={onSave}
+          onDelete={vi.fn()}
+          projectSettings={sampleSettings}
+          allItems={[baseItem]}
+          workspaceMembers={[{ full_name: 'tympollack' }]}
+          isWorkspaceAdmin={true}
+        />
+      );
+    });
+
+    await act(async () => {
+      fireEvent.change(screen.getByTestId('item-assignee-select'), {
+        target: { value: 'tympollack' },
+      });
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByText('Save Changes'));
+    });
+
+    expect(screen.getByTestId('modal-capacity-override-btn')).toBeInTheDocument();
+
+    // Admin edits unrelated title field -> stale override invalidated
+    await act(async () => {
+      fireEvent.change(screen.getByDisplayValue('Admin Override Task'), {
+        target: { value: 'Updated Title After Rejection' },
+      });
+    });
+
+    expect(screen.queryByTestId('modal-capacity-override-btn')).toBeNull();
+
+    await act(async () => {
+      fireEvent.click(screen.getByText('Save Changes'));
+    });
+
+    expect(onSave).toHaveBeenCalledTimes(2);
+    expect(onSave.mock.calls[1][1]).toEqual(
+      expect.objectContaining({
+        title: 'Updated Title After Rejection',
+        assignee: 'tympollack',
+      })
+    );
+    expect(onSave.mock.calls[1][1].override_capacity).toBeUndefined();
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
 });
