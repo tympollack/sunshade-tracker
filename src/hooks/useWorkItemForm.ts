@@ -5,6 +5,7 @@ import { WorkItem, ProjectSettings, HierarchyLevel, SprintDefinition, CustomFiel
 import { isItemImmutableDueToCompletedSprint } from '@/lib/sprint-utils';
 import { getHierarchyLevelColor } from '@/lib/hierarchy-colors';
 import { normalizeAssignee } from '@/lib/assignee-utils';
+import { ParsedItemMutationError, toItemMutationError } from '@/lib/item-mutation-error';
 
 export interface UseWorkItemFormProps {
   item: WorkItem | null;
@@ -18,7 +19,7 @@ export interface UseWorkItemFormProps {
   isHydrated?: boolean;
   isAllProjects?: boolean;
   projects?: Array<{ id: string; slug: string; name: string; settings?: ProjectSettings }>;
-  onSave: (id: string, updates: Partial<WorkItem>) => Promise<void> | void;
+  onSave: (id: string, updates: Partial<WorkItem> & { override_capacity?: boolean }) => Promise<void> | void;
   onClose: () => void;
   availableSprintDefs?: SprintDefinition[];
 }
@@ -57,6 +58,52 @@ export function useWorkItemForm({
 
   const [isSaving, setIsSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [saveErrorDetails, setSaveErrorDetails] = useState<ParsedItemMutationError | null>(null);
+  const lastFailedUpdatesRef = useRef<(Partial<WorkItem> & { override_capacity?: boolean }) | null>(null);
+  const lastFailedDraftFingerprintRef = useRef<string | null>(null);
+
+  const currentDraftFingerprint = useMemo(
+    () =>
+      JSON.stringify({
+        itemId: item?.id || null,
+        title,
+        description,
+        status,
+        itemType,
+        parentId,
+        assignee,
+        externalRef,
+        selectedProjectId,
+        metadata,
+      }),
+    [
+      item?.id,
+      title,
+      description,
+      status,
+      itemType,
+      parentId,
+      assignee,
+      externalRef,
+      selectedProjectId,
+      metadata,
+    ]
+  );
+  const currentDraftFingerprintRef = useRef(currentDraftFingerprint);
+  currentDraftFingerprintRef.current = currentDraftFingerprint;
+
+  useEffect(() => {
+    if (
+      lastFailedUpdatesRef.current &&
+      lastFailedDraftFingerprintRef.current !== null &&
+      currentDraftFingerprint !== lastFailedDraftFingerprintRef.current
+    ) {
+      lastFailedUpdatesRef.current = null;
+      lastFailedDraftFingerprintRef.current = null;
+      setSaveError(null);
+      setSaveErrorDetails(null);
+    }
+  }, [currentDraftFingerprint]);
 
   // Dynamic project settings resolution
   const effectiveProjectSettings = useMemo(() => {
@@ -138,6 +185,9 @@ export function useWorkItemForm({
       setMetaErrors({});
       setShowAddMeta(false);
       setSaveError(null);
+      setSaveErrorDetails(null);
+      lastFailedUpdatesRef.current = null;
+      lastFailedDraftFingerprintRef.current = null;
       isDescriptionTouchedRef.current = false;
       deletedMetaKeysRef.current.clear();
     }
@@ -346,6 +396,9 @@ export function useWorkItemForm({
 
     setIsSaving(true);
     setSaveError(null);
+    setSaveErrorDetails(null);
+    lastFailedUpdatesRef.current = null;
+    lastFailedDraftFingerprintRef.current = null;
     try {
       // 1. Verify and await detail hydration for THIS specific item to prevent cross-item copy or destructive save
       let fullItem: WorkItem | null =
@@ -396,7 +449,7 @@ export function useWorkItemForm({
         finalDescription = description.trim() || fullItem?.description || null;
       }
 
-      const updates: Partial<WorkItem> = {
+      const updates: Partial<WorkItem> & { override_capacity?: boolean } = {
         title: title.trim(),
         description: finalDescription,
         status,
@@ -412,10 +465,47 @@ export function useWorkItemForm({
           updates.project_id = matchedProj.id;
         }
       }
+      const failedDraftFingerprint = currentDraftFingerprintRef.current;
+      lastFailedUpdatesRef.current = updates;
+      lastFailedDraftFingerprintRef.current = failedDraftFingerprint;
       await onSave(item.id, updates);
+      lastFailedUpdatesRef.current = null;
+      lastFailedDraftFingerprintRef.current = null;
       onClose();
     } catch (err: any) {
-      setSaveError(err.message || 'Failed to save changes');
+      const parsed = toItemMutationError(err, 'Failed to save changes');
+      setSaveError(parsed.error);
+      setSaveErrorDetails(parsed);
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleRetryWithCapacityOverride = async () => {
+    if (
+      isLocked ||
+      !item ||
+      !lastFailedUpdatesRef.current ||
+      lastFailedDraftFingerprintRef.current !== currentDraftFingerprintRef.current ||
+      isSaving
+    ) {
+      return;
+    }
+    setIsSaving(true);
+    setSaveError(null);
+    setSaveErrorDetails(null);
+    try {
+      await onSave(item.id, {
+        ...lastFailedUpdatesRef.current,
+        override_capacity: true,
+      });
+      lastFailedUpdatesRef.current = null;
+      lastFailedDraftFingerprintRef.current = null;
+      onClose();
+    } catch (err: any) {
+      const parsed = toItemMutationError(err, 'Failed to save changes');
+      setSaveError(parsed.error);
+      setSaveErrorDetails(parsed);
     } finally {
       setIsSaving(false);
     }
@@ -616,6 +706,14 @@ export function useWorkItemForm({
     isSaving,
     saveError,
     setSaveError,
+    saveErrorDetails,
+    dismissSaveError: () => {
+      setSaveError(null);
+      setSaveErrorDetails(null);
+      lastFailedUpdatesRef.current = null;
+      lastFailedDraftFingerprintRef.current = null;
+    },
+    handleRetryWithCapacityOverride,
     effectiveProjectSettings,
     allowedParentTypes,
     eligibleParents,

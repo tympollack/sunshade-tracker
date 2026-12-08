@@ -10,7 +10,7 @@ export interface MobileItemBottomSheetProps {
   onClose: () => void;
   onUpdateItem?: (
     id: string,
-    updates: Partial<WorkItem> & { metadata?: Record<string, any> }
+    updates: Partial<WorkItem> & { metadata?: Record<string, any>; override_capacity?: boolean }
   ) => Promise<void> | void;
   onExpandFull?: (item: WorkItem) => void;
   availableStatuses?: StatusDefinition[];
@@ -18,6 +18,7 @@ export interface MobileItemBottomSheetProps {
   availableAssignees?: string[];
   allItems?: WorkItem[];
   isReadOnly?: boolean;
+  isWorkspaceAdmin?: boolean;
   tenantSlug: string;
   projectSlug?: string;
   projectSettings?: ProjectSettings | null;

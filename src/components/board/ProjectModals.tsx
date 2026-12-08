@@ -16,6 +16,7 @@ import { useModalScrollLock } from '@/hooks/useModalScrollLock';
 
 export interface ProjectModalsProps {
   isReadOnly: boolean;
+  isWorkspaceAdmin?: boolean;
   isHydrated?: boolean;
   tenantSlug: string;
   projectSlug: string;
@@ -28,7 +29,7 @@ export interface ProjectModalsProps {
   // Editing item
   editingItem: WorkItem | null;
   setEditingItem: (item: WorkItem | null) => void;
-  handleSaveModalItem: (id: string, updates: Partial<WorkItem>) => Promise<void>;
+  handleSaveModalItem: (id: string, updates: Partial<WorkItem> & { override_capacity?: boolean }) => Promise<void>;
   handleDeleteItem: (id: string) => Promise<boolean | void>;
   handleModalCreateChildItem: (payload: QuickAddPayload) => Promise<WorkItem | void>;
   fetchData: () => Promise<void>;
@@ -98,6 +99,7 @@ export interface ProjectModalsProps {
 export function ProjectModals(props: ProjectModalsProps) {
   const {
     isReadOnly,
+    isWorkspaceAdmin = false,
     isHydrated = true,
     tenantSlug,
     projectSlug,
@@ -196,6 +198,7 @@ export function ProjectModals(props: ProjectModalsProps) {
         workspaceMembers={workspaceMembers}
         tenantSlug={tenantSlug}
         isReadOnly={isReadOnly}
+        isWorkspaceAdmin={isWorkspaceAdmin}
         isHydrated={isHydrated}
         isAllProjects={isAllProjects}
         projects={allProjects}

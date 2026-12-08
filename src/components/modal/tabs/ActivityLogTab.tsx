@@ -151,6 +151,19 @@ export function ActivityLogTab({
                           );
                         }
 
+                        if (key === 'capacity_override' && diff.after && typeof diff.after === 'object') {
+                          return (
+                            <div key={key} className="flex items-center flex-wrap gap-2 text-xs text-amber-300">
+                              <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/40 font-mono text-[10px]">
+                                Admin Capacity Override
+                              </span>
+                              <span>
+                                Overridden by <strong className="text-amber-200">{diff.after.capacity_overridden_by || 'Admin'}</strong>
+                              </span>
+                            </div>
+                          );
+                        }
+
                         return (
                           <div key={key} className="flex items-center space-x-2 text-xs text-slate-400">
                             <span className="capitalize">{key.replace(/_/g, ' ')}:</span>

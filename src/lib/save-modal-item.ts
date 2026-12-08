@@ -1,6 +1,7 @@
 import { WorkItem } from '@/types/tracker';
 import { reassignWorkItemProject } from '@/app/actions/trackerActions';
 import { broadcastItemMutation } from '@/lib/sync-channel';
+import { ItemMutationError, parseItemMutationError } from '@/lib/item-mutation-error';
 
 export interface ProjectSummary {
   id: string;
@@ -10,7 +11,7 @@ export interface ProjectSummary {
 
 export interface SaveModalItemParams {
   itemId: string;
-  updates: Partial<WorkItem>;
+  updates: Partial<WorkItem> & { override_capacity?: boolean };
   items: WorkItem[];
   editingItem: WorkItem | null;
   allProjects: ProjectSummary[];
@@ -71,7 +72,7 @@ export async function saveModalItem({
       throw new Error(moveResult.error || 'Failed to reassign work item project');
     }
 
-    const otherUpdates = { ...updates };
+    const { override_capacity: _overrideCap, ...otherUpdates } = updates;
     delete otherUpdates.project_id;
     if (otherUpdates.status === updates.status) delete otherUpdates.status;
     if (otherUpdates.item_type === updates.item_type) delete otherUpdates.item_type;
@@ -79,11 +80,15 @@ export async function saveModalItem({
     if (Object.keys(otherUpdates).length > 0) {
       const res = await apiFetch('/api/v1/items', {
         method: 'PATCH',
-        body: JSON.stringify({ id: itemId, ...otherUpdates }),
+        body: JSON.stringify({
+          id: itemId,
+          ...otherUpdates,
+          ...(updates.override_capacity ? { override_capacity: true } : {}),
+        }),
       });
       if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.error || `Failed to save changes (${res.status})`);
+        const parsedErr = await parseItemMutationError(res, 'Failed to save changes');
+        throw new ItemMutationError(parsedErr);
       }
     }
 
@@ -113,12 +118,13 @@ export async function saveModalItem({
     body: JSON.stringify({ id: itemId, ...updates }),
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.error || `Failed to save changes (${res.status})`);
+    const parsedErr = await parseItemMutationError(res, 'Failed to save changes');
+    throw new ItemMutationError(parsedErr);
   }
 
   const data = await res.json().catch(() => ({}));
-  const itemUpdates = { ...updates, ...(data?.item || {}) };
+  const { override_capacity: _overrideCap, ...cleanUpdates } = updates;
+  const itemUpdates = { ...cleanUpdates, ...(data?.item || {}) };
 
   // Normal save (within same project)
   setItems((prev) =>

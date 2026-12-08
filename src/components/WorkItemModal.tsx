@@ -26,7 +26,7 @@ export interface WorkItemModalProps {
   item: WorkItem | null;
   isOpen: boolean;
   onClose: () => void;
-  onSave: (id: string, updates: Partial<WorkItem>) => Promise<void> | void;
+  onSave: (id: string, updates: Partial<WorkItem> & { override_capacity?: boolean }) => Promise<void> | void;
   onDelete: (id: string) => Promise<boolean | void> | boolean | void;
   projectSettings: ProjectSettings;
   allItems: WorkItem[];
@@ -34,6 +34,7 @@ export interface WorkItemModalProps {
   workspaceMembers?: { full_name: string; email?: string }[];
   tenantSlug?: string;
   isReadOnly?: boolean;
+  isWorkspaceAdmin?: boolean;
   isHydrated?: boolean;
   isAllProjects?: boolean;
   projects?: ProjectInfo[];
@@ -54,6 +55,7 @@ export function WorkItemModal(props: WorkItemModalProps) {
     workspaceMembers = [],
     tenantSlug,
     isReadOnly = false,
+    isWorkspaceAdmin = false,
     isHydrated = true,
     isAllProjects = false,
     projects = [],
@@ -281,7 +283,12 @@ export function WorkItemModal(props: WorkItemModalProps) {
               onAddMetaField={form.handleAddMetaField}
               isLocked={form.isLocked}
               isReadOnly={isReadOnly}
+              isWorkspaceAdmin={isWorkspaceAdmin}
               saveError={form.saveError}
+              saveErrorDetails={form.saveErrorDetails}
+              onDismissSaveError={form.dismissSaveError}
+              onOverrideCapacity={form.handleRetryWithCapacityOverride}
+              isOverridingCapacity={form.isSaving}
               modalPrUrl={prUrl}
               modalCommitHash={commitHash}
               modalRepo={repo}

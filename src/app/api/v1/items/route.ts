@@ -1307,6 +1307,17 @@ export async function PATCH(req: NextRequest) {
     if (description !== undefined) updateFields.description = description;
     if (assignee !== undefined) updateFields.assignee = assignee;
 
+    if (body.override_capacity !== undefined && typeof body.override_capacity !== 'boolean') {
+      return NextResponse.json({ error: '"override_capacity" must be a boolean' }, { status: 400 });
+    }
+
+    const requestedCapacityOverride = Boolean(
+      body.override_capacity ||
+        body.capacity_override ||
+        body.admin_override ||
+        req.headers.get('x-capacity-override') === 'true'
+    );
+
     const requestedGovernanceBypass = Boolean(
       body?.governance_bypass ||
       (metadata && typeof metadata === 'object' && metadata?.governance_bypass) ||
@@ -1321,6 +1332,13 @@ export async function PATCH(req: NextRequest) {
     if (requestedGovernanceBypass && !isCallerAdmin) {
       return NextResponse.json(
         { error: 'Forbidden: Only workspace admins and owners can bypass sprint governance' },
+        { status: 403 }
+      );
+    }
+
+    if (requestedCapacityOverride && !isCallerAdmin) {
+      return NextResponse.json(
+        { error: 'Forbidden: Only workspace admins and owners can override weekly capacity caps' },
         { status: 403 }
       );
     }
@@ -1645,6 +1663,14 @@ export async function PATCH(req: NextRequest) {
       ((updateFields.status === 'in_progress' && existingItem.status !== 'in_progress') ||
         (updateFields.assignee && updateFields.assignee !== existingItem.assignee));
 
+    let capacityOverrideAudit: {
+      capacity_overridden_by: string;
+      capacity_overridden_at: string;
+      tokens_exceeded: number;
+      projected_tokens: number;
+      weekly_tokens_cap: number;
+    } | null = null;
+
     if (isClaimTransition) {
       const { assertRunnerWeeklyCapacity } = await import('@/lib/bounties/flexLedgerService');
       const candidateItem = {
@@ -1653,13 +1679,7 @@ export async function PATCH(req: NextRequest) {
         metadata: resolvedMetadata !== undefined ? resolvedMetadata : (existingItem.metadata || {}),
       };
 
-      const adminOverride =
-        isCallerAdmin &&
-        Boolean(
-          body.capacity_override ||
-            body.admin_override ||
-            req.headers.get('x-capacity-override') === 'true'
-        );
+      const adminOverride = isCallerAdmin && requestedCapacityOverride;
 
       const capacityResult = await assertRunnerWeeklyCapacity({
         supabaseClient: supabaseAdmin,
@@ -1679,6 +1699,16 @@ export async function PATCH(req: NextRequest) {
           },
           { status: 422 }
         );
+      }
+
+      if (adminOverride && capacityResult.tokensExceeded > 0) {
+        capacityOverrideAudit = {
+          capacity_overridden_by: authCtx.userName || authCtx.userId || 'API Client',
+          capacity_overridden_at: new Date().toISOString(),
+          tokens_exceeded: capacityResult.tokensExceeded,
+          projected_tokens: capacityResult.projectedTokens,
+          weekly_tokens_cap: capacityResult.weeklyTokensCap,
+        };
       }
     }
 
@@ -1918,6 +1948,12 @@ export async function PATCH(req: NextRequest) {
 
     // Record audit diff if fields changed
     const diff = computeChangedFields(existingItem, updated);
+    if (capacityOverrideAudit) {
+      diff.capacity_override = {
+        before: null,
+        after: capacityOverrideAudit,
+      };
+    }
     if (Object.keys(diff).length > 0) {
       await recordAuditLog({
         tenant_id: authCtx.tenant.id,
