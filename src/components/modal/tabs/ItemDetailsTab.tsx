@@ -14,7 +14,9 @@ import { GitHubBadge } from '@/components/GitHubBadge';
 import { isGitHubMetadataKey } from '@/lib/github-metadata';
 import { normalizeAssignee } from '@/lib/assignee-utils';
 import { TransitionGuardWarningBanner } from '@/components/board/TransitionGuardFeedback';
+import { InlineMutationErrorBanner } from '@/components/board/MutationErrorFeedback';
 import { TransitionChecklist } from '@/components/work-items/TransitionChecklist';
+import type { ParsedItemMutationError } from '@/lib/item-mutation-error';
 
 export interface ItemDetailsTabProps {
   item: WorkItem;
@@ -57,7 +59,12 @@ export interface ItemDetailsTabProps {
   onAddMetaField: () => void;
   isLocked: boolean;
   isReadOnly: boolean;
+  isWorkspaceAdmin?: boolean;
   saveError: string | null;
+  saveErrorDetails?: ParsedItemMutationError | null;
+  onDismissSaveError?: () => void;
+  onOverrideCapacity?: () => void | Promise<void>;
+  isOverridingCapacity?: boolean;
   modalPrUrl?: string | null;
   modalCommitHash?: string | null;
   modalRepo?: string | null;
@@ -105,7 +112,12 @@ export function ItemDetailsTab({
   onAddMetaField,
   isLocked,
   isReadOnly,
+  isWorkspaceAdmin = false,
   saveError,
+  saveErrorDetails,
+  onDismissSaveError,
+  onOverrideCapacity,
+  isOverridingCapacity = false,
   modalPrUrl,
   modalCommitHash,
   modalRepo,
@@ -166,11 +178,17 @@ export function ItemDetailsTab({
         </div>
       )}
 
-      {saveError && (
-        <div className="p-3 bg-red-950/70 border border-red-800/60 rounded-xl text-red-300 text-xs flex items-center space-x-2 animate-in fade-in">
-          <AlertCircle className="w-4 h-4 shrink-0 text-red-400" />
-          <span>{saveError}</span>
-        </div>
+      {(saveError || saveErrorDetails) && (
+        <InlineMutationErrorBanner
+          message={saveError}
+          errorDetails={saveErrorDetails}
+          onDismiss={onDismissSaveError}
+          canOverrideCapacity={isWorkspaceAdmin}
+          onOverrideCapacity={onOverrideCapacity}
+          isOverridingCapacity={isOverridingCapacity}
+          testId="modal-save-error-banner"
+          overrideTestId="modal-capacity-override-btn"
+        />
       )}
 
       {/* Transition Guard Blank Field Warnings */}

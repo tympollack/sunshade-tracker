@@ -27,7 +27,9 @@ import {
 import { CopyableRefId } from '@/components/CopyableRefId';
 import { normalizeAssignee } from '@/lib/assignee-utils';
 import { TransitionGuardWarningBanner } from '@/components/board/TransitionGuardFeedback';
+import { InlineMutationErrorBanner } from '@/components/board/MutationErrorFeedback';
 import { TransitionChecklist } from '@/components/work-items/TransitionChecklist';
+import { ParsedItemMutationError, toItemMutationError } from '@/lib/item-mutation-error';
 
 export const RESERVED_METADATA_KEYS = new Set([
   'sprint',
@@ -326,7 +328,7 @@ export interface WorkItemInspectorDrawerProps {
   onClose: () => void;
   onUpdateItem?: (
     id: string,
-    updates: Partial<WorkItem> & { metadata?: Record<string, any> }
+    updates: Partial<WorkItem> & { metadata?: Record<string, any>; override_capacity?: boolean }
   ) => Promise<void> | void;
   onExpandFull?: (item: WorkItem) => void;
   availableStatuses?: StatusDefinition[];
@@ -334,6 +336,7 @@ export interface WorkItemInspectorDrawerProps {
   availableAssignees?: string[];
   allItems?: WorkItem[];
   isReadOnly?: boolean;
+  isWorkspaceAdmin?: boolean;
   tenantSlug: string;
   projectSlug?: string;
   projectSettings?: ProjectSettings | null;
@@ -351,6 +354,7 @@ export function WorkItemInspectorDrawer({
   availableAssignees = [],
   allItems = [],
   isReadOnly = false,
+  isWorkspaceAdmin = false,
   tenantSlug,
   projectSlug,
   projectSettings,
@@ -368,6 +372,7 @@ export function WorkItemInspectorDrawer({
   const [parentId, setParentId] = useState(item?.parent_id || '');
   const [isSaving, setIsSaving] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [errorState, setErrorState] = useState<ParsedItemMutationError | null>(null);
 
   const [addedCustomFieldKeys, setAddedCustomFieldKeys] = useState<string[]>([]);
 
@@ -418,12 +423,18 @@ export function WorkItemInspectorDrawer({
   const lastConfirmedItemRef = useRef<WorkItem | null>(null);
   const currentDrawerItemIdRef = useRef<string | null>(null);
   const hydratedDrawerDetailsRef = useRef<{ id: string; description: string; metadata: Record<string, any> } | null>(null);
+  const lastFailedPayloadRef = useRef<{
+    itemId: string;
+    payload: Partial<WorkItem> & { metadata?: Record<string, any>; override_capacity?: boolean };
+  } | null>(null);
 
   useEffect(() => {
     if (item) {
       const isSameItem = currentDrawerItemIdRef.current === item.id;
       currentDrawerItemIdRef.current = item.id;
-      lastConfirmedItemRef.current = item;
+      if (!isSameItem || pendingSavesRef.current === 0) {
+        lastConfirmedItemRef.current = item;
+      }
 
       setTitle(item.title || '');
       setStatus(item.status || '');
@@ -432,7 +443,13 @@ export function WorkItemInspectorDrawer({
       setPoints(pts !== undefined && pts !== null ? Number(pts) : '');
       setSprint(item.metadata?.sprint || '');
       setParentId(item.parent_id || '');
-      setErrorMessage(null);
+      if (!isSameItem) {
+        pendingSavesRef.current = 0;
+        setIsSaving(false);
+        setErrorMessage(null);
+        setErrorState(null);
+        lastFailedPayloadRef.current = null;
+      }
 
       if (!isSameItem) {
         // Switching to a different item: clear cached hydration details and reset fields from new item
@@ -520,11 +537,13 @@ export function WorkItemInspectorDrawer({
   };
 
   const handleFieldChange = async (
-    updates: Partial<WorkItem> & { metadata?: Record<string, any> }
+    updates: Partial<WorkItem> & { metadata?: Record<string, any>; override_capacity?: boolean },
+    targetItemIdOverride?: string
   ) => {
     if (isReadOnly || !onUpdateItem || !item) return;
 
-    const saveItemId = item.id;
+    const saveItemId = targetItemIdOverride || item.id;
+    if (targetItemIdOverride && item.id !== targetItemIdOverride) return;
 
     if (updates.metadata) {
       latestMetadataRef.current = {
@@ -551,6 +570,7 @@ export function WorkItemInspectorDrawer({
 
     setIsSaving(true);
     setErrorMessage(null);
+    setErrorState(null);
 
     const rollback = () => {
       // Only reset local UI state if current item is still the one being rolled back and no subsequent saves are queued
@@ -606,36 +626,58 @@ export function WorkItemInspectorDrawer({
 
     const doSave = (): Promise<void> | void => {
       try {
-        const result = onUpdateItem(item.id, payload);
+        const result = onUpdateItem(saveItemId, payload);
 
         if (result && typeof (result as any).then === 'function') {
           return (result as Promise<any>)
             .then(() => {
+              if (lastFailedPayloadRef.current?.itemId === saveItemId) {
+                lastFailedPayloadRef.current = null;
+              }
               recordSaveSuccess();
             })
             .catch((err: any) => {
-              setErrorMessage(err?.message || 'Failed to update field');
+              if (currentDrawerItemIdRef.current === saveItemId) {
+                const parsed = toItemMutationError(err, 'Failed to update field');
+                lastFailedPayloadRef.current = { itemId: saveItemId, payload };
+                setErrorMessage(parsed.error);
+                setErrorState(parsed);
+              }
               rollback();
             })
             .finally(() => {
-              pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
-              if (pendingSavesRef.current === 0) {
-                setIsSaving(false);
+              if (currentDrawerItemIdRef.current === saveItemId) {
+                pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
+                if (pendingSavesRef.current === 0) {
+                  setIsSaving(false);
+                }
               }
             });
         } else {
+          if (lastFailedPayloadRef.current?.itemId === saveItemId) {
+            lastFailedPayloadRef.current = null;
+          }
           recordSaveSuccess();
+          if (currentDrawerItemIdRef.current === saveItemId) {
+            pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
+            if (pendingSavesRef.current === 0) {
+              setIsSaving(false);
+            }
+          }
+        }
+      } catch (err: any) {
+        if (currentDrawerItemIdRef.current === saveItemId) {
+          const parsed = toItemMutationError(err, 'Failed to update field');
+          lastFailedPayloadRef.current = { itemId: saveItemId, payload };
+          setErrorMessage(parsed.error);
+          setErrorState(parsed);
+        }
+        rollback();
+        if (currentDrawerItemIdRef.current === saveItemId) {
           pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
           if (pendingSavesRef.current === 0) {
             setIsSaving(false);
           }
-        }
-      } catch (err: any) {
-        setErrorMessage(err?.message || 'Failed to update field');
-        rollback();
-        pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1);
-        if (pendingSavesRef.current === 0) {
-          setIsSaving(false);
         }
       }
     };
@@ -643,6 +685,7 @@ export function WorkItemInspectorDrawer({
     pendingSavesRef.current++;
     setIsSaving(true);
     setErrorMessage(null);
+    setErrorState(null);
 
     let currentExecution: Promise<any>;
     if (pendingSavesRef.current === 1) {
@@ -660,6 +703,24 @@ export function WorkItemInspectorDrawer({
     }
 
     await currentExecution;
+  };
+
+  const handleRetryWithCapacityOverride = async () => {
+    const failed = lastFailedPayloadRef.current;
+    if (isReadOnly || !onUpdateItem || !item || !failed || failed.itemId !== item.id || isSaving) {
+      return;
+    }
+    const retryPayload = {
+      ...failed.payload,
+      override_capacity: true,
+    };
+    if ('assignee' in retryPayload) {
+      setAssignee(normalizeAssignee(retryPayload.assignee) || '');
+    }
+    if (retryPayload.status) {
+      setStatus(retryPayload.status);
+    }
+    await handleFieldChange(retryPayload, failed.itemId);
   };
 
   const handleStatusChange = (newStatus: string) => {
@@ -833,20 +894,21 @@ export function WorkItemInspectorDrawer({
 
       {/* ── Main Body: Scrollable properties & triage ── */}
       <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar p-4 space-y-4">
-        {errorMessage && (
-          <div
-            data-testid="inspector-error-banner"
-            className="p-2.5 rounded bg-red-950/60 border border-red-800/60 text-xs text-red-300 flex items-center justify-between"
-          >
-            <span>{errorMessage}</span>
-            <button
-              type="button"
-              onClick={() => setErrorMessage(null)}
-              className="ml-2 text-red-400 hover:text-red-200"
-            >
-              ✕
-            </button>
-          </div>
+        {(errorMessage || errorState) && (
+          <InlineMutationErrorBanner
+            message={errorMessage}
+            errorDetails={errorState}
+            onDismiss={() => {
+              setErrorMessage(null);
+              setErrorState(null);
+              lastFailedPayloadRef.current = null;
+            }}
+            canOverrideCapacity={isWorkspaceAdmin}
+            onOverrideCapacity={handleRetryWithCapacityOverride}
+            isOverridingCapacity={isSaving}
+            testId="inspector-error-banner"
+            overrideTestId="inspector-capacity-override-btn"
+          />
         )}
 
         {/* Transition Guard Blank Field Warnings */}
