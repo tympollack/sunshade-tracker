@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { NextRequest } from 'next/server';
 import { PATCH as itemsPATCH, PUT as itemsPUT } from '@/app/api/v1/items/route';
+import { PATCH as itemByIdPATCH, PUT as itemByIdPUT } from '@/app/api/v1/items/[id]/route';
 import { PATCH as bulkPATCH } from '@/app/api/v1/items/bulk/route';
 import * as authGuard from '@/lib/auth-guard';
 import { supabaseAdmin } from '@/lib/db';
@@ -29,6 +30,7 @@ vi.mock('@/lib/db', () => ({
   supabaseAdmin: {
     from: vi.fn(),
     rpc: vi.fn(),
+    schema: vi.fn(),
   },
 }));
 
@@ -80,9 +82,11 @@ describe('TASK-TRK-DECOUPLE-COMPLETION-AND-STANDARDIZE-REFUSALS', () => {
       : projectRow;
 
     if (options?.rpcImpl) {
-      vi.mocked((supabaseAdmin as any).rpc).mockImplementation(options.rpcImpl);
+      (supabaseAdmin as any).rpc = vi.fn(options.rpcImpl);
+      (supabaseAdmin as any).schema = vi.fn(() => supabaseAdmin);
     } else {
       (supabaseAdmin as any).rpc = undefined;
+      (supabaseAdmin as any).schema = undefined;
     }
 
     vi.mocked(supabaseAdmin.from).mockImplementation((table: string) => {
@@ -477,5 +481,225 @@ describe('TASK-TRK-DECOUPLE-COMPLETION-AND-STANDARDIZE-REFUSALS', () => {
       overridable: false,
     });
     expect(json.error).toContain('"override_guard" must be a boolean');
+  });
+
+  it('scopes completion minting RPC to public schema, preserves concurrent metadata edits, and honors custom terminal statuses', async () => {
+    const publicRpcSpy = vi.fn().mockResolvedValue({
+      data: null,
+      error: { message: 'Weekly mint ceiling reached' },
+    });
+    const schemaCalls: string[] = [];
+
+    let selectCount = 0;
+    const item = makeExistingItem({
+      metadata: { pr_url: 'https://github.com/org/repo/pull/55' },
+    });
+    let persistedRow = { ...item };
+
+    (supabaseAdmin as any).rpc = vi.fn();
+    (supabaseAdmin as any).schema = vi.fn((schemaName: string) => {
+      schemaCalls.push(schemaName);
+      if (schemaName === 'public') {
+        return { rpc: publicRpcSpy };
+      }
+      return supabaseAdmin;
+    });
+
+    vi.mocked(supabaseAdmin.from).mockImplementation((table: string) => {
+      if (table === 'work_items') {
+        return {
+          select: vi.fn(() => {
+            selectCount++;
+            // Simulate concurrent metadata edit landing while mint RPC was in flight
+            const rowToReturn =
+              selectCount >= 2
+                ? {
+                    ...persistedRow,
+                    metadata: {
+                      ...persistedRow.metadata,
+                      concurrent_review_note: 'Approved by QA during mint',
+                    },
+                    updated_at: '2026-12-13T00:00:01Z',
+                  }
+                : persistedRow;
+            const chain: any = {
+              eq: vi.fn(() => chain),
+              in: vi.fn(() => chain),
+              is: vi.fn(() => chain),
+              single: vi.fn().mockResolvedValue({ data: rowToReturn, error: null }),
+              maybeSingle: vi.fn().mockResolvedValue({ data: rowToReturn, error: null }),
+              then: (resolve: any) => resolve({ data: [rowToReturn], error: null }),
+            };
+            return chain;
+          }),
+          update: vi.fn((fields: any) => {
+            persistedRow = { ...persistedRow, ...fields };
+            const chain: any = {
+              eq: vi.fn(() => chain),
+              in: vi.fn(() => chain),
+              is: vi.fn(() => chain),
+              select: vi.fn(() => ({
+                single: vi.fn().mockResolvedValue({ data: persistedRow, error: null }),
+                maybeSingle: vi.fn().mockResolvedValue({ data: persistedRow, error: null }),
+              })),
+            };
+            return chain;
+          }),
+        } as any;
+      }
+      if (table === 'projects') {
+        const customProj = {
+          id: 'proj-1',
+          settings: {
+            ...projectRow.settings,
+            statuses: [
+              ...projectRow.settings.statuses,
+              { id: 'deployed_live', label: 'Deployed Live', color: '#22c55e', order: 4, is_completed: true },
+            ],
+            transition_guards: [],
+          },
+        };
+        return {
+          select: vi.fn(() => ({
+            eq: vi.fn(() => ({
+              single: vi.fn().mockResolvedValue({ data: customProj, error: null }),
+            })),
+          })),
+        } as any;
+      }
+      return {
+        select: vi.fn(() => ({
+          eq: vi.fn().mockResolvedValue({ data: [], error: null }),
+        })),
+      } as any;
+    });
+
+    vi.mocked(authGuard.authenticate).mockResolvedValue({
+      errorResponse: null,
+      context: {
+        tenant: { id: 'tenant-1', slug: 'pym-energy' },
+        userId: 'member-1',
+        role: 'member',
+        userName: 'Bob',
+      } as any,
+    });
+
+    const res = await itemsPATCH(
+      new NextRequest('http://localhost:3000/api/v1/items', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: 'item-1', status: 'deployed_live' }),
+      })
+    );
+
+    expect(res.status).toBe(200);
+    const json = await res.json();
+    expect(json.item.status).toBe('deployed_live');
+    expect(schemaCalls).toContain('public');
+    expect(publicRpcSpy).toHaveBeenCalledWith(
+      'attest_and_mint_efficiency_yield',
+      expect.objectContaining({ p_work_item_id: 'item-1' })
+    );
+    expect((supabaseAdmin as any).rpc).not.toHaveBeenCalled();
+    expect(json.item.metadata.concurrent_review_note).toBe('Approved by QA during mint');
+    expect(json.item.metadata.mint_status).toBe('refused');
+    expect(json.warnings).toEqual([expect.objectContaining({ code: 'MINT_REFUSED' })]);
+  });
+
+  it('rejects bulk payloads on single-item /api/v1/items/[id] PATCH and PUT', async () => {
+    for (const method of ['PATCH', 'PUT'] as const) {
+      const handler = method === 'PUT' ? itemByIdPUT : itemByIdPATCH;
+      const res = await handler(
+        new NextRequest('http://localhost:3000/api/v1/items/item-A', {
+          method,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ids: ['item-B', 'item-C'], updates: { status: 'complete' } }),
+        }),
+        { params: Promise.resolve({ id: 'item-A' }) }
+      );
+      expect(res.status).toBe(400);
+      const json = await res.json();
+      expect(json).toMatchObject({
+        code: 'INVALID_SINGLE_ITEM_PAYLOAD',
+        overridable: false,
+      });
+    }
+  });
+
+  it('blocks non-admin members from modifying verification policy or lease/cooldown locks and ignores display name for lease release', async () => {
+    const futureLease = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+    const item = makeExistingItem({
+      assignee: 'RunnerDisplayName',
+      metadata: {
+        require_verification_artifact: true,
+        active_lease: true,
+        lease_holder: 'RunnerDisplayName',
+        lease_holder_id: 'real-holder-uuid',
+        lease_expires_at: futureLease,
+      },
+    });
+    setupMocks(item);
+
+    // Member spoofs display name to match lease_holder
+    vi.mocked(authGuard.authenticate).mockResolvedValue({
+      errorResponse: null,
+      context: {
+        tenant: { id: 'tenant-1', slug: 'pym-energy' },
+        userId: 'attacker-uuid',
+        role: 'member',
+        userName: 'RunnerDisplayName',
+      } as any,
+    });
+
+    // 1. Spoofed userName cannot release active lease
+    const leaseRes = await itemsPATCH(
+      new NextRequest('http://localhost:3000/api/v1/items', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: 'item-1', assignee: 'someone-else' }),
+      })
+    );
+    expect(leaseRes.status).toBe(409);
+    const leaseJson = await leaseRes.json();
+    expect(leaseJson.code).toBe('ACTIVE_LEASE_HELD');
+
+    // 2. Member cannot weaken active_lease in metadata without changing assignee
+    const clearLeaseRes = await itemsPATCH(
+      new NextRequest('http://localhost:3000/api/v1/items', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: 'item-1', metadata: { active_lease: false } }),
+      })
+    );
+    expect(clearLeaseRes.status).toBe(403);
+    const clearLeaseJson = await clearLeaseRes.json();
+    expect(clearLeaseJson.code).toBe('FORBIDDEN_POLICY_EDIT');
+
+    // 3. Member cannot disable require_verification_artifact in metadata
+    const clearVerifyRes = await itemsPATCH(
+      new NextRequest('http://localhost:3000/api/v1/items', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: 'item-1', metadata: { require_verification_artifact: false } }),
+      })
+    );
+    expect(clearVerifyRes.status).toBe(403);
+    const clearVerifyJson = await clearVerifyRes.json();
+    expect(clearVerifyJson.code).toBe('FORBIDDEN_POLICY_EDIT');
+
+    // 4. Bulk route also enforces protected policy metadata edits for non-admins
+    const bulkPolicyRes = await bulkPATCH(
+      new NextRequest('http://localhost:3000/api/v1/items/bulk', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ids: ['item-1'],
+          updates: { metadata: { lease_expires_at: null } },
+        }),
+      })
+    );
+    expect(bulkPolicyRes.status).toBe(403);
+    const bulkPolicyJson = await bulkPolicyRes.json();
+    expect(bulkPolicyJson.code).toBe('FORBIDDEN_POLICY_EDIT');
   });
 });

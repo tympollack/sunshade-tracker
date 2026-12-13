@@ -41,14 +41,13 @@ export async function executeNonBlockingCompletionSideEffects(params: {
         ...updatedItem,
         project_ledger_mode: (projectSettings as any)?.ledger_mode,
       },
-      { tenantId }
+      { tenantId, projectSettings: (projectSettings as Record<string, any>) || null }
     );
 
     const status = String(mintResult?.status || '');
     if (status === 'refused' || status === 'deferred' || status === 'failed') {
       const classified = classifyMintFailure(mintResult);
-      const nextMeta = {
-        ...(updatedItem.metadata || {}),
+      const mintFields = {
         mint_status: classified.mintStatus,
         mint_error: classified.mintError,
         mint_attempted_at: new Date().toISOString(),
@@ -57,7 +56,7 @@ export async function executeNonBlockingCompletionSideEffects(params: {
         supabaseClient,
         tenantId,
         updatedItem,
-        nextMeta
+        mintFields
       );
       warnings.push({
         code: classified.warningCode,
@@ -74,8 +73,7 @@ export async function executeNonBlockingCompletionSideEffects(params: {
     return { item: updatedItem, warnings };
   } catch (err: any) {
     const classified = classifyMintFailure(err);
-    const nextMeta = {
-      ...(updatedItem.metadata || {}),
+    const mintFields = {
       mint_status: classified.mintStatus,
       mint_error: classified.mintError,
       mint_attempted_at: new Date().toISOString(),
@@ -84,7 +82,7 @@ export async function executeNonBlockingCompletionSideEffects(params: {
       supabaseClient,
       tenantId,
       updatedItem,
-      nextMeta
+      mintFields
     );
     warnings.push({
       code: classified.warningCode,
@@ -99,32 +97,109 @@ export async function executeNonBlockingCompletionSideEffects(params: {
   }
 }
 
+async function fetchLatestItemRowForMintMerge(
+  trackerClient: any,
+  tenantId: string,
+  itemId: string
+): Promise<{ metadata?: Record<string, any>; updated_at?: string } | null> {
+  try {
+    const table = trackerClient?.from?.('work_items');
+    if (!table || typeof table.select !== 'function') return null;
+    let q: any = table.select('id, metadata, updated_at');
+    if (typeof q?.eq === 'function') q = q.eq('id', itemId);
+    if (typeof q?.eq === 'function') q = q.eq('tenant_id', tenantId);
+    const res =
+      typeof q?.maybeSingle === 'function'
+        ? await q.maybeSingle()
+        : typeof q?.single === 'function'
+        ? await q.single()
+        : await q;
+    if (res?.data && typeof res.data === 'object') {
+      return res.data;
+    }
+  } catch {
+    // Fall back to captured item metadata in legacy mocks
+  }
+  return null;
+}
+
 async function persistMintMetadataBestEffort(
   supabaseClient: any,
   tenantId: string,
   updatedItem: any,
-  nextMeta: Record<string, any>
+  mintFields: { mint_status: string; mint_error: string; mint_attempted_at: string }
 ): Promise<any> {
+  const trackerClient =
+    supabaseClient && typeof supabaseClient.schema === 'function'
+      ? supabaseClient.schema('tracker') || supabaseClient
+      : supabaseClient;
+
+  let mergedMetadata: Record<string, any> = {
+    ...(updatedItem.metadata || {}),
+    ...mintFields,
+  };
+
   try {
-    const table = supabaseClient?.from?.('work_items');
+    const table = trackerClient?.from?.('work_items');
     if (table && typeof table.update === 'function') {
-      let q: any = table.update({
-        metadata: nextMeta,
-        updated_at: new Date().toISOString(),
-      });
-      if (typeof q?.eq === 'function') {
-        q = q.eq('id', updatedItem.id);
+      const MAX_ATTEMPTS = 2;
+      for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+        const fresh = await fetchLatestItemRowForMintMerge(trackerClient, tenantId, updatedItem.id);
+        const baseMeta =
+          fresh?.metadata && typeof fresh.metadata === 'object'
+            ? fresh.metadata
+            : updatedItem.metadata && typeof updatedItem.metadata === 'object'
+            ? updatedItem.metadata
+            : {};
+        mergedMetadata = {
+          ...baseMeta,
+          ...mintFields,
+        };
+
+        let q: any = table.update({
+          metadata: mergedMetadata,
+          updated_at: new Date().toISOString(),
+        });
+        if (typeof q?.eq === 'function') q = q.eq('id', updatedItem.id);
+        if (typeof q?.eq === 'function') q = q.eq('tenant_id', tenantId);
+        if (fresh?.updated_at && typeof q?.eq === 'function') {
+          q = q.eq('updated_at', fresh.updated_at);
+        }
+        if (typeof q?.select === 'function') {
+          q = q.select('*');
+        }
+        const res =
+          typeof q?.maybeSingle === 'function'
+            ? await q.maybeSingle()
+            : typeof q?.single === 'function'
+            ? await q.single()
+            : await q;
+
+        const row = Array.isArray(res?.data) ? res.data[0] : res?.data;
+        if (row && typeof row === 'object') {
+          return {
+            ...updatedItem,
+            ...row,
+            metadata:
+              row.metadata && typeof row.metadata === 'object'
+                ? { ...row.metadata, ...mintFields }
+                : mergedMetadata,
+          };
+        }
+
+        // If optimistic updated_at guard missed because another edit landed concurrently, retry once
+        if (fresh?.updated_at && !res?.error && attempt === 0) {
+          continue;
+        }
+        break;
       }
-      if (typeof q?.eq === 'function') {
-        q = q.eq('tenant_id', tenantId);
-      }
-      await q;
     }
   } catch {
     // Non-blocking: operational completion remains persisted even if metadata annotation fails
   }
+
   return {
     ...updatedItem,
-    metadata: nextMeta,
+    metadata: mergedMetadata,
   };
 }

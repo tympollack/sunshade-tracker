@@ -1,4 +1,6 @@
 import { hasVerifiableArtifactProof } from '@/lib/services/valueLedgerService';
+import { isItemCompletedInSettings } from '@/lib/sprint-utils';
+import type { ProjectSettings } from '@/types/tracker';
 import type {
   WorkItemWithProjectMode,
   DualStreamMintResult,
@@ -34,11 +36,15 @@ const COMPLETION_STATUSES = new Set(['complete', 'completed', 'done', 'closed', 
  *    - Minted to assignee's personal wallet
  */
 export function calculateItemEfficiencyYield(
-  item: WorkItemWithProjectMode
+  item: WorkItemWithProjectMode,
+  projectSettings?: ProjectSettings | Record<string, any> | null
 ): DualStreamMintResult {
   const ledgerMode = item.project_ledger_mode || 'standard_workspace';
+  const effectiveSettings = projectSettings || (item as any)?.project_settings;
   const status = String(item.status || '').toLowerCase().trim();
-  const isCompleted = COMPLETION_STATUSES.has(status);
+  const isCompleted = effectiveSettings
+    ? isItemCompletedInSettings(item.status, effectiveSettings as ProjectSettings)
+    : COMPLETION_STATUSES.has(status);
 
   if (ledgerMode === 'personal_organizer') {
     return {
@@ -154,7 +160,7 @@ export async function attestAndMintEfficiencyYield(
   attestation?: any;
   yieldResult: DualStreamMintResult;
 }> {
-  const yieldResult = calculateItemEfficiencyYield(item);
+  const yieldResult = calculateItemEfficiencyYield(item, params?.projectSettings);
 
   if (!yieldResult.isEligibleForUpkeep && !yieldResult.isEligibleForBounty) {
     return {
@@ -191,7 +197,9 @@ export async function attestAndMintEfficiencyYield(
     },
   };
 
-  if (typeof supabaseClient?.rpc !== 'function') {
+  const publicClient = getSchemaClient(supabaseClient, 'public');
+
+  if (typeof publicClient?.rpc !== 'function') {
     return {
       status: 'skipped' as const,
       reason: 'Supabase RPC client unavailable for minting attestation.',
@@ -199,7 +207,7 @@ export async function attestAndMintEfficiencyYield(
     };
   }
 
-  const { data, error } = await supabaseClient.rpc('attest_and_mint_efficiency_yield', rpcPayload);
+  const { data, error } = await publicClient.rpc('attest_and_mint_efficiency_yield', rpcPayload);
 
   if (error) {
     throw new Error(`RPC attest_and_mint_efficiency_yield failed: ${error.message}`);
@@ -287,7 +295,7 @@ export interface EfficiencyStatementMintResult {
 
 function getSchemaClient(supabaseClient: any, schema: 'public' | 'tracker') {
   if (supabaseClient && typeof supabaseClient.schema === 'function') {
-    return supabaseClient.schema(schema);
+    return supabaseClient.schema(schema) || supabaseClient;
   }
   return supabaseClient;
 }

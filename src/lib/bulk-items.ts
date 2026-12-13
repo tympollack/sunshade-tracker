@@ -10,6 +10,7 @@ import { validateTransitionGuards } from '@/lib/automation/guardEvaluator';
 import {
   evaluateArtifactRequirementOnCompletion,
   evaluateReassignmentGuards,
+  validateProtectedPolicyMetadataEdits,
   type MutationWarning,
 } from '@/lib/service-refusal';
 import { executeNonBlockingCompletionSideEffects } from '@/lib/service-refusal-server';
@@ -1001,6 +1002,7 @@ export async function handleBulkUpdateItems(
     tenantSlug?: string;
     actorId?: string | null;
     actorName?: string | null;
+    is_caller_admin?: boolean;
     governance_bypass?: boolean;
     override_guard?: boolean;
     override_param?: string | null;
@@ -1017,6 +1019,7 @@ export async function handleBulkUpdateItems(
   warnings?: MutationWarning[];
   status?: number;
 }> {
+  const isCallerAdmin = options?.is_caller_admin !== undefined ? Boolean(options.is_caller_admin) : true;
   const isGuardOverridden = Boolean(options?.override_guard);
   const overriddenGuardsById = new Map<
     string,
@@ -1378,6 +1381,25 @@ export async function handleBulkUpdateItems(
       }
 
       if (effectiveMetadataInput !== undefined) {
+        const policyEditRefusal = validateProtectedPolicyMetadataEdits({
+          existingMetadata: item.metadata,
+          incomingMetadata: effectiveMetadataInput,
+          fullReplacement: false,
+          isCallerAdmin,
+        });
+        if (policyEditRefusal) {
+          return {
+            success: false,
+            updated_count: 0,
+            items: [],
+            code: policyEditRefusal.payload.code,
+            overridable: policyEditRefusal.payload.overridable,
+            details: policyEditRefusal.payload.details,
+            error: policyEditRefusal.payload.error,
+            status: policyEditRefusal.status,
+          };
+        }
+
         const projectSprints = await getProjectSprints(item.project_id);
         const mergedMetadata = reconcileSprintMetadata(item.metadata, effectiveMetadataInput, projectSettings, {
           governanceBypass: isGovernanceBypassed,
@@ -1971,6 +1993,25 @@ export async function handleBulkUpdateItems(
       }
 
       if (effectiveMetadataInput !== undefined) {
+        const policyEditRefusal = validateProtectedPolicyMetadataEdits({
+          existingMetadata: existing.metadata,
+          incomingMetadata: effectiveMetadataInput,
+          fullReplacement: false,
+          isCallerAdmin,
+        });
+        if (policyEditRefusal) {
+          return {
+            success: false,
+            updated_count: 0,
+            items: [],
+            code: policyEditRefusal.payload.code,
+            overridable: policyEditRefusal.payload.overridable,
+            details: policyEditRefusal.payload.details,
+            error: policyEditRefusal.payload.error,
+            status: policyEditRefusal.status,
+          };
+        }
+
         const projectSprints = await getProjectSprints(existing.project_id);
         const mergedMetadata = reconcileSprintMetadata(existing.metadata, effectiveMetadataInput, projectSettings, {
           governanceBypass: isGovernanceBypassed,

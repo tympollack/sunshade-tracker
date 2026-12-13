@@ -1716,9 +1716,9 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       prevOrder?: number,
       nextOrder?: number,
       options?: { override_guard?: boolean; override_capacity?: boolean }
-    ) => {
+    ): Promise<boolean> => {
       const item = items.find((i) => i.id === itemId);
-      if (!item) return;
+      if (!item) return false;
 
       const effectiveSettings = getItemProjectSettings(item);
       const hasAdminOverride = Boolean(options?.override_guard || options?.override_capacity);
@@ -1750,7 +1750,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
               retry: () =>
                 executeStatusChange(itemId, newStatus, prevOrder, nextOrder, {
                   override_guard: true,
-                }),
+                }).then(() => undefined),
             });
             setGuardRejectedItemIds((prev) => {
               const next = new Set(prev);
@@ -1772,7 +1772,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
               effectiveSettings?.statuses || projectSettings.statuses
             );
           }
-          return;
+          return false;
         }
       }
 
@@ -1838,11 +1838,11 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
                 retry: () =>
                   executeStatusChange(itemId, newStatus, prevOrder, nextOrder, {
                     override_guard: true,
-                  }),
+                  }).then(() => undefined),
               });
             }
           }
-          return;
+          return false;
         }
         const data = await res.json().catch(() => null);
         if (data?.item) {
@@ -1878,6 +1878,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
             }
           }
         }
+        return true;
       } catch (err) {
         setItems((prev) =>
           prev
@@ -1889,6 +1890,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
             .sort((a, b) => a.order_index - b.order_index)
         );
         setMutationErrorToast(toItemMutationError(err, 'Network error updating status'));
+        return false;
       }
     },
     [
@@ -3859,15 +3861,18 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   };
 
   // Cascade handlers
-  const handleExecuteCascadeCompletion = async () => {
-    if (!cascadeCompletionState) return;
-    const { parentItem, unfinishedChildren, targetStatus, prevOrder, nextOrder } = cascadeCompletionState;
-
-    setCascadeCompletionState(null);
-    executeStatusChange(parentItem.id, targetStatus, prevOrder, nextOrder);
-
+  const executeCascadeChildStatusUpdate = async (
+    unfinishedChildren: WorkItem[],
+    targetStatus: string,
+    options?: { override_guard?: boolean; parentCompleted?: boolean }
+  ) => {
+    if (unfinishedChildren.length === 0) return;
     const childIds = unfinishedChildren.map((c) => c.id);
     const childIdSet = new Set(childIds);
+    const previousStatuses = new Map(unfinishedChildren.map((c) => [c.id, c.status]));
+    const expectedSnapshots = Object.fromEntries(
+      unfinishedChildren.map((c) => [c.id, captureCapacityRetrySnapshot(c)])
+    );
 
     setItems((prev) =>
       prev.map((it) => (childIdSet.has(it.id) ? { ...it, status: targetStatus } : it))
@@ -3879,16 +3884,94 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         body: JSON.stringify({
           ids: childIds,
           updates: { status: targetStatus },
+          ...(options?.override_guard ? { override_guard: true } : {}),
         }),
       });
       if (!res.ok) {
-        throw new Error('Bulk cascade update rejected');
+        const parsedErr = await parseItemMutationError(res, 'Failed to update child items');
+        setItems((prev) =>
+          prev.map((it) =>
+            previousStatuses.has(it.id) ? { ...it, status: previousStatuses.get(it.id)! } : it
+          )
+        );
+        const contextualError = options?.parentCompleted
+          ? {
+              ...parsedErr,
+              error: `Parent completed, but ${childIds.length} child item${childIds.length === 1 ? ' was' : 's were'} not updated: ${parsedErr.error}`,
+            }
+          : parsedErr;
+
+        if (contextualError.code === 'GUARD_REJECTED' && !(contextualError.overridable === true && isWorkspaceAdmin)) {
+          const msg = formatGuardRejectionMessage(
+            targetStatus,
+            contextualError.errors || contextualError.error,
+            projectSettings.statuses
+          );
+          setGuardToast({
+            message: options?.parentCompleted
+              ? `Parent completed, but child items were blocked: ${msg}`
+              : msg,
+            errors: Array.isArray(contextualError.errors) ? contextualError.errors : undefined,
+          });
+          setGuardRejectedItemIds(new Set(childIds));
+          setTimeout(() => {
+            setGuardRejectedItemIds(new Set());
+          }, 3000);
+        } else {
+          setMutationErrorToast(contextualError);
+          if (contextualError.overridable === true && isWorkspaceAdmin) {
+            setPendingCapacityRetry({
+              itemId: childIds[0],
+              itemIds: childIds,
+              kind: 'bulk_status',
+              expectedSnapshot: expectedSnapshots[childIds[0]],
+              expectedSnapshots,
+              retry: () =>
+                executeCascadeChildStatusUpdate(unfinishedChildren, targetStatus, {
+                  override_guard: true,
+                  parentCompleted: options?.parentCompleted,
+                }),
+            });
+          }
+        }
+        return;
       }
+
+      const data = await res.json().catch(() => null);
+      if (Array.isArray(data?.items)) {
+        const byId = new Map(data.items.map((it: WorkItem) => [it.id, it]));
+        setItems((prev) => prev.map((it) => (byId.has(it.id) ? { ...it, ...byId.get(it.id)! } : it)));
+      }
+      const warnings = parseMutationWarnings(data);
+      if (warnings.length > 0) {
+        setMutationWarningToast(warnings);
+      }
+      childIds.forEach(invalidateCapacityRetryForItem);
       setBulkToast(`Completed parent and cascaded to ${childIds.length} subtask${childIds.length === 1 ? '' : 's'}.`);
       setTimeout(() => setBulkToast(null), 3000);
-    } catch {
-      fetchData();
+    } catch (err) {
+      setItems((prev) =>
+        prev.map((it) =>
+          previousStatuses.has(it.id) ? { ...it, status: previousStatuses.get(it.id)! } : it
+        )
+      );
+      setMutationErrorToast(toItemMutationError(err, 'Network error cascading status to child items'));
     }
+  };
+
+  const handleExecuteCascadeCompletion = async () => {
+    if (!cascadeCompletionState) return;
+    const { parentItem, unfinishedChildren, targetStatus, prevOrder, nextOrder } = cascadeCompletionState;
+
+    setCascadeCompletionState(null);
+    const parentSucceeded = await executeStatusChange(parentItem.id, targetStatus, prevOrder, nextOrder);
+    if (!parentSucceeded) {
+      return;
+    }
+
+    await executeCascadeChildStatusUpdate(unfinishedChildren, targetStatus, {
+      parentCompleted: true,
+    });
   };
 
   const handleExecuteKeepParentOnly = async () => {

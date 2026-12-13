@@ -27,6 +27,7 @@ import {
   evaluateArtifactRequirementOnCompletion,
   evaluateReassignmentGuards,
   resolveGuardOverrideParams,
+  validateProtectedPolicyMetadataEdits,
 } from '@/lib/service-refusal';
 import { executeNonBlockingCompletionSideEffects } from '@/lib/service-refusal-server';
 
@@ -1194,6 +1195,7 @@ export async function PATCH(req: NextRequest) {
         tenantSlug: authCtx.tenant.slug,
         actorId: authCtx.userId || null,
         actorName: authCtx.userName || (authCtx.userId ? 'User' : 'API'),
+        is_caller_admin: isCallerAdmin,
         governance_bypass: isCallerAdmin && requestedBulkGovernanceBypass,
         override_guard: isCallerAdmin && overrideRes.requestedOverride,
         override_param: overrideRes.overrideParamUsed,
@@ -1428,6 +1430,18 @@ export async function PATCH(req: NextRequest) {
     if (effectiveMetadataInput !== undefined) {
       if (typeof effectiveMetadataInput !== 'object' || effectiveMetadataInput === null || Array.isArray(effectiveMetadataInput)) {
         return NextResponse.json({ error: '"metadata" must be an object' }, { status: 400 });
+      }
+
+      const policyEditRefusal = validateProtectedPolicyMetadataEdits({
+        existingMetadata: existingItem.metadata,
+        incomingMetadata: effectiveMetadataInput,
+        fullReplacement: metadata !== undefined,
+        isCallerAdmin,
+      });
+      if (policyEditRefusal) {
+        return NextResponse.json(policyEditRefusal.payload, {
+          status: policyEditRefusal.status,
+        });
       }
 
       if (isProjectReassignment) {

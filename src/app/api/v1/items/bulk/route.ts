@@ -106,6 +106,7 @@ export async function POST(req: NextRequest) {
           tenantSlug: authCtx.tenant.slug,
           actorId: authCtx.userId || null,
           actorName: authCtx.userName || (authCtx.userId ? 'User' : 'Bulk API'),
+          is_caller_admin: isCallerAdmin,
           governance_bypass: governanceBypass,
           ...(guardOverride ? { override_guard: true, override_param: overrideRes.overrideParamUsed } : {}),
         });
@@ -247,6 +248,7 @@ export async function PATCH(req: NextRequest) {
       tenantSlug: authCtx.tenant.slug,
       actorId: authCtx.userId || null,
       actorName: authCtx.userName || (authCtx.userId ? 'User' : 'Bulk API'),
+      is_caller_admin: isCallerAdmin,
       governance_bypass: governanceBypass,
       ...(guardOverride ? { override_guard: true, override_param: overrideRes.overrideParamUsed } : {}),
     });

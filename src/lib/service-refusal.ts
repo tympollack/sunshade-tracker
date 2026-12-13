@@ -136,11 +136,12 @@ export function evaluateReassignmentGuards(
 
   if (hasExplicitLease || isLeaseTimedActive) {
     const leaseHolder = meta.lease_holder ?? meta.lease?.holder ?? existingItem.assignee ?? null;
+    const leaseHolderId = meta.lease_holder_id ?? meta.lease?.holder_id ?? null;
     const isSameHolder =
       leaseHolder &&
       (nextAssignee === leaseHolder ||
-        (context?.actorName && leaseHolder === context.actorName) ||
-        (context?.actorId && leaseHolder === context.actorId));
+        (context?.actorId &&
+          (leaseHolder === context.actorId || leaseHolderId === context.actorId)));
 
     if (leaseHolder && !isSameHolder) {
       return {
@@ -181,6 +182,98 @@ export function evaluateReassignmentGuards(
   return null;
 }
 
+const PROTECTED_VERIFICATION_POLICY_KEYS = ['require_verification_artifact'] as const;
+const PROTECTED_LOCK_POLICY_KEYS = [
+  'active_lease',
+  'lease_holder',
+  'lease_holder_id',
+  'lease_expires_at',
+  'lease',
+  'cooldown_until',
+  'reassignment_cooldown_until',
+] as const;
+
+function stableMetaEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === undefined && b === undefined) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') {
+    return false;
+  }
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+/**
+ * Prevents non-admin workspace members from altering or removing verification policy
+ * or reassignment lease/cooldown lock fields in item metadata.
+ */
+export function validateProtectedPolicyMetadataEdits(params: {
+  existingMetadata: Record<string, any> | null | undefined;
+  incomingMetadata: Record<string, any> | null | undefined;
+  fullReplacement: boolean;
+  isCallerAdmin: boolean;
+}): ServiceRefusalResult | null {
+  const { existingMetadata, incomingMetadata, fullReplacement, isCallerAdmin } = params;
+  if (isCallerAdmin || !incomingMetadata || typeof incomingMetadata !== 'object') {
+    return null;
+  }
+
+  const existing = existingMetadata && typeof existingMetadata === 'object' ? existingMetadata : {};
+
+  for (const key of PROTECTED_VERIFICATION_POLICY_KEYS) {
+    if (key in incomingMetadata) {
+      if (!stableMetaEqual(incomingMetadata[key], existing[key])) {
+        return {
+          status: 403,
+          payload: buildServiceRefusal({
+            code: 'FORBIDDEN_POLICY_EDIT',
+            error: `Forbidden: Only workspace admins and owners can modify "${key}" verification policy.`,
+            overridable: false,
+            details: { protected_key: key },
+          }),
+        };
+      }
+    } else if (fullReplacement && existing[key] !== undefined) {
+      return {
+        status: 403,
+        payload: buildServiceRefusal({
+          code: 'FORBIDDEN_POLICY_EDIT',
+          error: `Forbidden: Only workspace admins and owners can remove "${key}" verification policy.`,
+          overridable: false,
+          details: { protected_key: key },
+        }),
+      };
+    }
+  }
+
+  for (const key of PROTECTED_LOCK_POLICY_KEYS) {
+    if (key in incomingMetadata) {
+      if (!stableMetaEqual(incomingMetadata[key], existing[key])) {
+        return {
+          status: 403,
+          payload: buildServiceRefusal({
+            code: 'FORBIDDEN_POLICY_EDIT',
+            error: `Forbidden: Only workspace admins and owners can modify reassignment lock field "${key}".`,
+            overridable: false,
+            details: { protected_key: key },
+          }),
+        };
+      }
+    } else if (fullReplacement && existing[key] !== undefined) {
+      return {
+        status: 403,
+        payload: buildServiceRefusal({
+          code: 'FORBIDDEN_POLICY_EDIT',
+          error: `Forbidden: Only workspace admins and owners can clear reassignment lock field "${key}".`,
+          overridable: false,
+          details: { protected_key: key },
+        }),
+      };
+    }
+  }
+
+  return null;
+}
+
 /**
  * Checks whether an item explicitly requiring a verification artifact on completion
  * has verifiable proof attached before transitioning into a completed status.
@@ -200,8 +293,11 @@ export function evaluateArtifactRequirementOnCompletion(
     return null;
   }
 
-  const meta = candidateItem?.metadata && typeof candidateItem.metadata === 'object' ? candidateItem.metadata : {};
-  if (meta.require_verification_artifact !== true) {
+  const existingMeta =
+    existingItem?.metadata && typeof existingItem.metadata === 'object' ? existingItem.metadata : {};
+  const meta =
+    candidateItem?.metadata && typeof candidateItem.metadata === 'object' ? candidateItem.metadata : {};
+  if (existingMeta.require_verification_artifact !== true && meta.require_verification_artifact !== true) {
     return null;
   }
 

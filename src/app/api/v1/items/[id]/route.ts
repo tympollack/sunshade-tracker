@@ -2,6 +2,53 @@ import { NextRequest, NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/lib/db';
 import { authenticate } from '@/lib/auth-guard';
 import { PATCH as patchItemsRoute, PUT as putItemsRoute } from '@/app/api/v1/items/route';
+import { buildServiceRefusal } from '@/lib/service-refusal';
+
+async function forwardSingleItemMutation(
+  req: NextRequest,
+  context: { params: Promise<{ id: string }> },
+  method: 'PATCH' | 'PUT'
+) {
+  const resolvedParams = await context.params;
+  const itemId = resolvedParams?.id;
+
+  let body: any = {};
+  try {
+    body = await req.json();
+  } catch {}
+
+  if (
+    Array.isArray(body) ||
+    !body ||
+    typeof body !== 'object' ||
+    Array.isArray(body.ids) ||
+    Array.isArray(body.items) ||
+    body.ids !== undefined ||
+    body.items !== undefined
+  ) {
+    return NextResponse.json(
+      buildServiceRefusal({
+        code: 'INVALID_SINGLE_ITEM_PAYLOAD',
+        error: 'Single-item endpoint does not accept bulk payloads ("ids", "items", or arrays).',
+        overridable: false,
+      }),
+      { status: 400 }
+    );
+  }
+
+  const normalizedBody = {
+    ...body,
+    ...(itemId ? { id: itemId } : {}),
+  };
+
+  const forwardReq = new NextRequest(req.url, {
+    method,
+    headers: req.headers,
+    body: JSON.stringify(normalizedBody),
+  });
+
+  return method === 'PUT' ? putItemsRoute(forwardReq) : patchItemsRoute(forwardReq);
+}
 
 export async function GET(
   req: NextRequest,
@@ -54,48 +101,12 @@ export async function PATCH(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  const resolvedParams = await context.params;
-  const itemId = resolvedParams?.id;
-
-  let body: any = {};
-  try {
-    body = await req.json();
-  } catch {}
-
-  if (itemId) {
-    body.id = itemId;
-  }
-
-  const forwardReq = new NextRequest(req.url, {
-    method: 'PATCH',
-    headers: req.headers,
-    body: JSON.stringify(body),
-  });
-
-  return patchItemsRoute(forwardReq);
+  return forwardSingleItemMutation(req, context, 'PATCH');
 }
 
 export async function PUT(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  const resolvedParams = await context.params;
-  const itemId = resolvedParams?.id;
-
-  let body: any = {};
-  try {
-    body = await req.json();
-  } catch {}
-
-  if (itemId) {
-    body.id = itemId;
-  }
-
-  const forwardReq = new NextRequest(req.url, {
-    method: 'PUT',
-    headers: req.headers,
-    body: JSON.stringify(body),
-  });
-
-  return putItemsRoute(forwardReq);
+  return forwardSingleItemMutation(req, context, 'PUT');
 }
