@@ -19,7 +19,10 @@ export interface UseWorkItemFormProps {
   isHydrated?: boolean;
   isAllProjects?: boolean;
   projects?: Array<{ id: string; slug: string; name: string; settings?: ProjectSettings }>;
-  onSave: (id: string, updates: Partial<WorkItem> & { override_capacity?: boolean }) => Promise<void> | void;
+  onSave: (
+    id: string,
+    updates: Partial<WorkItem> & { override_guard?: boolean; override_capacity?: boolean }
+  ) => Promise<void> | void;
   onClose: () => void;
   availableSprintDefs?: SprintDefinition[];
 }
@@ -59,7 +62,9 @@ export function useWorkItemForm({
   const [isSaving, setIsSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saveErrorDetails, setSaveErrorDetails] = useState<ParsedItemMutationError | null>(null);
-  const lastFailedUpdatesRef = useRef<(Partial<WorkItem> & { override_capacity?: boolean }) | null>(null);
+  const lastFailedUpdatesRef = useRef<
+    (Partial<WorkItem> & { override_guard?: boolean; override_capacity?: boolean }) | null
+  >(null);
   const lastFailedDraftFingerprintRef = useRef<string | null>(null);
 
   const currentDraftFingerprint = useMemo(
@@ -451,7 +456,7 @@ export function useWorkItemForm({
         finalDescription = description.trim() || fullItem?.description || null;
       }
 
-      const updates: Partial<WorkItem> & { override_capacity?: boolean } = {
+      const updates: Partial<WorkItem> & { override_guard?: boolean; override_capacity?: boolean } = {
         title: title.trim(),
         description: finalDescription,
         status,
@@ -483,7 +488,7 @@ export function useWorkItemForm({
     }
   };
 
-  const handleRetryWithCapacityOverride = async () => {
+  const handleRetryWithGuardOverride = async () => {
     if (
       isLocked ||
       !item ||
@@ -500,7 +505,7 @@ export function useWorkItemForm({
     try {
       await onSave(item.id, {
         ...lastFailedUpdatesRef.current,
-        override_capacity: true,
+        override_guard: true,
       });
       lastFailedUpdatesRef.current = null;
       lastFailedDraftFingerprintRef.current = null;
@@ -716,7 +721,8 @@ export function useWorkItemForm({
       lastFailedUpdatesRef.current = null;
       lastFailedDraftFingerprintRef.current = null;
     },
-    handleRetryWithCapacityOverride,
+    handleRetryWithGuardOverride,
+    handleRetryWithCapacityOverride: handleRetryWithGuardOverride,
     effectiveProjectSettings,
     allowedParentTypes,
     eligibleParents,

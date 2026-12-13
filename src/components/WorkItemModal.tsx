@@ -26,7 +26,10 @@ export interface WorkItemModalProps {
   item: WorkItem | null;
   isOpen: boolean;
   onClose: () => void;
-  onSave: (id: string, updates: Partial<WorkItem> & { override_capacity?: boolean }) => Promise<void> | void;
+  onSave: (
+    id: string,
+    updates: Partial<WorkItem> & { override_guard?: boolean; override_capacity?: boolean }
+  ) => Promise<void> | void;
   onDelete: (id: string) => Promise<boolean | void> | boolean | void;
   projectSettings: ProjectSettings;
   allItems: WorkItem[];
@@ -287,8 +290,8 @@ export function WorkItemModal(props: WorkItemModalProps) {
               saveError={form.saveError}
               saveErrorDetails={form.saveErrorDetails}
               onDismissSaveError={form.dismissSaveError}
-              onOverrideCapacity={form.handleRetryWithCapacityOverride}
-              isOverridingCapacity={form.isSaving}
+              onOverrideGuard={form.handleRetryWithGuardOverride}
+              isOverridingGuard={form.isSaving}
               modalPrUrl={prUrl}
               modalCommitHash={commitHash}
               modalRepo={repo}

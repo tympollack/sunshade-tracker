@@ -211,9 +211,11 @@ describe('FEAT-TRK-ADMIN-CAPACITY-OVERRIDE: UI Admin Capacity Override Flow', ()
 
   const capErr = new ItemMutationError({
     status: 422,
-    code: 'WEEKLY_CAPACITY_EXCEEDED',
-    error: 'Exceeds 20-hour weekly sovereign capacity',
+    code: 'ACTIVE_LEASE_HELD',
+    error: 'Item is currently leased by another runner.',
+    overridable: true,
     details: {
+      lease_holder: 'runner-a',
       weeklyTokensCap: 1200000,
       weeklyHoursCap: 20,
       currentWeeklyTokens: 1200000,
@@ -234,7 +236,7 @@ describe('FEAT-TRK-ADMIN-CAPACITY-OVERRIDE: UI Admin Capacity Override Flow', ()
     );
   });
 
-  it('WorkItemModal renders "Assign Anyway (Admin Override)" for admins and retries with override_capacity: true', async () => {
+  it('WorkItemModal renders "Override & Apply (Admin)" for admins and retries with override_guard: true', async () => {
     const onSave = vi
       .fn()
       .mockRejectedValueOnce(capErr)
@@ -268,7 +270,7 @@ describe('FEAT-TRK-ADMIN-CAPACITY-OVERRIDE: UI Admin Capacity Override Flow', ()
     });
 
     const overrideBtn = screen.getByTestId('modal-capacity-override-btn');
-    expect(overrideBtn).toHaveTextContent('Assign Anyway (Admin Override)');
+    expect(overrideBtn).toHaveTextContent('Override & Apply (Admin)');
 
     await act(async () => {
       fireEvent.click(overrideBtn);
@@ -279,7 +281,7 @@ describe('FEAT-TRK-ADMIN-CAPACITY-OVERRIDE: UI Admin Capacity Override Flow', ()
       'item-cap-2',
       expect.objectContaining({
         assignee: 'tympollack',
-        override_capacity: true,
+        override_guard: true,
       })
     );
     expect(onClose).toHaveBeenCalledTimes(1);
@@ -343,7 +345,7 @@ describe('FEAT-TRK-ADMIN-CAPACITY-OVERRIDE: UI Admin Capacity Override Flow', ()
     });
 
     const overrideBtn = screen.getByTestId('inspector-capacity-override-btn');
-    expect(overrideBtn).toHaveTextContent('Assign Anyway (Admin Override)');
+    expect(overrideBtn).toHaveTextContent('Override & Apply (Admin)');
 
     await act(async () => {
       fireEvent.click(overrideBtn);
@@ -354,7 +356,7 @@ describe('FEAT-TRK-ADMIN-CAPACITY-OVERRIDE: UI Admin Capacity Override Flow', ()
       'item-cap-2',
       expect.objectContaining({
         assignee: 'tympollack',
-        override_capacity: true,
+        override_guard: true,
       })
     );
     expect((screen.getByLabelText('Assignee') as HTMLSelectElement).value).toBe('tympollack');
@@ -383,18 +385,19 @@ describe('FEAT-TRK-ADMIN-CAPACITY-OVERRIDE: UI Admin Capacity Override Flow', ()
     expect(screen.queryByTestId('inspector-capacity-override-btn')).toBeNull();
   });
 
-  it('MutationErrorToast shows admin override action only when canOverrideCapacity is true', () => {
+  it('MutationErrorToast shows admin override action only when overridable and canOverrideGuard are true', () => {
     const onOverride = vi.fn();
     const { rerender } = render(
       <MutationErrorToast
         error={{
           status: 422,
-          code: 'WEEKLY_CAPACITY_EXCEEDED',
-          error: 'Exceeds capacity',
+          code: 'GUARD_REJECTED',
+          error: 'Missing Pull Request URL',
+          overridable: true,
         }}
         onDismiss={vi.fn()}
-        canOverrideCapacity={false}
-        onOverrideCapacity={onOverride}
+        canOverrideGuard={false}
+        onOverrideGuard={onOverride}
       />
     );
 
@@ -404,19 +407,79 @@ describe('FEAT-TRK-ADMIN-CAPACITY-OVERRIDE: UI Admin Capacity Override Flow', ()
       <MutationErrorToast
         error={{
           status: 422,
-          code: 'WEEKLY_CAPACITY_EXCEEDED',
-          error: 'Exceeds capacity',
+          code: 'GUARD_REJECTED',
+          error: 'Missing Pull Request URL',
+          overridable: true,
         }}
         onDismiss={vi.fn()}
-        canOverrideCapacity={true}
-        onOverrideCapacity={onOverride}
+        canOverrideGuard={true}
+        onOverrideGuard={onOverride}
       />
     );
 
     const btn = screen.getByTestId('toast-capacity-override-btn');
-    expect(btn).toHaveTextContent('Assign Anyway (Admin Override)');
+    expect(btn).toHaveTextContent('Override & Apply (Admin)');
     fireEvent.click(btn);
     expect(onOverride).toHaveBeenCalledTimes(1);
+  });
+
+  it('WorkItemInspectorDrawer rolls back status on completion refusal and retries with override_guard: true', async () => {
+    const statusSettings: ProjectSettings = {
+      ...sampleSettings,
+      statuses: [
+        ...sampleSettings.statuses,
+        { id: 'complete', label: 'Complete', color: '#22c55e', order: 3, is_completed: true },
+      ],
+    };
+    const guardErr = new ItemMutationError({
+      status: 422,
+      code: 'MISSING_VERIFICATION_ARTIFACT',
+      error: 'Completion requires a verifiable artifact proof.',
+      overridable: true,
+    });
+    const onUpdateItem = vi
+      .fn()
+      .mockRejectedValueOnce(guardErr)
+      .mockResolvedValueOnce(undefined);
+
+    render(
+      <WorkItemInspectorDrawer
+        item={baseItem}
+        isOpen={true}
+        onClose={vi.fn()}
+        onUpdateItem={onUpdateItem}
+        availableStatuses={statusSettings.statuses}
+        projectSettings={statusSettings}
+        isWorkspaceAdmin={true}
+        tenantSlug="pym-energy"
+      />
+    );
+
+    const statusSelect = screen.getByLabelText('Status') as HTMLSelectElement;
+    await act(async () => {
+      fireEvent.change(statusSelect, { target: { value: 'complete' } });
+    });
+
+    // Optimistic status rolled back to not_started; banner + Override & Apply shown
+    expect(statusSelect.value).toBe('not_started');
+    expect(screen.getByTestId('inspector-error-banner')).toHaveTextContent(
+      'Completion requires a verifiable artifact proof.'
+    );
+    const overrideBtn = screen.getByTestId('inspector-capacity-override-btn');
+    expect(overrideBtn).toHaveTextContent('Override & Apply (Admin)');
+
+    await act(async () => {
+      fireEvent.click(overrideBtn);
+    });
+
+    expect(onUpdateItem).toHaveBeenLastCalledWith(
+      'item-cap-2',
+      expect.objectContaining({
+        status: 'complete',
+        override_guard: true,
+      })
+    );
+    expect(statusSelect.value).toBe('complete');
   });
 
   it('WorkItemInspectorDrawer ignores late capacity rejection after switching to another item', async () => {
