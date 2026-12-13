@@ -160,31 +160,15 @@ describe('FEAT-TRK-ADMIN-CAPACITY-OVERRIDE: PATCH /api/v1/items capacity overrid
     expect(json.error).toContain('"override_capacity" must be a boolean');
   });
 
-  it('enforces WEEKLY_CAPACITY_EXCEEDED (422) when override_capacity is omitted or false', async () => {
+  it('allows general item assignment and in_progress transition without WEEKLY_CAPACITY_EXCEEDED block', async () => {
     vi.mocked(authGuard.authenticate).mockResolvedValue({
       errorResponse: null,
       context: {
         tenant: { id: 'tenant-1', slug: 'pym-energy' },
-        userId: 'admin-1',
-        role: 'admin',
-        userName: 'Workspace Admin',
+        userId: 'member-1',
+        role: 'member',
+        userName: 'Regular Member',
       } as any,
-    });
-
-    vi.mocked(assertRunnerWeeklyCapacity).mockResolvedValue({
-      allowed: false,
-      weeklyTokensCap: 1200000,
-      weeklyHoursCap: 20,
-      currentWeeklyTokens: 1080000,
-      currentWeeklyHours: 18,
-      candidateBountyTokens: 240000,
-      candidateBountyHours: 4,
-      projectedTokens: 1320000,
-      projectedHours: 22,
-      remainingTokens: 0,
-      remainingHours: 0,
-      tokensExceeded: 120000,
-      reason: 'Exceeds 20-hour weekly sovereign capacity',
     });
 
     const req = new NextRequest('http://localhost:3000/api/v1/items', {
@@ -193,21 +177,19 @@ describe('FEAT-TRK-ADMIN-CAPACITY-OVERRIDE: PATCH /api/v1/items capacity overrid
       body: JSON.stringify({
         id: 'item-1',
         assignee: 'tympollack',
-        override_capacity: false,
+        status: 'in_progress',
       }),
     });
 
     const res = await itemsPATCH(req);
-    expect(res.status).toBe(422);
+    expect(res.status).toBe(200);
     const json = await res.json();
-    expect(json.code).toBe('WEEKLY_CAPACITY_EXCEEDED');
-    expect(json.details.weeklyTokensCap).toBe(1200000);
-    expect(assertRunnerWeeklyCapacity).toHaveBeenCalledWith(
-      expect.objectContaining({ adminOverride: false })
-    );
+    expect(json.success).toBe(true);
+    expect(json.item.assignee).toBe('tympollack');
+    expect(assertRunnerWeeklyCapacity).not.toHaveBeenCalled();
   });
 
-  it('allows workspace admin with override_capacity: true, persists assignee, and logs capacity override audit metadata', async () => {
+  it('allows workspace admin passing legacy override_capacity: true and persists assignee', async () => {
     vi.mocked(authGuard.authenticate).mockResolvedValue({
       errorResponse: null,
       context: {
@@ -216,21 +198,6 @@ describe('FEAT-TRK-ADMIN-CAPACITY-OVERRIDE: PATCH /api/v1/items capacity overrid
         role: 'owner',
         userName: 'Tymz',
       } as any,
-    });
-
-    vi.mocked(assertRunnerWeeklyCapacity).mockResolvedValue({
-      allowed: true,
-      weeklyTokensCap: 1200000,
-      weeklyHoursCap: 20,
-      currentWeeklyTokens: 1080000,
-      currentWeeklyHours: 18,
-      candidateBountyTokens: 240000,
-      candidateBountyHours: 4,
-      projectedTokens: 1320000,
-      projectedHours: 22,
-      remainingTokens: 0,
-      remainingHours: 0,
-      tokensExceeded: 120000,
     });
 
     const req = new NextRequest('http://localhost:3000/api/v1/items', {
@@ -248,23 +215,13 @@ describe('FEAT-TRK-ADMIN-CAPACITY-OVERRIDE: PATCH /api/v1/items capacity overrid
     const json = await res.json();
     expect(json.success).toBe(true);
     expect(json.item.assignee).toBe('tympollack');
-
-    expect(assertRunnerWeeklyCapacity).toHaveBeenCalledWith(
-      expect.objectContaining({ adminOverride: true })
-    );
+    expect(assertRunnerWeeklyCapacity).not.toHaveBeenCalled();
 
     expect(recordAuditLog).toHaveBeenCalledWith(
       expect.objectContaining({
         action: 'update',
         changed_fields: expect.objectContaining({
           assignee: { before: null, after: 'tympollack' },
-          capacity_override: expect.objectContaining({
-            before: null,
-            after: expect.objectContaining({
-              capacity_overridden_by: 'Tymz',
-              tokens_exceeded: 120000,
-            }),
-          }),
         }),
       })
     );

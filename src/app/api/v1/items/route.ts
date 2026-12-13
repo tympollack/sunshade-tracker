@@ -1656,61 +1656,8 @@ export async function PATCH(req: NextRequest) {
       }
     }
 
-    // Capacity Guardrail: Enforce 20-hr weekly sovereign capacity cap on task claims
-    const effectiveAssignee = updateFields.assignee !== undefined ? updateFields.assignee : existingItem.assignee;
-    const isClaimTransition =
-      effectiveAssignee &&
-      ((updateFields.status === 'in_progress' && existingItem.status !== 'in_progress') ||
-        (updateFields.assignee && updateFields.assignee !== existingItem.assignee));
-
-    let capacityOverrideAudit: {
-      capacity_overridden_by: string;
-      capacity_overridden_at: string;
-      tokens_exceeded: number;
-      projected_tokens: number;
-      weekly_tokens_cap: number;
-    } | null = null;
-
-    if (isClaimTransition) {
-      const { assertRunnerWeeklyCapacity } = await import('@/lib/bounties/flexLedgerService');
-      const candidateItem = {
-        ...existingItem,
-        ...updateFields,
-        metadata: resolvedMetadata !== undefined ? resolvedMetadata : (existingItem.metadata || {}),
-      };
-
-      const adminOverride = isCallerAdmin && requestedCapacityOverride;
-
-      const capacityResult = await assertRunnerWeeklyCapacity({
-        supabaseClient: supabaseAdmin,
-        tenantId: authCtx.tenant.id,
-        assignee: effectiveAssignee,
-        candidateItem,
-        projectSettings: effectiveProjectSettings,
-        adminOverride,
-      });
-
-      if (!capacityResult.allowed) {
-        return NextResponse.json(
-          {
-            error: capacityResult.reason,
-            code: 'WEEKLY_CAPACITY_EXCEEDED',
-            details: capacityResult,
-          },
-          { status: 422 }
-        );
-      }
-
-      if (adminOverride && capacityResult.tokensExceeded > 0) {
-        capacityOverrideAudit = {
-          capacity_overridden_by: authCtx.userName || authCtx.userId || 'API Client',
-          capacity_overridden_at: new Date().toISOString(),
-          tokens_exceeded: capacityResult.tokensExceeded,
-          projected_tokens: capacityResult.projectedTokens,
-          weekly_tokens_cap: capacityResult.weeklyTokensCap,
-        };
-      }
-    }
+    // Weekly assignment cap retired (STORY-TRK-SERVICE-REFUSAL-RESILIENCE):
+    // general item assignment and in_progress transitions are no longer blocked by WEEKLY_CAPACITY_EXCEEDED.
 
     let { data: updated, error } = await supabaseAdmin
       .from('work_items')
@@ -1948,12 +1895,6 @@ export async function PATCH(req: NextRequest) {
 
     // Record audit diff if fields changed
     const diff = computeChangedFields(existingItem, updated);
-    if (capacityOverrideAudit) {
-      diff.capacity_override = {
-        before: null,
-        after: capacityOverrideAudit,
-      };
-    }
     if (Object.keys(diff).length > 0) {
       await recordAuditLog({
         tenant_id: authCtx.tenant.id,
