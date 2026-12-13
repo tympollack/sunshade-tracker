@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { authenticate } from '@/lib/auth-guard';
 import { handleBulkUpdateItems } from '@/lib/bulk-items';
+import { buildServiceRefusal, resolveGuardOverrideParams } from '@/lib/service-refusal';
 
 async function processBulkUpdate(req: NextRequest) {
   const auth = await authenticate(req);
@@ -36,14 +37,41 @@ async function processBulkUpdate(req: NextRequest) {
       authCtx.role === 'admin' ||
       (!authCtx.userId && authCtx.role === null);
 
+    const overrideRes = resolveGuardOverrideParams(payload, req.headers);
+    if (!overrideRes.valid) {
+      return NextResponse.json(
+        buildServiceRefusal({
+          code: 'INVALID_OVERRIDE_FLAG',
+          error: overrideRes.validationError || 'Invalid override flag',
+          overridable: false,
+        }),
+        { status: 400 }
+      );
+    }
+    if (overrideRes.requestedOverride && !isCallerAdmin) {
+      return NextResponse.json(
+        buildServiceRefusal({
+          code: 'FORBIDDEN_OVERRIDE',
+          error: 'Forbidden: Only workspace admins and owners can override guards',
+          overridable: false,
+        }),
+        { status: 403 }
+      );
+    }
+
     if (requestedGovernanceBypass && !isCallerAdmin) {
       return NextResponse.json(
-        { error: 'Forbidden: Only workspace admins and owners can bypass sprint governance' },
+        buildServiceRefusal({
+          code: 'FORBIDDEN_OVERRIDE',
+          error: 'Forbidden: Only workspace admins and owners can bypass sprint governance',
+          overridable: false,
+        }),
         { status: 403 }
       );
     }
 
     const governanceBypass = isCallerAdmin && requestedGovernanceBypass;
+    const guardOverride = isCallerAdmin && overrideRes.requestedOverride;
 
     const effectivePayload =
       governanceBypass && typeof payload === 'object' && !Array.isArray(payload)
@@ -69,16 +97,27 @@ async function processBulkUpdate(req: NextRequest) {
       actorId: authCtx.userId || null,
       actorName: authCtx.userName || (authCtx.userId ? 'User' : 'Bulk API'),
       governance_bypass: governanceBypass,
+      ...(guardOverride ? { override_guard: true, override_param: overrideRes.overrideParamUsed } : {}),
     });
 
     if (!res.success) {
-      return NextResponse.json({ error: res.error }, { status: res.status || 400 });
+      return NextResponse.json(
+        buildServiceRefusal({
+          code: res.code || 'BULK_UPDATE_REJECTED',
+          error: res.error || 'Bulk update rejected',
+          overridable: Boolean(res.overridable),
+          ...(res.details ? { details: res.details } : {}),
+          ...(res.errors ? { errors: res.errors } : {}),
+        }),
+        { status: res.status || 400 }
+      );
     }
 
     return NextResponse.json({
       success: true,
       updated_count: res.updated_count,
       items: res.items,
+      ...(res.warnings?.length ? { warnings: res.warnings } : {}),
     });
   } catch (err: any) {
     const isSyntaxError = err instanceof SyntaxError || err.name === 'SyntaxError';

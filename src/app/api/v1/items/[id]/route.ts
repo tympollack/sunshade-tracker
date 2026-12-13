@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/lib/db';
 import { authenticate } from '@/lib/auth-guard';
-import { PATCH as patchItemsRoute } from '@/app/api/v1/items/route';
+import { PATCH as patchItemsRoute, PUT as putItemsRoute } from '@/app/api/v1/items/route';
 
 export async function GET(
   req: NextRequest,
@@ -73,4 +73,29 @@ export async function PATCH(
   });
 
   return patchItemsRoute(forwardReq);
+}
+
+export async function PUT(
+  req: NextRequest,
+  context: { params: Promise<{ id: string }> }
+) {
+  const resolvedParams = await context.params;
+  const itemId = resolvedParams?.id;
+
+  let body: any = {};
+  try {
+    body = await req.json();
+  } catch {}
+
+  if (itemId) {
+    body.id = itemId;
+  }
+
+  const forwardReq = new NextRequest(req.url, {
+    method: 'PUT',
+    headers: req.headers,
+    body: JSON.stringify(body),
+  });
+
+  return putItemsRoute(forwardReq);
 }

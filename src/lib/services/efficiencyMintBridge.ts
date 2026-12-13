@@ -147,7 +147,13 @@ export async function attestAndMintEfficiencyYield(
   supabaseClient: any,
   item: WorkItemWithProjectMode,
   params?: Partial<AttestMintParams>
-) {
+): Promise<{
+  status: string;
+  reason?: string;
+  error?: string;
+  attestation?: any;
+  yieldResult: DualStreamMintResult;
+}> {
   const yieldResult = calculateItemEfficiencyYield(item);
 
   if (!yieldResult.isEligibleForUpkeep && !yieldResult.isEligibleForBounty) {
@@ -185,6 +191,14 @@ export async function attestAndMintEfficiencyYield(
     },
   };
 
+  if (typeof supabaseClient?.rpc !== 'function') {
+    return {
+      status: 'skipped' as const,
+      reason: 'Supabase RPC client unavailable for minting attestation.',
+      yieldResult,
+    };
+  }
+
   const { data, error } = await supabaseClient.rpc('attest_and_mint_efficiency_yield', rpcPayload);
 
   if (error) {
@@ -194,6 +208,8 @@ export async function attestAndMintEfficiencyYield(
   return {
     status: data?.status || 'attested',
     attestation: data?.attestation,
+    ...(data?.reason ? { reason: data.reason } : {}),
+    ...(data?.error ? { error: data.error } : {}),
     yieldResult,
   };
 }

@@ -7,6 +7,12 @@ import { deriveProjectPrefix, generateSequentialRefsForBatch } from '@/lib/ref-g
 import { isItemImmutableDueToCompletedSprint } from '@/lib/sprint-utils';
 import { validateEstimateImmutability } from '@/lib/services/sprintGuardrailService';
 import { validateTransitionGuards } from '@/lib/automation/guardEvaluator';
+import {
+  evaluateArtifactRequirementOnCompletion,
+  evaluateReassignmentGuards,
+  type MutationWarning,
+} from '@/lib/service-refusal';
+import { executeNonBlockingCompletionSideEffects } from '@/lib/service-refusal-server';
 
 
 export const MAX_BULK_ITEMS = 100;
@@ -991,16 +997,133 @@ async function dispatchBulkNotifications(
 export async function handleBulkUpdateItems(
   tenantId: string,
   payload: BulkUpdatePayload,
-  options?: { tenantSlug?: string; actorId?: string | null; actorName?: string | null; governance_bypass?: boolean }
+  options?: {
+    tenantSlug?: string;
+    actorId?: string | null;
+    actorName?: string | null;
+    governance_bypass?: boolean;
+    override_guard?: boolean;
+    override_param?: string | null;
+  }
 ): Promise<{
   success: boolean;
   updated_count: number;
   items: WorkItem[];
   error?: string;
   code?: string;
+  overridable?: boolean;
+  details?: Record<string, unknown>;
   errors?: string[];
+  warnings?: MutationWarning[];
   status?: number;
 }> {
+  const isGuardOverridden = Boolean(options?.override_guard);
+  const overriddenGuardsById = new Map<
+    string,
+    Array<{ code: string; reason: string; details?: Record<string, unknown> }>
+  >();
+
+  const recordOverriddenGuard = (
+    itemId: string,
+    entry: { code: string; reason: string; details?: Record<string, unknown> }
+  ) => {
+    const existing = overriddenGuardsById.get(itemId) || [];
+    existing.push(entry);
+    overriddenGuardsById.set(itemId, existing);
+  };
+
+  const applyGuardOverrideMetadata = (
+    itemId: string,
+    baseMeta: Record<string, any> | null | undefined,
+    patchFields: Record<string, any>
+  ) => {
+    const guards = overriddenGuardsById.get(itemId);
+    if (!guards || guards.length === 0) return;
+    const prevMeta =
+      patchFields.metadata !== undefined
+        ? patchFields.metadata
+        : (baseMeta && typeof baseMeta === 'object' ? baseMeta : {});
+    const prevOverrides = Array.isArray(prevMeta.guard_overrides) ? prevMeta.guard_overrides : [];
+    const auditRecord = {
+      overridden_by: options?.actorName || options?.actorId || 'System',
+      overridden_at: new Date().toISOString(),
+      override_parameter: options?.override_param || 'override_guard',
+      overridden_guards: guards,
+    };
+    patchFields.metadata = {
+      ...prevMeta,
+      last_guard_override: {
+        overridden_by: auditRecord.overridden_by,
+        overridden_at: auditRecord.overridden_at,
+        override_parameter: auditRecord.override_parameter,
+        overridden_guards: guards.map((g) => g.code),
+      },
+      guard_overrides: [...prevOverrides, auditRecord],
+    };
+  };
+
+  async function finalizeUpdatedItems(
+    updatedList: WorkItem[],
+    getBefore: (id: string) => any
+  ): Promise<{ items: WorkItem[]; warnings: MutationWarning[] }> {
+    const allWarnings: MutationWarning[] = [];
+    const sideEffectResults = await Promise.all(
+      updatedList.map(async (updated) => {
+        const before = getBefore(updated.id);
+        const settings = updated.project_id ? await getProjectSettings(updated.project_id) : undefined;
+        return await executeNonBlockingCompletionSideEffects({
+          supabaseClient: supabaseAdmin,
+          tenantId,
+          priorItem: before,
+          updatedItem: updated,
+          projectSettings: settings,
+        });
+      })
+    );
+
+    const finalItems = sideEffectResults.map((res) => {
+      if (res.warnings.length > 0) {
+        allWarnings.push(...res.warnings);
+      }
+      return res.item as WorkItem;
+    });
+
+    const auditEntries = finalItems
+      .map((updated) => {
+        const before = getBefore(updated.id);
+        const diff = computeChangedFields(before, updated);
+        const guards = overriddenGuardsById.get(updated.id);
+        if (isGuardOverridden && (guards?.length || options?.override_guard)) {
+          diff.guard_override = {
+            before: null,
+            after: {
+              overridden_by: options?.actorName || options?.actorId || 'System',
+              overridden_at: new Date().toISOString(),
+              override_parameter: options?.override_param || 'override_guard',
+              overridden_guards: guards || [],
+            },
+          };
+        }
+        return {
+          tenant_id: tenantId,
+          project_id: updated.project_id,
+          item_id: updated.id,
+          actor_id: options?.actorId || null,
+          actor_name: options?.actorName || 'System',
+          action: 'update' as const,
+          changed_fields: diff,
+        };
+      })
+      .filter((entry) => Object.keys(entry.changed_fields).length > 0);
+
+    if (auditEntries.length > 0) {
+      await recordBulkAuditLogs(auditEntries).catch(() => {});
+    }
+
+    await dispatchBulkNotifications(tenantId, finalItems, getBefore, options);
+
+    return { items: finalItems, warnings: allWarnings };
+  }
   // Shared project settings cache
   const projectSettingsCache = new Map<string, ProjectSettings>();
   async function getProjectSettings(projectId: string): Promise<ProjectSettings> {
@@ -1120,6 +1243,9 @@ export async function handleBulkUpdateItems(
           success: false,
           updated_count: 0,
           items: [],
+          code: 'SPRINT_LOCKED',
+          overridable: false,
+          details: { item_id: item.id, sprint: item.metadata?.sprint ?? null },
           error: `Item "${item.title || item.id}" was completed in closed sprint "${item.metadata?.sprint}" and is immutable.`,
           status: 403,
         };
@@ -1350,28 +1476,97 @@ export async function handleBulkUpdateItems(
         }
       }
 
-      if (updates.status !== undefined && updates.status !== item.status) {
-        const guardResult = validateTransitionGuards(item, updates.status, projectSettings, {
-          ...itemUpdate,
-          metadata: {
-            ...(item.metadata || {}),
-            ...(itemUpdate.metadata || {}),
-            ...(updates.metadata && typeof updates.metadata === 'object' ? updates.metadata : {}),
-          },
+      if (updates.assignee !== undefined && updates.assignee !== item.assignee) {
+        const reassignRefusal = evaluateReassignmentGuards(item, updates.assignee, {
+          actorId: options?.actorId,
+          actorName: options?.actorName,
         });
-        if (!guardResult.allowed) {
-          return {
-            success: false,
-            updated_count: 0,
-            items: [],
-            error: guardResult.errors.join('; '),
-            code: 'GUARD_REJECTED',
-            errors: guardResult.errors,
-            status: 422,
-          };
+        if (reassignRefusal) {
+          if (isGuardOverridden && reassignRefusal.payload.overridable) {
+            recordOverriddenGuard(item.id, {
+              code: reassignRefusal.payload.code,
+              reason: reassignRefusal.payload.error,
+              details: reassignRefusal.payload.details,
+            });
+          } else {
+            return {
+              success: false,
+              updated_count: 0,
+              items: [],
+              code: reassignRefusal.payload.code,
+              overridable: reassignRefusal.payload.overridable,
+              details: reassignRefusal.payload.details,
+              error: reassignRefusal.payload.error,
+              status: reassignRefusal.status,
+            };
+          }
         }
       }
 
+      if (updates.status !== undefined && updates.status !== item.status) {
+        const candidateMetadata = {
+          ...(item.metadata || {}),
+          ...(itemUpdate.metadata || {}),
+          ...(updates.metadata && typeof updates.metadata === 'object' ? updates.metadata : {}),
+        };
+        const guardResult = validateTransitionGuards(item, updates.status, projectSettings, {
+          ...itemUpdate,
+          metadata: candidateMetadata,
+        });
+        if (!guardResult.allowed) {
+          if (isGuardOverridden) {
+            recordOverriddenGuard(item.id, {
+              code: 'GUARD_REJECTED',
+              reason: guardResult.errors.join('; '),
+              details: { target_status: updates.status, violations: guardResult.errors },
+            });
+          } else {
+            return {
+              success: false,
+              updated_count: 0,
+              items: [],
+              error: guardResult.errors.join('; '),
+              code: 'GUARD_REJECTED',
+              overridable: true,
+              details: {
+                target_status: updates.status,
+                violations: guardResult.errors,
+              },
+              errors: guardResult.errors,
+              status: 422,
+            };
+          }
+        }
+
+        const artifactRefusal = evaluateArtifactRequirementOnCompletion(
+          item,
+          { ...item, ...itemUpdate, metadata: candidateMetadata },
+          updates.status,
+          projectSettings
+        );
+        if (artifactRefusal) {
+          if (isGuardOverridden) {
+            recordOverriddenGuard(item.id, {
+              code: artifactRefusal.payload.code,
+              reason: artifactRefusal.payload.error,
+              details: artifactRefusal.payload.details,
+            });
+          } else {
+            return {
+              success: false,
+              updated_count: 0,
+              items: [],
+              code: artifactRefusal.payload.code,
+              overridable: artifactRefusal.payload.overridable,
+              details: artifactRefusal.payload.details,
+              error: artifactRefusal.payload.error,
+              status: artifactRefusal.status,
+            };
+          }
+        }
+      }
+
+      applyGuardOverrideMetadata(item.id, item.metadata, itemUpdate);
       plannedUpdates.push({ id: item.id, fields: itemUpdate });
     }
 
@@ -1421,40 +1616,16 @@ export async function handleBulkUpdateItems(
         return { success: false, updated_count: 0, items: [], error: updErr.message, status: 400 };
       }
       const updatedList = (updatedRows || []) as WorkItem[];
-
-      // Record audit logs for uniform bulk updates
-      const auditEntries = updatedList
-        .map((updated) => {
-          const before = existingItems.find((e: any) => e.id === updated.id);
-          const diff = computeChangedFields(before, updated);
-          return {
-            tenant_id: tenantId,
-            project_id: updated.project_id,
-            item_id: updated.id,
-            actor_id: options?.actorId || null,
-            actor_name: options?.actorName || 'System',
-            action: 'update' as const,
-            changed_fields: diff,
-          };
-        })
-        .filter((entry) => Object.keys(entry.changed_fields).length > 0);
-
-      if (auditEntries.length > 0) {
-        await recordBulkAuditLogs(auditEntries).catch(() => {});
-      }
-
-      // Dispatch notifications for uniform updates
-      await dispatchBulkNotifications(
-        tenantId,
+      const finalized = await finalizeUpdatedItems(
         updatedList,
-        (id) => existingItems.find((e: any) => e.id === id),
-        options
+        (id) => existingItems.find((e: any) => e.id === id)
       );
 
       return {
         success: true,
-        updated_count: updatedList.length,
-        items: updatedList,
+        updated_count: finalized.items.length,
+        items: finalized.items,
+        ...(finalized.warnings.length > 0 ? { warnings: finalized.warnings } : {}),
       };
     }
 
@@ -1544,39 +1715,16 @@ export async function handleBulkUpdateItems(
       };
     }
 
-    // Record audit logs for updated items
-    const auditEntries = updatedItems
-      .map((updated) => {
-        const before = existingItems.find((e: any) => e.id === updated.id);
-        const diff = computeChangedFields(before, updated);
-        return {
-          tenant_id: tenantId,
-          project_id: updated.project_id,
-          item_id: updated.id,
-          actor_id: options?.actorId || null,
-          actor_name: options?.actorName || 'System',
-          action: 'update' as const,
-          changed_fields: diff,
-        };
-      })
-      .filter((entry) => Object.keys(entry.changed_fields).length > 0);
-
-    if (auditEntries.length > 0) {
-      await recordBulkAuditLogs(auditEntries).catch(() => {});
-    }
-
-    // Dispatch notifications for updated items
-    await dispatchBulkNotifications(
-      tenantId,
+    const finalized = await finalizeUpdatedItems(
       updatedItems,
-      (id) => existingItems.find((e: any) => e.id === id),
-      options
+      (id) => existingItems.find((e: any) => e.id === id)
     );
 
     return {
       success: true,
-      updated_count: updatedItems.length,
-      items: updatedItems,
+      updated_count: finalized.items.length,
+      items: finalized.items,
+      ...(finalized.warnings.length > 0 ? { warnings: finalized.warnings } : {}),
     };
   }
 
@@ -1921,28 +2069,97 @@ export async function handleBulkUpdateItems(
         }
       }
 
-      if (it.status !== undefined && it.status !== existing.status) {
-        const guardResult = validateTransitionGuards(existing, it.status, projectSettings, {
-          ...patchFields,
-          metadata: {
-            ...(existing.metadata || {}),
-            ...(patchFields.metadata || {}),
-            ...(it.metadata && typeof it.metadata === 'object' ? it.metadata : {}),
-          },
+      if (it.assignee !== undefined && it.assignee !== existing.assignee) {
+        const reassignRefusal = evaluateReassignmentGuards(existing, it.assignee, {
+          actorId: options?.actorId,
+          actorName: options?.actorName,
         });
-        if (!guardResult.allowed) {
-          return {
-            success: false,
-            updated_count: 0,
-            items: [],
-            error: guardResult.errors.join('; '),
-            code: 'GUARD_REJECTED',
-            errors: guardResult.errors,
-            status: 422,
-          };
+        if (reassignRefusal) {
+          if (isGuardOverridden && reassignRefusal.payload.overridable) {
+            recordOverriddenGuard(existing.id, {
+              code: reassignRefusal.payload.code,
+              reason: reassignRefusal.payload.error,
+              details: reassignRefusal.payload.details,
+            });
+          } else {
+            return {
+              success: false,
+              updated_count: 0,
+              items: [],
+              code: reassignRefusal.payload.code,
+              overridable: reassignRefusal.payload.overridable,
+              details: reassignRefusal.payload.details,
+              error: reassignRefusal.payload.error,
+              status: reassignRefusal.status,
+            };
+          }
         }
       }
 
+      if (it.status !== undefined && it.status !== existing.status) {
+        const candidateMetadata = {
+          ...(existing.metadata || {}),
+          ...(patchFields.metadata || {}),
+          ...(it.metadata && typeof it.metadata === 'object' ? it.metadata : {}),
+        };
+        const guardResult = validateTransitionGuards(existing, it.status, projectSettings, {
+          ...patchFields,
+          metadata: candidateMetadata,
+        });
+        if (!guardResult.allowed) {
+          if (isGuardOverridden) {
+            recordOverriddenGuard(existing.id, {
+              code: 'GUARD_REJECTED',
+              reason: guardResult.errors.join('; '),
+              details: { target_status: it.status, violations: guardResult.errors },
+            });
+          } else {
+            return {
+              success: false,
+              updated_count: 0,
+              items: [],
+              error: guardResult.errors.join('; '),
+              code: 'GUARD_REJECTED',
+              overridable: true,
+              details: {
+                target_status: it.status,
+                violations: guardResult.errors,
+              },
+              errors: guardResult.errors,
+              status: 422,
+            };
+          }
+        }
+
+        const artifactRefusal = evaluateArtifactRequirementOnCompletion(
+          existing,
+          { ...existing, ...patchFields, metadata: candidateMetadata },
+          it.status,
+          projectSettings
+        );
+        if (artifactRefusal) {
+          if (isGuardOverridden) {
+            recordOverriddenGuard(existing.id, {
+              code: artifactRefusal.payload.code,
+              reason: artifactRefusal.payload.error,
+              details: artifactRefusal.payload.details,
+            });
+          } else {
+            return {
+              success: false,
+              updated_count: 0,
+              items: [],
+              code: artifactRefusal.payload.code,
+              overridable: artifactRefusal.payload.overridable,
+              details: artifactRefusal.payload.details,
+              error: artifactRefusal.payload.error,
+              status: artifactRefusal.status,
+            };
+          }
+        }
+      }
+
+      applyGuardOverrideMetadata(existing.id, existing.metadata, patchFields);
       plannedUpdates.push({ id: it.id, fields: patchFields });
     }
 
@@ -2032,39 +2249,16 @@ export async function handleBulkUpdateItems(
       };
     }
 
-    // Record audit logs for updated items
-    const auditEntries = updatedItems
-      .map((updated) => {
-        const before = existingMap.get(updated.id);
-        const diff = computeChangedFields(before, updated);
-        return {
-          tenant_id: tenantId,
-          project_id: updated.project_id,
-          item_id: updated.id,
-          actor_id: options?.actorId || null,
-          actor_name: options?.actorName || 'System',
-          action: 'update' as const,
-          changed_fields: diff,
-        };
-      })
-      .filter((entry) => Object.keys(entry.changed_fields).length > 0);
-
-    if (auditEntries.length > 0) {
-      await recordBulkAuditLogs(auditEntries).catch(() => {});
-    }
-
-    // Dispatch notifications for updated items
-    await dispatchBulkNotifications(
-      tenantId,
+    const finalized = await finalizeUpdatedItems(
       updatedItems,
-      (id) => existingMap.get(id),
-      options
+      (id) => existingMap.get(id)
     );
 
     return {
       success: true,
-      updated_count: updatedItems.length,
-      items: updatedItems,
+      updated_count: finalized.items.length,
+      items: finalized.items,
+      ...(finalized.warnings.length > 0 ? { warnings: finalized.warnings } : {}),
     };
   }
 
