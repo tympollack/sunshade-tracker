@@ -75,9 +75,11 @@ import {
 } from '@/lib/sprint-move-plan';
 import { validateTransitionGuards, formatGuardRejectionMessage } from '@/lib/automation/guardEvaluator';
 import { GuardRejectionToast } from '@/components/board/TransitionGuardFeedback';
-import { MutationErrorToast } from '@/components/board/MutationErrorFeedback';
+import { MutationErrorToast, MutationWarningToast } from '@/components/board/MutationErrorFeedback';
 import {
+  MutationWarning,
   parseItemMutationError,
+  parseMutationWarnings,
   toItemMutationError,
 } from '@/lib/item-mutation-error';
 import {
@@ -398,6 +400,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   const [isBulkApplying, setIsBulkApplying] = useState(false);
   const [bulkToast, setBulkToast] = useState<string | null>(null);
   const [guardToast, setGuardToast] = useState<{ message: string; errors?: string[] } | null>(null);
+  const [mutationWarningToast, setMutationWarningToast] = useState<MutationWarning[] | null>(null);
   const {
     mutationErrorToast,
     setMutationErrorToast,
@@ -1712,21 +1715,65 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       newStatus: string,
       prevOrder?: number,
       nextOrder?: number,
-      options?: { override_capacity?: boolean }
-    ) => {
+      options?: { override_guard?: boolean; override_capacity?: boolean }
+    ): Promise<boolean> => {
       const item = items.find((i) => i.id === itemId);
-      if (!item) return;
+      if (!item) return false;
 
       const effectiveSettings = getItemProjectSettings(item);
-      const guardResult = validateTransitionGuards(item, newStatus, effectiveSettings);
-      if (!guardResult.allowed) {
-        triggerGuardRejection(
-          itemId,
-          newStatus,
-          guardResult.errors,
-          effectiveSettings?.statuses || projectSettings.statuses
-        );
-        return;
+      const hasAdminOverride = Boolean(options?.override_guard || options?.override_capacity);
+      if (!hasAdminOverride) {
+        const guardResult = validateTransitionGuards(item, newStatus, effectiveSettings);
+        if (!guardResult.allowed) {
+          if (isWorkspaceAdmin) {
+            const expectedSnapshot = captureCapacityRetrySnapshot(item);
+            setMutationErrorToast({
+              status: 422,
+              code: 'GUARD_REJECTED',
+              error: formatGuardRejectionMessage(
+                newStatus,
+                guardResult.errors,
+                effectiveSettings?.statuses || projectSettings.statuses
+              ),
+              overridable: true,
+              errors: guardResult.errors,
+              violations: guardResult.errors,
+              details: {
+                target_status: newStatus,
+                violations: guardResult.errors,
+              },
+            });
+            setPendingCapacityRetry({
+              itemId,
+              kind: 'status',
+              expectedSnapshot,
+              retry: () =>
+                executeStatusChange(itemId, newStatus, prevOrder, nextOrder, {
+                  override_guard: true,
+                }).then(() => undefined),
+            });
+            setGuardRejectedItemIds((prev) => {
+              const next = new Set(prev);
+              next.add(itemId);
+              return next;
+            });
+            setTimeout(() => {
+              setGuardRejectedItemIds((prev) => {
+                const next = new Set(prev);
+                next.delete(itemId);
+                return next;
+              });
+            }, 3000);
+          } else {
+            triggerGuardRejection(
+              itemId,
+              newStatus,
+              guardResult.errors,
+              effectiveSettings?.statuses || projectSettings.statuses
+            );
+          }
+          return false;
+        }
       }
 
       let newOrder = item.order_index;
@@ -1737,6 +1784,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       const expectedSnapshot = captureCapacityRetrySnapshot(item);
       setMutationErrorToast(null);
       setPendingCapacityRetry(null);
+      setMutationWarningToast(null);
       setItems((prev) =>
         prev
           .map((it) =>
@@ -1753,7 +1801,11 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
             status: newStatus,
             prev_order: prevOrder,
             next_order: nextOrder,
-            ...(options?.override_capacity ? { override_capacity: true } : {}),
+            ...(options?.override_guard
+              ? { override_guard: true }
+              : options?.override_capacity
+              ? { override_capacity: true }
+              : {}),
           }),
         });
         if (!res.ok) {
@@ -1769,7 +1821,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
               .sort((a, b) => a.order_index - b.order_index)
           );
 
-          if (parsedErr.code === 'GUARD_REJECTED') {
+          if (parsedErr.code === 'GUARD_REJECTED' && !(parsedErr.overridable === true && isWorkspaceAdmin)) {
             triggerGuardRejection(
               itemId,
               newStatus,
@@ -1778,19 +1830,31 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
             );
           } else {
             setMutationErrorToast(parsedErr);
-            if (parsedErr.code === 'WEEKLY_CAPACITY_EXCEEDED' && isWorkspaceAdmin) {
+            if (parsedErr.overridable === true && isWorkspaceAdmin) {
               setPendingCapacityRetry({
                 itemId,
                 kind: 'status',
                 expectedSnapshot,
                 retry: () =>
                   executeStatusChange(itemId, newStatus, prevOrder, nextOrder, {
-                    override_capacity: true,
-                  }),
+                    override_guard: true,
+                  }).then(() => undefined),
               });
             }
           }
-          return;
+          return false;
+        }
+        const data = await res.json().catch(() => null);
+        if (data?.item) {
+          setItems((prev) =>
+            prev
+              .map((it) => (it.id === itemId ? { ...it, ...data.item } : it))
+              .sort((a, b) => a.order_index - b.order_index)
+          );
+        }
+        const warnings = parseMutationWarnings(data);
+        if (warnings.length > 0) {
+          setMutationWarningToast(warnings);
         }
         invalidateCapacityRetryForItem(itemId);
 
@@ -1814,6 +1878,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
             }
           }
         }
+        return true;
       } catch (err) {
         setItems((prev) =>
           prev
@@ -1825,6 +1890,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
             .sort((a, b) => a.order_index - b.order_index)
         );
         setMutationErrorToast(toItemMutationError(err, 'Network error updating status'));
+        return false;
       }
     },
     [
@@ -2146,7 +2212,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   const handleTreeUpdateAssignee = async (
     itemId: string,
     newAssignee: string | null,
-    options?: { override_capacity?: boolean }
+    options?: { override_guard?: boolean; override_capacity?: boolean }
   ) => {
     await executeWorkspaceAssigneeMutation({
       itemId,
@@ -2164,6 +2230,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       },
       setMutationErrorToast,
       setPendingCapacityRetry,
+      onWarnings: (warnings) => setMutationWarningToast(warnings),
       tenantSlug,
       currentProjectId,
     });
@@ -2402,7 +2469,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
 
   const handleSaveModalItem = async (
     itemId: string,
-    updates: Partial<WorkItem> & { override_capacity?: boolean }
+    updates: Partial<WorkItem> & { override_guard?: boolean; override_capacity?: boolean }
   ) => {
     await saveModalItem({
       itemId,
@@ -2416,6 +2483,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       setItems,
       setEditingItem,
       setBulkToast,
+      onWarnings: (warnings) => setMutationWarningToast(warnings),
       fetchData,
       apiFetch,
     });
@@ -2551,7 +2619,11 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
 
   const handleUpdateField = async (
     id: string,
-    updates: Partial<WorkItem> & { metadata?: Record<string, any>; override_capacity?: boolean }
+    updates: Partial<WorkItem> & {
+      metadata?: Record<string, any>;
+      override_guard?: boolean;
+      override_capacity?: boolean;
+    }
   ) => {
     await executeWorkspaceFieldMutation({
       id,
@@ -2563,6 +2635,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       defaultStatuses: projectSettings.statuses,
       triggerGuardRejection,
       invalidateCapacityRetryForItem,
+      onWarnings: (warnings) => setMutationWarningToast(warnings),
       fetchData,
       tenantSlug,
       currentProjectId,
@@ -3078,8 +3151,11 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     }
   };
 
-  const handleBulkSetStatus = async (targetStatus: string) => {
-    const selectedList = items.filter((it) => selectedItemIds.has(it.id));
+  const handleBulkSetStatus = async (
+    targetStatus: string,
+    options?: { override_guard?: boolean }
+  ) => {
+    const selectedList = itemsRef.current.filter((it) => selectedItemIds.has(it.id));
     const mutableItems = selectedList.filter(
       (it) => !isItemImmutableDueToCompletedSprint(it, projectSettings, availableSprintDefs)
     );
@@ -3093,7 +3169,14 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
 
     const mutableIds = mutableItems.map((it) => it.id);
     const idSet = new Set(mutableIds);
+    const previousStatuses = new Map(mutableItems.map((it) => [it.id, it.status]));
+    const expectedSnapshots = Object.fromEntries(
+      mutableItems.map((it) => [it.id, captureCapacityRetrySnapshot(it)])
+    );
 
+    setMutationErrorToast(null);
+    setPendingCapacityRetry(null);
+    setMutationWarningToast(null);
     setItems((prev) =>
       prev.map((it) => (idSet.has(it.id) ? { ...it, status: targetStatus } : it))
     );
@@ -3105,46 +3188,75 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         body: JSON.stringify({
           ids: mutableIds,
           updates: { status: targetStatus },
+          ...(options?.override_guard ? { override_guard: true } : {}),
         }),
       });
       if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        if (err.code === 'GUARD_REJECTED') {
+        const parsedErr = await parseItemMutationError(res, 'Failed to update status');
+        setItems((prev) =>
+          prev.map((it) =>
+            previousStatuses.has(it.id) ? { ...it, status: previousStatuses.get(it.id)! } : it
+          )
+        );
+        if (parsedErr.code === 'GUARD_REJECTED' && !(parsedErr.overridable === true && isWorkspaceAdmin)) {
           const msg = formatGuardRejectionMessage(
             targetStatus,
-            err.errors || err.error,
+            parsedErr.errors || parsedErr.error,
             projectSettings.statuses
           );
           setGuardToast({
             message: msg,
-            errors: Array.isArray(err.errors) ? err.errors : undefined,
+            errors: Array.isArray(parsedErr.errors) ? parsedErr.errors : undefined,
           });
           setGuardRejectedItemIds(new Set(mutableIds));
           setTimeout(() => {
             setGuardRejectedItemIds(new Set());
           }, 3000);
         } else {
-          setBulkToast(`Failed to update status: ${err.error || 'Server rejected update'}`);
-          setTimeout(() => setBulkToast(null), 4000);
+          setMutationErrorToast(parsedErr);
+          if (parsedErr.overridable === true && isWorkspaceAdmin) {
+            setPendingCapacityRetry({
+              itemId: mutableIds[0],
+              itemIds: mutableIds,
+              kind: 'bulk_status',
+              expectedSnapshot: expectedSnapshots[mutableIds[0]],
+              expectedSnapshots,
+              retry: () => handleBulkSetStatus(targetStatus, { override_guard: true }),
+            });
+          }
         }
-        fetchData();
       } else {
+        const data = await res.json().catch(() => null);
+        if (Array.isArray(data?.items)) {
+          const byId = new Map(data.items.map((it: WorkItem) => [it.id, it]));
+          setItems((prev) => prev.map((it) => (byId.has(it.id) ? { ...it, ...byId.get(it.id)! } : it)));
+        }
+        const warnings = parseMutationWarnings(data);
+        if (warnings.length > 0) {
+          setMutationWarningToast(warnings);
+        }
         mutableIds.forEach(invalidateCapacityRetryForItem);
         setBulkToast(`Updated status for ${mutableIds.length} items.`);
         setTimeout(() => setBulkToast(null), 3000);
         setSelectedItemIds(new Set());
       }
     } catch (err: any) {
-      setBulkToast(`Network error: ${err?.message || 'Failed to communicate with server'}`);
-      setTimeout(() => setBulkToast(null), 4000);
-      fetchData();
+      setItems((prev) =>
+        prev.map((it) =>
+          previousStatuses.has(it.id) ? { ...it, status: previousStatuses.get(it.id)! } : it
+        )
+      );
+      setMutationErrorToast(toItemMutationError(err, 'Network error updating status'));
     } finally {
       setIsBulkApplying(false);
     }
   };
 
-  const handleBulkAssign = async (assignee: string | null) => {
-    const selectedList = items.filter((it) => selectedItemIds.has(it.id));
+  const handleBulkAssign = async (
+    assignee: string | null,
+    options?: { override_guard?: boolean }
+  ) => {
+    const selectedList = itemsRef.current.filter((it) => selectedItemIds.has(it.id));
     const mutableItems = selectedList.filter(
       (it) => !isItemImmutableDueToCompletedSprint(it, projectSettings, availableSprintDefs)
     );
@@ -3159,9 +3271,13 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     const mutableIds = mutableItems.map((it) => it.id);
     const idSet = new Set(mutableIds);
     const previousAssignees = new Map(mutableItems.map((it) => [it.id, it.assignee ?? null]));
+    const expectedSnapshots = Object.fromEntries(
+      mutableItems.map((it) => [it.id, captureCapacityRetrySnapshot(it)])
+    );
 
     setMutationErrorToast(null);
     setPendingCapacityRetry(null);
+    setMutationWarningToast(null);
     setItems((prev) =>
       prev.map((it) => (idSet.has(it.id) ? { ...it, assignee: assignee || null } : it))
     );
@@ -3173,6 +3289,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         body: JSON.stringify({
           ids: mutableIds,
           updates: { assignee: assignee || null },
+          ...(options?.override_guard ? { override_guard: true } : {}),
         }),
       });
       if (!res.ok) {
@@ -3183,7 +3300,26 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
           )
         );
         setMutationErrorToast(parsedErr);
+        if (parsedErr.overridable === true && isWorkspaceAdmin) {
+          setPendingCapacityRetry({
+            itemId: mutableIds[0],
+            itemIds: mutableIds,
+            kind: 'bulk_assign',
+            expectedSnapshot: expectedSnapshots[mutableIds[0]],
+            expectedSnapshots,
+            retry: () => handleBulkAssign(assignee, { override_guard: true }),
+          });
+        }
       } else {
+        const data = await res.json().catch(() => null);
+        if (Array.isArray(data?.items)) {
+          const byId = new Map(data.items.map((it: WorkItem) => [it.id, it]));
+          setItems((prev) => prev.map((it) => (byId.has(it.id) ? { ...it, ...byId.get(it.id)! } : it)));
+        }
+        const warnings = parseMutationWarnings(data);
+        if (warnings.length > 0) {
+          setMutationWarningToast(warnings);
+        }
         mutableIds.forEach(invalidateCapacityRetryForItem);
         setBulkToast(`Assigned ${mutableIds.length} items to ${assignee || 'Unassigned'}.`);
         setTimeout(() => setBulkToast(null), 3000);
@@ -3725,15 +3861,18 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   };
 
   // Cascade handlers
-  const handleExecuteCascadeCompletion = async () => {
-    if (!cascadeCompletionState) return;
-    const { parentItem, unfinishedChildren, targetStatus, prevOrder, nextOrder } = cascadeCompletionState;
-
-    setCascadeCompletionState(null);
-    executeStatusChange(parentItem.id, targetStatus, prevOrder, nextOrder);
-
+  const executeCascadeChildStatusUpdate = async (
+    unfinishedChildren: WorkItem[],
+    targetStatus: string,
+    options?: { override_guard?: boolean; parentCompleted?: boolean }
+  ) => {
+    if (unfinishedChildren.length === 0) return;
     const childIds = unfinishedChildren.map((c) => c.id);
     const childIdSet = new Set(childIds);
+    const previousStatuses = new Map(unfinishedChildren.map((c) => [c.id, c.status]));
+    const expectedSnapshots = Object.fromEntries(
+      unfinishedChildren.map((c) => [c.id, captureCapacityRetrySnapshot(c)])
+    );
 
     setItems((prev) =>
       prev.map((it) => (childIdSet.has(it.id) ? { ...it, status: targetStatus } : it))
@@ -3745,16 +3884,94 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         body: JSON.stringify({
           ids: childIds,
           updates: { status: targetStatus },
+          ...(options?.override_guard ? { override_guard: true } : {}),
         }),
       });
       if (!res.ok) {
-        throw new Error('Bulk cascade update rejected');
+        const parsedErr = await parseItemMutationError(res, 'Failed to update child items');
+        setItems((prev) =>
+          prev.map((it) =>
+            previousStatuses.has(it.id) ? { ...it, status: previousStatuses.get(it.id)! } : it
+          )
+        );
+        const contextualError = options?.parentCompleted
+          ? {
+              ...parsedErr,
+              error: `Parent completed, but ${childIds.length} child item${childIds.length === 1 ? ' was' : 's were'} not updated: ${parsedErr.error}`,
+            }
+          : parsedErr;
+
+        if (contextualError.code === 'GUARD_REJECTED' && !(contextualError.overridable === true && isWorkspaceAdmin)) {
+          const msg = formatGuardRejectionMessage(
+            targetStatus,
+            contextualError.errors || contextualError.error,
+            projectSettings.statuses
+          );
+          setGuardToast({
+            message: options?.parentCompleted
+              ? `Parent completed, but child items were blocked: ${msg}`
+              : msg,
+            errors: Array.isArray(contextualError.errors) ? contextualError.errors : undefined,
+          });
+          setGuardRejectedItemIds(new Set(childIds));
+          setTimeout(() => {
+            setGuardRejectedItemIds(new Set());
+          }, 3000);
+        } else {
+          setMutationErrorToast(contextualError);
+          if (contextualError.overridable === true && isWorkspaceAdmin) {
+            setPendingCapacityRetry({
+              itemId: childIds[0],
+              itemIds: childIds,
+              kind: 'bulk_status',
+              expectedSnapshot: expectedSnapshots[childIds[0]],
+              expectedSnapshots,
+              retry: () =>
+                executeCascadeChildStatusUpdate(unfinishedChildren, targetStatus, {
+                  override_guard: true,
+                  parentCompleted: options?.parentCompleted,
+                }),
+            });
+          }
+        }
+        return;
       }
+
+      const data = await res.json().catch(() => null);
+      if (Array.isArray(data?.items)) {
+        const byId = new Map(data.items.map((it: WorkItem) => [it.id, it]));
+        setItems((prev) => prev.map((it) => (byId.has(it.id) ? { ...it, ...byId.get(it.id)! } : it)));
+      }
+      const warnings = parseMutationWarnings(data);
+      if (warnings.length > 0) {
+        setMutationWarningToast(warnings);
+      }
+      childIds.forEach(invalidateCapacityRetryForItem);
       setBulkToast(`Completed parent and cascaded to ${childIds.length} subtask${childIds.length === 1 ? '' : 's'}.`);
       setTimeout(() => setBulkToast(null), 3000);
-    } catch {
-      fetchData();
+    } catch (err) {
+      setItems((prev) =>
+        prev.map((it) =>
+          previousStatuses.has(it.id) ? { ...it, status: previousStatuses.get(it.id)! } : it
+        )
+      );
+      setMutationErrorToast(toItemMutationError(err, 'Network error cascading status to child items'));
     }
+  };
+
+  const handleExecuteCascadeCompletion = async () => {
+    if (!cascadeCompletionState) return;
+    const { parentItem, unfinishedChildren, targetStatus, prevOrder, nextOrder } = cascadeCompletionState;
+
+    setCascadeCompletionState(null);
+    const parentSucceeded = await executeStatusChange(parentItem.id, targetStatus, prevOrder, nextOrder);
+    if (!parentSucceeded) {
+      return;
+    }
+
+    await executeCascadeChildStatusUpdate(unfinishedChildren, targetStatus, {
+      parentCompleted: true,
+    });
   };
 
   const handleExecuteKeepParentOnly = async () => {
@@ -4632,14 +4849,22 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         />
       )}
 
-      {/* Persistent Error Toast for Item Mutations & Capacity Limits */}
+      {/* Persistent Error Toast for Item Mutations & Service Refusals */}
       {mutationErrorToast && (
         <MutationErrorToast
           error={mutationErrorToast}
           onDismiss={clearMutationError}
-          canOverrideCapacity={isWorkspaceAdmin && Boolean(pendingCapacityRetry)}
-          isOverridingCapacity={isRetryingMutation}
-          onOverrideCapacity={executeCapacityRetry}
+          canOverrideGuard={isWorkspaceAdmin && Boolean(pendingCapacityRetry)}
+          isOverridingGuard={isRetryingMutation}
+          onOverrideGuard={executeCapacityRetry}
+        />
+      )}
+
+      {/* Non-Blocking Amber Warning Toast for Economic/Minting Side Effects */}
+      {mutationWarningToast && mutationWarningToast.length > 0 && (
+        <MutationWarningToast
+          warnings={mutationWarningToast}
+          onDismiss={() => setMutationWarningToast(null)}
         />
       )}
 

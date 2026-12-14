@@ -1,15 +1,20 @@
 import { supabaseAdmin } from '@/lib/db';
 import { calculateOrderIndex } from '@/lib/fractional-index';
 import type { ProjectSettings, WorkItem } from '@/types/tracker';
-import { evaluateTransitionGuards, validateTransitionGuards } from './guardEvaluator';
+import { evaluateTransitionGuards } from './guardEvaluator';
+import { type MutationWarning } from '@/lib/service-refusal';
+import { executeNonBlockingCompletionSideEffects } from '@/lib/service-refusal-server';
 
 export interface GuardMutationResult {
   success: boolean;
   status: number;
   code?: 'GUARD_REJECTED' | string;
   error?: string;
+  overridable?: boolean;
+  details?: Record<string, unknown>;
   errors?: string[];
   violations?: string[];
+  warnings?: MutationWarning[];
   item?: WorkItem | any;
 }
 
@@ -150,7 +155,12 @@ export async function performUpdateWorkItemStatus(
       success: false,
       status: 422,
       code: 'GUARD_REJECTED',
-      error: 'GUARD_REJECTED',
+      error: guardResult.violations.join('; ') || 'GUARD_REJECTED',
+      overridable: true,
+      details: {
+        target_status: targetStatus,
+        violations: guardResult.violations,
+      },
       violations: guardResult.violations,
       errors: guardResult.violations,
     };
@@ -181,7 +191,15 @@ export async function performUpdateWorkItemStatus(
     };
   }
 
-  const finalItem = updated || { ...existingItem, ...updateFields };
+  const rawFinalItem = updated || { ...existingItem, ...updateFields };
+  const sideEffects = await executeNonBlockingCompletionSideEffects({
+    supabaseClient: supabaseAdmin,
+    tenantId: existingItem.tenant_id,
+    priorItem: existingItem,
+    updatedItem: rawFinalItem,
+    projectSettings,
+  });
+  const finalItem = sideEffects.item;
 
   if (targetStatus !== existingItem.status && projectSettings?.automations?.length) {
     try {
@@ -203,6 +221,7 @@ export async function performUpdateWorkItemStatus(
     success: true,
     status: 200,
     item: finalItem,
+    ...(sideEffects.warnings.length > 0 ? { warnings: sideEffects.warnings } : {}),
   };
 }
 
@@ -262,7 +281,12 @@ export async function performUpdateWorkItem(
         success: false,
         status: 422,
         code: 'GUARD_REJECTED',
-        error: 'GUARD_REJECTED',
+        error: guardResult.violations.join('; ') || 'GUARD_REJECTED',
+        overridable: true,
+        details: {
+          target_status: targetStatus,
+          violations: guardResult.violations,
+        },
         violations: guardResult.violations,
         errors: guardResult.violations,
       };
@@ -291,19 +315,30 @@ export async function performUpdateWorkItem(
     };
   }
 
-  const finalItem = updated || { ...existingItem, ...updateFields };
+  const rawFinalItem = updated || { ...existingItem, ...updateFields };
   const targetProjId = updates.project_id || existingItem.project_id;
+  let loadedSettings = options?.projectSettings || null;
+  if (targetStatus !== undefined && targetStatus !== existingItem.status) {
+    loadedSettings = (await loadProjectSettings(targetProjId)) || loadedSettings;
+  }
+
+  const sideEffects = await executeNonBlockingCompletionSideEffects({
+    supabaseClient: supabaseAdmin,
+    tenantId: existingItem.tenant_id,
+    priorItem: existingItem,
+    updatedItem: rawFinalItem,
+    projectSettings: loadedSettings,
+  });
+  const finalItem = sideEffects.item;
 
   if (targetStatus !== undefined && targetStatus !== existingItem.status) {
     try {
-      const dbSettings = await loadProjectSettings(targetProjId);
-      const projectSettings = dbSettings || options?.projectSettings;
-      if (projectSettings?.automations?.length) {
+      if (loadedSettings?.automations?.length) {
         const { executeProjectAutomations } = await import('@/lib/automation-engine');
         await executeProjectAutomations({
           tenantId: existingItem.tenant_id,
           projectId: targetProjId,
-          settings: projectSettings,
+          settings: loadedSettings,
           items: [finalItem],
           itemMutationSnapshots: [{ item: finalItem, prior: existingItem }],
           eventType: 'status_transition',
@@ -318,5 +353,6 @@ export async function performUpdateWorkItem(
     success: true,
     status: 200,
     item: finalItem,
+    ...(sideEffects.warnings.length > 0 ? { warnings: sideEffects.warnings } : {}),
   };
 }

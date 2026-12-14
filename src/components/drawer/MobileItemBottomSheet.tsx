@@ -10,7 +10,11 @@ export interface MobileItemBottomSheetProps {
   onClose: () => void;
   onUpdateItem?: (
     id: string,
-    updates: Partial<WorkItem> & { metadata?: Record<string, any>; override_capacity?: boolean }
+    updates: Partial<WorkItem> & {
+      metadata?: Record<string, any>;
+      override_guard?: boolean;
+      override_capacity?: boolean;
+    }
   ) => Promise<void> | void;
   onExpandFull?: (item: WorkItem) => void;
   availableStatuses?: StatusDefinition[];

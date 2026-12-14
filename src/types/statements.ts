@@ -78,4 +78,5 @@ export interface AttestMintParams {
   assignee?: string;
   recipientUserId?: string;
   metadata?: Record<string, any>;
+  projectSettings?: Record<string, any> | null;
 }

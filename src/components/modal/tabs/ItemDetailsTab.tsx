@@ -63,6 +63,8 @@ export interface ItemDetailsTabProps {
   saveError: string | null;
   saveErrorDetails?: ParsedItemMutationError | null;
   onDismissSaveError?: () => void;
+  onOverrideGuard?: () => void | Promise<void>;
+  isOverridingGuard?: boolean;
   onOverrideCapacity?: () => void | Promise<void>;
   isOverridingCapacity?: boolean;
   modalPrUrl?: string | null;
@@ -116,6 +118,8 @@ export function ItemDetailsTab({
   saveError,
   saveErrorDetails,
   onDismissSaveError,
+  onOverrideGuard,
+  isOverridingGuard = false,
   onOverrideCapacity,
   isOverridingCapacity = false,
   modalPrUrl,
@@ -183,9 +187,9 @@ export function ItemDetailsTab({
           message={saveError}
           errorDetails={saveErrorDetails}
           onDismiss={onDismissSaveError}
-          canOverrideCapacity={isWorkspaceAdmin}
-          onOverrideCapacity={onOverrideCapacity}
-          isOverridingCapacity={isOverridingCapacity}
+          canOverrideGuard={isWorkspaceAdmin}
+          onOverrideGuard={onOverrideGuard ?? onOverrideCapacity}
+          isOverridingGuard={isOverridingGuard || isOverridingCapacity}
           testId="modal-save-error-banner"
           overrideTestId="modal-capacity-override-btn"
         />

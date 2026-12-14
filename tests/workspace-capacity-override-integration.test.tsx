@@ -3,7 +3,8 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, act } from '@testing-library/react';
 import { CompactAssigneeCell } from '@/components/common/CompactRowCells';
 import { WorkItemInspectorDrawer } from '@/components/drawer/WorkItemInspectorDrawer';
-import { MutationErrorToast } from '@/components/board/MutationErrorFeedback';
+import { MutationErrorToast, MutationWarningToast } from '@/components/board/MutationErrorFeedback';
+import type { MutationWarning } from '@/lib/item-mutation-error';
 import {
   executeWorkspaceAssigneeMutation,
   executeWorkspaceFieldMutation,
@@ -38,6 +39,8 @@ function WorkspaceCapacityHarness({
     });
   };
 
+  const [mutationWarningToast, setMutationWarningToast] = useState<MutationWarning[] | null>(null);
+
   const {
     mutationErrorToast,
     setMutationErrorToast,
@@ -63,6 +66,7 @@ function WorkspaceCapacityHarness({
     statuses: [
       { id: 'not_started', label: 'Not Started', color: '#94a3b8', order: 1 },
       { id: 'in_progress', label: 'In Progress', color: '#38bdf8', order: 2 },
+      { id: 'complete', label: 'Complete', color: '#22c55e', order: 3, is_completed: true },
     ],
     custom_fields: [],
   };
@@ -70,7 +74,7 @@ function WorkspaceCapacityHarness({
   const handleTreeUpdateAssignee = (
     itemId: string,
     newAssignee: string | null,
-    options?: { override_capacity?: boolean }
+    options?: { override_guard?: boolean; override_capacity?: boolean }
   ) =>
     executeWorkspaceAssigneeMutation({
       itemId,
@@ -84,13 +88,18 @@ function WorkspaceCapacityHarness({
       onImmutable: () => {},
       setMutationErrorToast,
       setPendingCapacityRetry,
+      onWarnings: (warnings) => setMutationWarningToast(warnings),
       tenantSlug: 'pym-energy',
       currentProjectId: 'p-1',
     });
 
   const handleUpdateField = (
     id: string,
-    updates: Partial<WorkItem> & { metadata?: Record<string, any>; override_capacity?: boolean }
+    updates: Partial<WorkItem> & {
+      metadata?: Record<string, any>;
+      override_guard?: boolean;
+      override_capacity?: boolean;
+    }
   ) =>
     executeWorkspaceFieldMutation({
       id,
@@ -102,6 +111,7 @@ function WorkspaceCapacityHarness({
       defaultStatuses: projectSettings.statuses,
       triggerGuardRejection: () => {},
       invalidateCapacityRetryForItem,
+      onWarnings: (warnings) => setMutationWarningToast(warnings),
       fetchData: () => {},
       tenantSlug: 'pym-energy',
       currentProjectId: 'p-1',
@@ -112,6 +122,7 @@ function WorkspaceCapacityHarness({
   return (
     <div>
       <div data-testid="live-assignee">{currentItem.assignee || 'Unassigned'}</div>
+      <div data-testid="live-status">{currentItem.status}</div>
       <CompactAssigneeCell
         itemId={currentItem.id}
         assignee={currentItem.assignee}
@@ -126,6 +137,7 @@ function WorkspaceCapacityHarness({
         isOpen={true}
         onClose={() => {}}
         onUpdateItem={handleUpdateField}
+        availableStatuses={projectSettings.statuses}
         availableAssignees={['Dana', 'Casey']}
         isWorkspaceAdmin={isWorkspaceAdmin}
         tenantSlug="pym-energy"
@@ -134,9 +146,15 @@ function WorkspaceCapacityHarness({
         <MutationErrorToast
           error={mutationErrorToast}
           onDismiss={clearMutationError}
-          canOverrideCapacity={isWorkspaceAdmin && Boolean(pendingCapacityRetry)}
-          isOverridingCapacity={isRetryingMutation}
-          onOverrideCapacity={executeCapacityRetry}
+          canOverrideGuard={isWorkspaceAdmin && Boolean(pendingCapacityRetry)}
+          isOverridingGuard={isRetryingMutation}
+          onOverrideGuard={executeCapacityRetry}
+        />
+      )}
+      {mutationWarningToast && mutationWarningToast.length > 0 && (
+        <MutationWarningToast
+          warnings={mutationWarningToast}
+          onDismiss={() => setMutationWarningToast(null)}
         />
       )}
     </div>
@@ -174,20 +192,18 @@ describe('PR #192: Workspace capacity override invalidation', () => {
   it('invalidates tree-row capacity override toast when inspector saves a different assignee', async () => {
     const apiFetch = vi
       .fn()
-      // 1. Tree row assigns Dana -> 422 WEEKLY_CAPACITY_EXCEEDED
+      // 1. Tree row assigns Dana -> 409 ACTIVE_LEASE_HELD (overridable)
       .mockResolvedValueOnce(
         new Response(
           JSON.stringify({
-            error: 'Dana exceeds weekly capacity',
-            code: 'WEEKLY_CAPACITY_EXCEEDED',
+            error: 'Dana cannot claim while lease is held',
+            code: 'ACTIVE_LEASE_HELD',
+            overridable: true,
             details: {
-              weeklyTokensCap: 1200000,
-              weeklyHoursCap: 20,
-              currentWeeklyTokens: 1200000,
-              currentWeeklyHours: 20,
+              lease_holder: 'casey',
             },
           }),
-          { status: 422, headers: { 'Content-Type': 'application/json' } }
+          { status: 409, headers: { 'Content-Type': 'application/json' } }
         )
       )
       // 2. Inspector assigns Casey -> 200 OK
@@ -233,10 +249,11 @@ describe('PR #192: Workspace capacity override invalidation', () => {
     const apiFetch = vi.fn().mockResolvedValueOnce(
       new Response(
         JSON.stringify({
-          error: 'Dana exceeds weekly capacity',
-          code: 'WEEKLY_CAPACITY_EXCEEDED',
+          error: 'Cooldown active',
+          code: 'COOLDOWN_ACTIVE',
+          overridable: true,
         }),
-        { status: 422, headers: { 'Content-Type': 'application/json' } }
+        { status: 429, headers: { 'Content-Type': 'application/json' } }
       )
     );
 
@@ -278,16 +295,17 @@ describe('PR #192: Workspace capacity override invalidation', () => {
     expect(controls.getItems()[0].assignee).toBe('Casey');
   });
 
-  it('retries with override_capacity: true when live item snapshot is unchanged and admin clicks Assign Anyway', async () => {
+  it('retries with override_guard: true when live item snapshot is unchanged and admin clicks Override & Apply', async () => {
     const apiFetch = vi
       .fn()
       .mockResolvedValueOnce(
         new Response(
           JSON.stringify({
-            error: 'Dana exceeds weekly capacity',
-            code: 'WEEKLY_CAPACITY_EXCEEDED',
+            error: 'Cooldown active before reassignment',
+            code: 'COOLDOWN_ACTIVE',
+            overridable: true,
           }),
-          { status: 422, headers: { 'Content-Type': 'application/json' } }
+          { status: 429, headers: { 'Content-Type': 'application/json' } }
         )
       )
       .mockResolvedValueOnce(
@@ -317,9 +335,47 @@ describe('PR #192: Workspace capacity override invalidation', () => {
     expect(JSON.parse(apiFetch.mock.calls[1][1]!.body as string)).toEqual({
       id: 'task-1',
       assignee: 'Dana',
-      override_capacity: true,
+      override_guard: true,
     });
     expect(screen.getByTestId('live-assignee')).toHaveTextContent('Dana');
+    expect(screen.queryByTestId('mutation-error-toast')).toBeNull();
+  });
+
+  it('keeps completed status and renders amber MutationWarningToast when completion returns 200 with warnings', async () => {
+    const apiFetch = vi.fn().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          success: true,
+          item: {
+            ...baseItem,
+            status: 'complete',
+            metadata: { mint_status: 'deferred', mint_error: 'Hub 503' },
+            updated_at: '2026-12-08T00:05:00Z',
+          },
+          warnings: [
+            {
+              code: 'MINT_DEFERRED',
+              message: 'Item marked complete, but token minting/attestation was deferred: Hub 503',
+              mint_status: 'deferred',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+
+    render(<WorkspaceCapacityHarness initialItems={[baseItem]} apiFetch={apiFetch} />);
+
+    await act(async () => {
+      fireEvent.change(screen.getByLabelText('Status'), {
+        target: { value: 'complete' },
+      });
+    });
+
+    expect(screen.getByTestId('live-status')).toHaveTextContent('complete');
+    const warningToast = screen.getByTestId('mutation-warning-toast');
+    expect(warningToast).toHaveTextContent('MINT_DEFERRED');
+    expect(warningToast).toHaveTextContent('token minting/attestation was deferred');
     expect(screen.queryByTestId('mutation-error-toast')).toBeNull();
   });
 });

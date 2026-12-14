@@ -1,7 +1,12 @@
 import { WorkItem } from '@/types/tracker';
 import { reassignWorkItemProject } from '@/app/actions/trackerActions';
 import { broadcastItemMutation } from '@/lib/sync-channel';
-import { ItemMutationError, parseItemMutationError } from '@/lib/item-mutation-error';
+import {
+  ItemMutationError,
+  MutationWarning,
+  parseItemMutationError,
+  parseMutationWarnings,
+} from '@/lib/item-mutation-error';
 
 export interface ProjectSummary {
   id: string;
@@ -11,7 +16,7 @@ export interface ProjectSummary {
 
 export interface SaveModalItemParams {
   itemId: string;
-  updates: Partial<WorkItem> & { override_capacity?: boolean };
+  updates: Partial<WorkItem> & { override_guard?: boolean; override_capacity?: boolean };
   items: WorkItem[];
   editingItem: WorkItem | null;
   allProjects: ProjectSummary[];
@@ -21,6 +26,7 @@ export interface SaveModalItemParams {
   setItems: React.Dispatch<React.SetStateAction<WorkItem[]>>;
   setEditingItem: React.Dispatch<React.SetStateAction<WorkItem | null>>;
   setBulkToast: (msg: string | null) => void;
+  onWarnings?: (warnings: MutationWarning[]) => void;
   fetchData: () => Promise<void> | void;
   apiFetch?: (path: string, options?: RequestInit) => Promise<Response>;
   reassignProjectFn?: typeof reassignWorkItemProject;
@@ -39,6 +45,7 @@ export async function saveModalItem({
   setItems,
   setEditingItem,
   setBulkToast,
+  onWarnings,
   fetchData,
   apiFetch = (path, options) =>
     fetch(path, {
@@ -72,7 +79,7 @@ export async function saveModalItem({
       throw new Error(moveResult.error || 'Failed to reassign work item project');
     }
 
-    const { override_capacity: _overrideCap, ...otherUpdates } = updates;
+    const { override_guard: _overrideGuard, override_capacity: _overrideCap, ...otherUpdates } = updates;
     delete otherUpdates.project_id;
     if (otherUpdates.status === updates.status) delete otherUpdates.status;
     if (otherUpdates.item_type === updates.item_type) delete otherUpdates.item_type;
@@ -83,12 +90,21 @@ export async function saveModalItem({
         body: JSON.stringify({
           id: itemId,
           ...otherUpdates,
-          ...(updates.override_capacity ? { override_capacity: true } : {}),
+          ...(updates.override_guard
+            ? { override_guard: true }
+            : updates.override_capacity
+            ? { override_capacity: true }
+            : {}),
         }),
       });
       if (!res.ok) {
         const parsedErr = await parseItemMutationError(res, 'Failed to save changes');
         throw new ItemMutationError(parsedErr);
+      }
+      const movePatchData = await res.json().catch(() => null);
+      const moveWarnings = parseMutationWarnings(movePatchData);
+      if (moveWarnings.length > 0) {
+        onWarnings?.(moveWarnings);
       }
     }
 
@@ -123,7 +139,11 @@ export async function saveModalItem({
   }
 
   const data = await res.json().catch(() => ({}));
-  const { override_capacity: _overrideCap, ...cleanUpdates } = updates;
+  const warnings = parseMutationWarnings(data);
+  if (warnings.length > 0) {
+    onWarnings?.(warnings);
+  }
+  const { override_guard: _overrideGuard, override_capacity: _overrideCap, ...cleanUpdates } = updates;
   const itemUpdates = { ...cleanUpdates, ...(data?.item || {}) };
 
   // Normal save (within same project)

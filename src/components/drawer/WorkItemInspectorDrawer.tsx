@@ -328,7 +328,11 @@ export interface WorkItemInspectorDrawerProps {
   onClose: () => void;
   onUpdateItem?: (
     id: string,
-    updates: Partial<WorkItem> & { metadata?: Record<string, any>; override_capacity?: boolean }
+    updates: Partial<WorkItem> & {
+      metadata?: Record<string, any>;
+      override_guard?: boolean;
+      override_capacity?: boolean;
+    }
   ) => Promise<void> | void;
   onExpandFull?: (item: WorkItem) => void;
   availableStatuses?: StatusDefinition[];
@@ -425,7 +429,11 @@ export function WorkItemInspectorDrawer({
   const hydratedDrawerDetailsRef = useRef<{ id: string; description: string; metadata: Record<string, any> } | null>(null);
   const lastFailedPayloadRef = useRef<{
     itemId: string;
-    payload: Partial<WorkItem> & { metadata?: Record<string, any>; override_capacity?: boolean };
+    payload: Partial<WorkItem> & {
+      metadata?: Record<string, any>;
+      override_guard?: boolean;
+      override_capacity?: boolean;
+    };
   } | null>(null);
 
   useEffect(() => {
@@ -537,7 +545,11 @@ export function WorkItemInspectorDrawer({
   };
 
   const handleFieldChange = async (
-    updates: Partial<WorkItem> & { metadata?: Record<string, any>; override_capacity?: boolean },
+    updates: Partial<WorkItem> & {
+      metadata?: Record<string, any>;
+      override_guard?: boolean;
+      override_capacity?: boolean;
+    },
     targetItemIdOverride?: string
   ) => {
     if (isReadOnly || !onUpdateItem || !item) return;
@@ -705,14 +717,14 @@ export function WorkItemInspectorDrawer({
     await currentExecution;
   };
 
-  const handleRetryWithCapacityOverride = async () => {
+  const handleRetryWithGuardOverride = async () => {
     const failed = lastFailedPayloadRef.current;
     if (isReadOnly || !onUpdateItem || !item || !failed || failed.itemId !== item.id || isSaving) {
       return;
     }
     const retryPayload = {
       ...failed.payload,
-      override_capacity: true,
+      override_guard: true,
     };
     if ('assignee' in retryPayload) {
       setAssignee(normalizeAssignee(retryPayload.assignee) || '');
@@ -903,9 +915,9 @@ export function WorkItemInspectorDrawer({
               setErrorState(null);
               lastFailedPayloadRef.current = null;
             }}
-            canOverrideCapacity={isWorkspaceAdmin}
-            onOverrideCapacity={handleRetryWithCapacityOverride}
-            isOverridingCapacity={isSaving}
+            canOverrideGuard={isWorkspaceAdmin}
+            onOverrideGuard={handleRetryWithGuardOverride}
+            isOverridingGuard={isSaving}
             testId="inspector-error-banner"
             overrideTestId="inspector-capacity-override-btn"
           />
