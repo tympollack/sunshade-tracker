@@ -13,7 +13,10 @@ import {
   validateProtectedPolicyMetadataEdits,
   type MutationWarning,
 } from '@/lib/service-refusal';
-import { executeNonBlockingCompletionSideEffects } from '@/lib/service-refusal-server';
+import {
+  executeNonBlockingCompletionSideEffects,
+  hasVerifiedDbArtifactProvenance,
+} from '@/lib/service-refusal-server';
 
 
 export const MAX_BULK_ITEMS = 100;
@@ -1560,12 +1563,28 @@ export async function handleBulkUpdateItems(
           }
         }
 
-        const artifactRefusal = evaluateArtifactRequirementOnCompletion(
+        let artifactRefusal = evaluateArtifactRequirementOnCompletion(
           item,
           { ...item, ...itemUpdate, metadata: candidateMetadata },
           updates.status,
           projectSettings
         );
+        if (artifactRefusal) {
+          const hasDbProvenance = await hasVerifiedDbArtifactProvenance(
+            supabaseAdmin,
+            tenantId,
+            item.id
+          );
+          if (hasDbProvenance) {
+            artifactRefusal = evaluateArtifactRequirementOnCompletion(
+              item,
+              { ...item, ...itemUpdate, metadata: candidateMetadata },
+              updates.status,
+              projectSettings,
+              { hasVerifiedDbProvenance: true }
+            );
+          }
+        }
         if (artifactRefusal) {
           if (isGuardOverridden) {
             recordOverriddenGuard(item.id, {
@@ -2172,12 +2191,28 @@ export async function handleBulkUpdateItems(
           }
         }
 
-        const artifactRefusal = evaluateArtifactRequirementOnCompletion(
+        let artifactRefusal = evaluateArtifactRequirementOnCompletion(
           existing,
           { ...existing, ...patchFields, metadata: candidateMetadata },
           it.status,
           projectSettings
         );
+        if (artifactRefusal) {
+          const hasDbProvenance = await hasVerifiedDbArtifactProvenance(
+            supabaseAdmin,
+            tenantId,
+            existing.id
+          );
+          if (hasDbProvenance) {
+            artifactRefusal = evaluateArtifactRequirementOnCompletion(
+              existing,
+              { ...existing, ...patchFields, metadata: candidateMetadata },
+              it.status,
+              projectSettings,
+              { hasVerifiedDbProvenance: true }
+            );
+          }
+        }
         if (artifactRefusal) {
           if (isGuardOverridden) {
             recordOverriddenGuard(existing.id, {

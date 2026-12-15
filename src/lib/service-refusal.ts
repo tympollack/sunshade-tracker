@@ -182,7 +182,16 @@ export function evaluateReassignmentGuards(
   return null;
 }
 
-const PROTECTED_VERIFICATION_POLICY_KEYS = ['require_verification_artifact'] as const;
+const PROTECTED_VERIFICATION_POLICY_KEYS = [
+  'require_verification_artifact',
+  'verified_merge',
+  'verified_artifact',
+  'artifact_verified',
+  'zkp_verified',
+  'verification_provenance',
+  'artifact_telemetry_synced_at',
+  'artifact_verification',
+] as const;
 const PROTECTED_LOCK_POLICY_KEYS = [
   'active_lease',
   'lease_holder',
@@ -275,14 +284,49 @@ export function validateProtectedPolicyMetadataEdits(params: {
 }
 
 /**
+ * Returns true when item metadata carries a server-verified or admin-verified provenance signal
+ * (such as an HMAC-verified GitHub merge webhook, attested artifact telemetry, or explicit verification).
+ */
+export function hasVerifiedArtifactProvenance(
+  metadata: Record<string, any> | null | undefined
+): boolean {
+  if (!metadata || typeof metadata !== 'object') return false;
+  if (metadata.verified_merge === true) return true;
+  if (metadata.verified_artifact === true) return true;
+  if (metadata.artifact_verified === true) return true;
+  if (metadata.zkp_verified === true) return true;
+  if (
+    typeof metadata.artifact_telemetry_synced_at === 'string' &&
+    metadata.artifact_telemetry_synced_at.trim().length > 0
+  ) {
+    return true;
+  }
+  if (
+    typeof metadata.verification_provenance === 'string' &&
+    metadata.verification_provenance.trim().length > 0
+  ) {
+    return true;
+  }
+  if (
+    metadata.artifact_verification &&
+    typeof metadata.artifact_verification === 'object' &&
+    metadata.artifact_verification.verified === true
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
  * Checks whether an item explicitly requiring a verification artifact on completion
- * has verifiable proof attached before transitioning into a completed status.
+ * has verifiable proof with verified provenance attached before transitioning into a completed status.
  */
 export function evaluateArtifactRequirementOnCompletion(
   existingItem: { id?: string; status?: string; project_id?: string; metadata?: Record<string, any> | null },
   candidateItem: { id?: string; status?: string; project_id?: string; metadata?: Record<string, any> | null },
   targetStatus: string,
-  projectSettings?: ProjectSettings | Record<string, any> | null
+  projectSettings?: ProjectSettings | Record<string, any> | null,
+  options?: { hasVerifiedDbProvenance?: boolean }
 ): ServiceRefusalResult | null {
   if (!targetStatus || targetStatus === existingItem.status) {
     return null;
@@ -308,7 +352,12 @@ export function evaluateArtifactRequirementOnCompletion(
     metadata: meta,
   });
 
-  if (proof.hasArtifactProof) {
+  const hasProvenance =
+    Boolean(options?.hasVerifiedDbProvenance) ||
+    (proof.hasArtifactProof &&
+      (hasVerifiedArtifactProvenance(existingMeta) || hasVerifiedArtifactProvenance(meta)));
+
+  if (hasProvenance) {
     return null;
   }
 
@@ -316,12 +365,14 @@ export function evaluateArtifactRequirementOnCompletion(
     status: 422,
     payload: buildServiceRefusal({
       code: 'MISSING_VERIFICATION_ARTIFACT',
-      error:
-        'Completion requires a verifiable artifact proof (PR URL, commit SHA, ZKP attestation, or AI usage log).',
+      error: proof.hasArtifactProof
+        ? 'Completion requires verified artifact provenance (signed merge webhook, attested telemetry, or verified AI usage log).'
+        : 'Completion requires a verifiable artifact proof (PR URL, commit SHA, ZKP attestation, or AI usage log).',
       overridable: true,
       details: {
         target_status: targetStatus,
         required_proofs: ['pr_url', 'commit_hash', 'zkp_attestation_id', 'ai_usage_logs'],
+        ...(proof.hasArtifactProof ? { unverified_proof_type: proof.proofType } : {}),
       },
     }),
   };

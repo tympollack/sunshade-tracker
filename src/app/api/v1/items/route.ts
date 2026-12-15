@@ -29,7 +29,10 @@ import {
   resolveGuardOverrideParams,
   validateProtectedPolicyMetadataEdits,
 } from '@/lib/service-refusal';
-import { executeNonBlockingCompletionSideEffects } from '@/lib/service-refusal-server';
+import {
+  executeNonBlockingCompletionSideEffects,
+  hasVerifiedDbArtifactProvenance,
+} from '@/lib/service-refusal-server';
 
 /**
  * Automatically pages through Supabase PostgREST queries in 1000-row chunks
@@ -1240,15 +1243,18 @@ export async function PATCH(req: NextRequest) {
       return NextResponse.json({ error: '"id" is required' }, { status: 400 });
     }
 
-    // Fetch existing item to check project and current state
-    const { data: existingItem, error: fetchErr } = await supabaseAdmin
+    // Fetch existing item to check project and current state (excluding soft-deleted items)
+    let existingQuery: any = supabaseAdmin
       .from('work_items')
       .select('*')
       .eq('id', id)
-      .eq('tenant_id', authCtx.tenant.id)
-      .single();
+      .eq('tenant_id', authCtx.tenant.id);
+    if (typeof existingQuery.is === 'function') {
+      existingQuery = existingQuery.is('deleted_at', null);
+    }
+    const { data: existingItem, error: fetchErr } = await existingQuery.single();
 
-    if (fetchErr || !existingItem) {
+    if (fetchErr || !existingItem || existingItem.deleted_at) {
       return NextResponse.json({ error: 'Work item not found' }, { status: 404 });
     }
 
@@ -1633,12 +1639,28 @@ export async function PATCH(req: NextRequest) {
             }
           }
 
-          const artifactRefusal = evaluateArtifactRequirementOnCompletion(
+          let artifactRefusal = evaluateArtifactRequirementOnCompletion(
             existingItem,
             { ...existingItem, ...updateFields, metadata: candidateMetadata },
             status,
             effectiveProjectSettings
           );
+          if (artifactRefusal) {
+            const hasDbProvenance = await hasVerifiedDbArtifactProvenance(
+              supabaseAdmin,
+              authCtx.tenant.id,
+              id
+            );
+            if (hasDbProvenance) {
+              artifactRefusal = evaluateArtifactRequirementOnCompletion(
+                existingItem,
+                { ...existingItem, ...updateFields, metadata: candidateMetadata },
+                status,
+                effectiveProjectSettings,
+                { hasVerifiedDbProvenance: true }
+              );
+            }
+          }
           if (artifactRefusal) {
             if (isGuardOverridden) {
               overriddenGuards.push({
@@ -1840,24 +1862,28 @@ export async function PATCH(req: NextRequest) {
       };
     }
 
-    let { data: updated, error } = await supabaseAdmin
+    let updateQuery: any = supabaseAdmin
       .from('work_items')
       .update(updateFields)
       .eq('id', id)
-      .eq('tenant_id', authCtx.tenant.id)
-      .select()
-      .single();
+      .eq('tenant_id', authCtx.tenant.id);
+    if (typeof updateQuery.is === 'function') {
+      updateQuery = updateQuery.is('deleted_at', null);
+    }
+    let { data: updated, error } = await updateQuery.select().single();
 
     if (error && 'sprint_id' in updateFields && isMissingSprintIdColumnError(error)) {
       const fallbackFields = { ...updateFields };
       delete fallbackFields.sprint_id;
-      const retryResult = await supabaseAdmin
+      let retryQuery: any = supabaseAdmin
         .from('work_items')
         .update(fallbackFields)
         .eq('id', id)
-        .eq('tenant_id', authCtx.tenant.id)
-        .select()
-        .single();
+        .eq('tenant_id', authCtx.tenant.id);
+      if (typeof retryQuery.is === 'function') {
+        retryQuery = retryQuery.is('deleted_at', null);
+      }
+      const retryResult = await retryQuery.select().single();
       updated = retryResult.data;
       error = retryResult.error;
     }
@@ -1865,20 +1891,12 @@ export async function PATCH(req: NextRequest) {
     if (error) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
+    if (!updated) {
+      return NextResponse.json({ error: 'Work item not found' }, { status: 404 });
+    }
 
-    // Non-blocking downstream economic/minting attestation on completion:
-    // Operational completion stays persisted even if minting/attestation fails or refuses.
-    const completionSideEffects = await executeNonBlockingCompletionSideEffects({
-      supabaseClient: supabaseAdmin,
-      tenantId: authCtx.tenant.id,
-      priorItem: existingItem,
-      updatedItem: updated,
-      projectSettings: effectiveProjectSettings,
-    });
-    updated = completionSideEffects.item;
-    const warnings = completionSideEffects.warnings;
-
-    // Cascade project migration to all descendants
+    // Cascade project migration to all descendants before running completion side effects
+    let movedAffectedCount: number | null = null;
     if (isProjectReassignment && project_id) {
       const { data: tenantItems } = await supabaseAdmin
         .from('work_items')
@@ -1886,7 +1904,7 @@ export async function PATCH(req: NextRequest) {
         .eq('tenant_id', authCtx.tenant.id);
       const descendantIds = getDescendantIds(tenantItems || [], id);
       if (descendantIds.length > 0) {
-        const { error: descErr } = await supabaseAdmin
+        let descUpdateQuery: any = supabaseAdmin
           .from('work_items')
           .update({
             project_id: project_id,
@@ -1894,6 +1912,10 @@ export async function PATCH(req: NextRequest) {
           })
           .in('id', descendantIds)
           .eq('tenant_id', authCtx.tenant.id);
+        if (typeof descUpdateQuery.is === 'function') {
+          descUpdateQuery = descUpdateQuery.is('deleted_at', null);
+        }
+        const { error: descErr } = await descUpdateQuery;
 
         if (descErr) {
           // Rollback the root item update to avoid partial migration
@@ -1902,6 +1924,10 @@ export async function PATCH(req: NextRequest) {
             .update({
               project_id: existingItem.project_id,
               parent_id: existingItem.parent_id,
+              status: existingItem.status,
+              item_type: existingItem.item_type,
+              assignee: existingItem.assignee,
+              metadata: existingItem.metadata,
               updated_at: new Date().toISOString(),
             })
             .eq('id', id)
@@ -1918,6 +1944,7 @@ export async function PATCH(req: NextRequest) {
 
       // Synchronize audit_logs project_id for migrated items
       const allAffectedIds = [id, ...(descendantIds || [])];
+      movedAffectedCount = allAffectedIds.length;
       await supabaseAdmin
         .from('audit_logs')
         .update({ project_id: project_id })
@@ -1931,6 +1958,18 @@ export async function PATCH(req: NextRequest) {
         .in('id', [existingItem.project_id, project_id])
         .eq('tenant_id', authCtx.tenant.id);
     }
+
+    // Non-blocking downstream economic/minting attestation on completion:
+    // Operational completion stays persisted even if minting/attestation fails or refuses.
+    const completionSideEffects = await executeNonBlockingCompletionSideEffects({
+      supabaseClient: supabaseAdmin,
+      tenantId: authCtx.tenant.id,
+      priorItem: existingItem,
+      updatedItem: updated,
+      projectSettings: effectiveProjectSettings,
+    });
+    updated = completionSideEffects.item;
+    const warnings = completionSideEffects.warnings;
 
     // Cascade sprint change to all mutable descendants (skipping items locked in completed sprints)
     const prevSprintName = existingItem.metadata?.sprint || null;
@@ -2176,6 +2215,7 @@ export async function PATCH(req: NextRequest) {
     return NextResponse.json({
       success: true,
       item: updated,
+      ...(movedAffectedCount !== null ? { updated_count: movedAffectedCount } : {}),
       ...(sprintChanged ? { cascaded_items: cascadedItems } : {}),
       ...(warnings.length > 0 ? { warnings } : {}),
     });
