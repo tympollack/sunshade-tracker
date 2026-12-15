@@ -4,7 +4,7 @@ import React from 'react';
 import { WorkItem, ProjectSettings } from '@/types/tracker';
 import { SprintHeader } from '@/components/sprint/SprintHeader';
 import { PointModeSwitcher } from '@/components/PointModeSwitcher';
-import { sortSprintNames } from '@/lib/sprint-utils';
+import { sortSprintNames, getEffectiveSprintStatus } from '@/lib/sprint-utils';
 
 export interface SprintPlanningViewProps {
   items: WorkItem[];
@@ -17,6 +17,7 @@ export interface SprintPlanningViewProps {
   selectedItemIds?: Set<string>;
   onToggleSelectItem?: (id: string, e: React.MouseEvent, list: WorkItem[], isTree?: boolean) => void;
   isReadOnly?: boolean;
+  hideCompletedSprints?: boolean;
   className?: string;
   renderSprintContent?: (sprintName: string, sprintItems: WorkItem[]) => React.ReactNode;
 }
@@ -36,6 +37,7 @@ export const SprintPlanningView: React.FC<SprintPlanningViewProps> = ({
   selectedItemIds = new Set(),
   onToggleSelectItem,
   isReadOnly = false,
+  hideCompletedSprints = true,
   className = '',
   renderSprintContent,
 }) => {
@@ -45,7 +47,9 @@ export const SprintPlanningView: React.FC<SprintPlanningViewProps> = ({
   const effectiveSprints = sortSprintNames(
     availableSprints.length > 0
       ? availableSprints
-      : sprintDefs.map((s) => s.name),
+      : sprintDefs
+          .filter((s) => !hideCompletedSprints || getEffectiveSprintStatus(s) !== 'completed')
+          .map((s) => s.name),
     sprintDefs
   );
 

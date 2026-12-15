@@ -299,7 +299,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         if (stored !== null) return stored === 'true';
       } catch {}
     }
-    return false;
+    return true;
   });
 
   useEffect(() => {
@@ -315,9 +315,9 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     }
     try {
       const stored = localStorage.getItem(`tracker_hide_completed_sprints_${projectSlug}`);
-      setHideCompletedSprints(stored === 'true');
+      setHideCompletedSprints(stored !== null ? stored === 'true' : true);
     } catch {
-      setHideCompletedSprints(false);
+      setHideCompletedSprints(true);
     }
   }, [projectSlug]);
 
@@ -329,8 +329,8 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
           localStorage.setItem(`tracker_hide_completed_sprints_${projectSlug}`, String(next));
         } catch {}
         const url = new URL(window.location.href);
-        if (next) {
-          url.searchParams.set('hideCompleted', 'true');
+        if (!next) {
+          url.searchParams.set('hideCompleted', 'false');
         } else {
           url.searchParams.delete('hideCompleted');
         }
@@ -971,6 +971,21 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     if (!hideCompletedSprints) return availableSprints;
     return availableSprints.filter((sprintName) => !completedSprintNameSet.has(sprintName));
   }, [availableSprints, hideCompletedSprints, completedSprintNameSet]);
+
+  const filterDropdownSprints = useMemo(() => {
+    if (!hideCompletedSprints) return availableSprints;
+    return availableSprints.filter(
+      (sprintName) => !completedSprintNameSet.has(sprintName) || sprintName === selectedSprint
+    );
+  }, [availableSprints, hideCompletedSprints, completedSprintNameSet, selectedSprint]);
+
+  const drawerSelectableSprints = useMemo(() => {
+    if (!hideCompletedSprints) return availableSprints;
+    const currentItemSprint = selectedDrawerItem?.metadata?.sprint;
+    return availableSprints.filter(
+      (sprintName) => !completedSprintNameSet.has(sprintName) || sprintName === currentItemSprint
+    );
+  }, [availableSprints, hideCompletedSprints, completedSprintNameSet, selectedDrawerItem?.metadata?.sprint]);
 
   // Unified sprint resolution helper: delegates to pure resolveTargetSprint from @/lib/sprint-resolver.
   // Scopes sprint definitions and UUIDs strictly to the target project, avoiding cross-project UUID borrowing.
@@ -4031,6 +4046,8 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
             onPivotModeChange={setLhnPivotMode}
             activeScope={lhnActiveScope}
             onActiveScopeChange={setLhnActiveScope}
+            hideCompletedSprints={hideCompletedSprints}
+            onToggleHideCompletedSprints={handleToggleHideCompletedSprints}
             onScopeFilter={(scope) => {
               setIsMobileNavOpen(false);
               if (scope.sprintName !== undefined) {
@@ -4174,7 +4191,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
                   setSelectedLevels={setSelectedLevels}
                   selectedSprint={selectedSprint}
                   setSelectedSprint={setSelectedSprint}
-                  availableSprints={availableSprints}
+                  availableSprints={filterDropdownSprints}
                   availableSprintDefs={availableSprintDefs}
                   items={effectiveBoardItems}
                   timelineSnapshots={timelineSnapshots}
@@ -4242,7 +4259,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
                   handleCollapseAllTreeNodes={handleCollapseAllTreeNodes}
                   selectedSprint={selectedSprint}
                   setSelectedSprint={setSelectedSprint}
-                  availableSprints={availableSprints}
+                  availableSprints={filterDropdownSprints}
                   availableSprintDefs={availableSprintDefs}
                   statusFilterOptions={statusFilterOptions}
                   effectiveTreeStatuses={effectiveTreeStatuses}
@@ -4426,7 +4443,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
                 setEditingItem(item);
               }}
               availableStatuses={projectSettings.statuses || []}
-              availableSprints={availableSprints}
+              availableSprints={drawerSelectableSprints}
               availableAssignees={workspaceMembers.map((m) => m.full_name || m.user_id)}
               allItems={items}
               isReadOnly={isReadOnly}
@@ -4461,7 +4478,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
             setEditingItem(item);
           }}
           availableStatuses={projectSettings.statuses || []}
-          availableSprints={availableSprints}
+          availableSprints={drawerSelectableSprints}
           availableAssignees={workspaceMembers.map((m) => m.full_name || m.user_id)}
           allItems={items}
           isReadOnly={isReadOnly}
@@ -4557,6 +4574,8 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         setIsManageSprintsOpen={setIsManageSprintsOpen}
         handleSaveSprints={handleSaveSprints}
         availableSprintDefs={availableSprintDefs}
+        hideCompletedSprints={hideCompletedSprints}
+        onToggleHideCompletedSprints={handleToggleHideCompletedSprints}
         isSearchOpen={isSearchOpen}
         setIsSearchOpen={setIsSearchOpen}
       />
@@ -4607,7 +4626,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       {!isReadOnly && activeTab === 'sprint' && selectedItemIds.size > 0 && (
         <BulkActionsToolbar
           selectedCount={selectedItemIds.size}
-          availableSprints={availableSprints}
+          availableSprints={visibleSprints}
           statuses={projectSettings.statuses || []}
           projects={allProjects}
           currentProjectId={allProjects.find((p) => p.slug === projectSlug)?.id}

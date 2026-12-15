@@ -227,7 +227,7 @@ describe('BUG-TRK-SPRINT-UI-CONSISTENCY: Standardized Status Pills, Layout Align
       />
     );
 
-    const firstCardTitle = screen.getByText('Sprint 2026-Q2');
+    const firstCardTitle = screen.getByText('Sprint 2026-Q4');
     const cardContainer = firstCardTitle.closest('.rounded-xl');
     expect(cardContainer).not.toBeNull();
     expect(cardContainer?.className).not.toContain('first:pt-0');

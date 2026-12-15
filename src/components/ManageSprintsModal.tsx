@@ -12,6 +12,8 @@ import {
   Clock,
   AlertCircle,
   Save,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import { SprintDefinition, WorkItem } from '@/types/tracker';
 import {
@@ -27,6 +29,8 @@ interface ManageSprintsModalProps {
   sprints: SprintDefinition[];
   onSaveSprints: (updatedSprints: SprintDefinition[]) => Promise<void>;
   items?: WorkItem[];
+  hideCompletedSprints?: boolean;
+  onToggleHideCompletedSprints?: () => void;
 }
 
 export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
@@ -35,12 +39,24 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
   sprints,
   onSaveSprints,
   items = [],
+  hideCompletedSprints: controlledHideCompleted,
+  onToggleHideCompletedSprints,
 }) => {
   const [localSprints, setLocalSprints] = useState<SprintDefinition[]>([]);
   const [isAdding, setIsAdding] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [internalHideCompleted, setInternalHideCompleted] = useState(true);
+  const [sessionKeepVisibleIds, setSessionKeepVisibleIds] = useState<Set<string>>(() => new Set());
+  const effectiveHideCompleted = controlledHideCompleted ?? internalHideCompleted;
+  const handleToggleHideCompleted = () => {
+    if (onToggleHideCompletedSprints) {
+      onToggleHideCompletedSprints();
+    } else {
+      setInternalHideCompleted((prev) => !prev);
+    }
+  };
 
   // Form state for add / edit
   const [formName, setFormName] = useState('');
@@ -55,8 +71,12 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
       setIsAdding(false);
       setEditingId(null);
       setError(null);
+      setSessionKeepVisibleIds(new Set());
+      if (controlledHideCompleted === undefined) {
+        setInternalHideCompleted(true);
+      }
     }
-  }, [isOpen, sprints]);
+  }, [isOpen, sprints, controlledHideCompleted]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -168,6 +188,7 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
   };
 
   const handleSetCompleted = (sprintId: string) => {
+    setSessionKeepVisibleIds((prev) => new Set(prev).add(sprintId));
     setLocalSprints((prev) =>
       prev.map((s) => (s.id === sprintId ? { ...s, status: 'completed', is_current: false } : s))
     );
@@ -205,6 +226,20 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
 
   // Sort sprints for display
   const sortedLocalSprints = [...localSprints].sort((a, b) => compareSprints(a, b));
+  const hiddenCompletedCount = sortedLocalSprints.filter(
+    (s) =>
+      getEffectiveSprintStatus(s) === 'completed' &&
+      s.id !== editingId &&
+      !sessionKeepVisibleIds.has(s.id)
+  ).length;
+  const displayedSprints = effectiveHideCompleted
+    ? sortedLocalSprints.filter(
+        (s) =>
+          getEffectiveSprintStatus(s) !== 'completed' ||
+          s.id === editingId ||
+          sessionKeepVisibleIds.has(s.id)
+      )
+    : sortedLocalSprints;
 
   return (
     <div
@@ -358,9 +393,37 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
           )}
 
           {/* Sprints List Header & Add Button */}
-          <div className="flex items-center justify-between">
-            <div className="text-xs font-medium text-slate-400">
-              Configured Sprints ({localSprints.length})
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-medium text-slate-400">
+                Configured Sprints ({localSprints.length})
+              </span>
+              {(hiddenCompletedCount > 0 ||
+                (!effectiveHideCompleted &&
+                  sortedLocalSprints.some((s) => getEffectiveSprintStatus(s) === 'completed'))) && (
+                <button
+                  type="button"
+                  onClick={handleToggleHideCompleted}
+                  data-testid="manage-sprints-hide-completed-toggle"
+                  className={`px-2 py-0.5 rounded-md border text-[11px] font-medium transition-colors flex items-center gap-1 cursor-pointer ${
+                    effectiveHideCompleted
+                      ? 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+                      : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                  }`}
+                >
+                  {effectiveHideCompleted ? (
+                    <>
+                      <EyeOff className="w-3 h-3" />
+                      <span>{hiddenCompletedCount} completed hidden</span>
+                    </>
+                  ) : (
+                    <>
+                      <Eye className="w-3 h-3" />
+                      <span>Showing completed</span>
+                    </>
+                  )}
+                </button>
+              )}
             </div>
             {!isAdding && !editingId && (
               <button
@@ -380,9 +443,16 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
             <div className="text-center py-8 text-xs text-slate-500 italic border border-dashed border-slate-800 rounded-xl">
               No sprints configured yet. Click "New Sprint" above to define your first iteration cycle.
             </div>
+          ) : displayedSprints.length === 0 ? (
+            <div
+              data-testid="manage-sprints-all-hidden"
+              className="text-center py-8 text-xs text-slate-400 border border-dashed border-slate-800 rounded-xl"
+            >
+              All {hiddenCompletedCount} completed sprint{hiddenCompletedCount === 1 ? '' : 's'} hidden. Click "{hiddenCompletedCount} completed hidden" above to view.
+            </div>
           ) : (
             <div className="space-y-2.5">
-              {sortedLocalSprints.map((sprint) => {
+              {displayedSprints.map((sprint) => {
                 const effectiveStatus = getEffectiveSprintStatus(sprint);
                 const badge = getSprintStatusBadge(effectiveStatus);
                 const dateRangeStr = formatSprintDateRange(

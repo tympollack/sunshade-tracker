@@ -10,7 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import { WorkItem, ProjectSettings, StatusDefinition, CustomFieldDefinition, SprintDefinition, normalizeCustomFields } from '@/types/tracker';
-import { mergeAndSortSprintDefinitions } from '@/lib/sprint-utils';
+import { mergeAndSortSprintDefinitions, getEffectiveSprintStatus } from '@/lib/sprint-utils';
 import { GitHubBadge } from '@/components/GitHubBadge';
 import { isGitHubMetadataKey } from '@/lib/github-metadata';
 import { normalizeAssignee } from '@/lib/assignee-utils';
@@ -73,6 +73,8 @@ export interface ItemDetailsTabProps {
   modalRepo?: string | null;
   modalOwner?: string | null;
   availableSprintDefs?: SprintDefinition[];
+  hideCompletedSprints?: boolean;
+  onToggleHideCompletedSprints?: () => void;
 }
 
 export function ItemDetailsTab({
@@ -129,8 +131,19 @@ export function ItemDetailsTab({
   modalRepo,
   modalOwner,
   availableSprintDefs = [],
+  hideCompletedSprints: controlledHideCompleted,
+  onToggleHideCompletedSprints,
 }: ItemDetailsTabProps) {
   const [removedKeys, setRemovedKeys] = useState<Set<string>>(new Set());
+  const [internalHideCompleted, setInternalHideCompleted] = useState(true);
+  const effectiveHideCompleted = controlledHideCompleted ?? internalHideCompleted;
+  const handleToggleHideCompleted = () => {
+    if (onToggleHideCompletedSprints) {
+      onToggleHideCompletedSprints();
+    } else {
+      setInternalHideCompleted((prev) => !prev);
+    }
+  };
 
   useEffect(() => {
     setRemovedKeys(new Set());
@@ -372,11 +385,34 @@ export function ItemDetailsTab({
             availableSprintDefs,
             targetProjectId
           );
+          const completedCount = mergedSprints.filter(
+            (s) => getEffectiveSprintStatus(s) === 'completed' && s.name !== metadata.sprint
+          ).length;
+          const selectableSprints = effectiveHideCompleted
+            ? mergedSprints.filter(
+                (s) => getEffectiveSprintStatus(s) !== 'completed' || s.name === metadata.sprint
+              )
+            : mergedSprints;
           return (
             <div className="space-y-1.5">
-              <label className="text-xs font-medium text-slate-400 uppercase tracking-wider">
-                Sprint
-              </label>
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-xs font-medium text-slate-400 uppercase tracking-wider">
+                  Sprint
+                </label>
+                {(completedCount > 0 || !effectiveHideCompleted) &&
+                  mergedSprints.some((s) => getEffectiveSprintStatus(s) === 'completed') && (
+                    <button
+                      type="button"
+                      onClick={handleToggleHideCompleted}
+                      data-testid="modal-toggle-completed-sprints"
+                      className="text-[10px] text-slate-400 hover:text-emerald-300 transition-colors cursor-pointer"
+                    >
+                      {effectiveHideCompleted
+                        ? `Show ${completedCount} completed`
+                        : 'Hide completed'}
+                    </button>
+                  )}
+              </div>
               <select
                 value={metadata.sprint || ''}
                 onChange={(e) => onUpdateMetaField('sprint', e.target.value)}
@@ -384,12 +420,12 @@ export function ItemDetailsTab({
                 className="w-full px-3.5 py-2 text-xs bg-slate-950 border border-slate-800 rounded-xl text-white focus:outline-none focus:border-emerald-500 font-mono"
               >
                 <option value="">No Sprint (Backlog / Unplanned)</option>
-                {mergedSprints.map((s) => (
+                {selectableSprints.map((s) => (
                   <option key={s.id || s.name} value={s.name}>
-                    {s.name} ({s.status})
+                    {s.name} ({getEffectiveSprintStatus(s)})
                   </option>
                 ))}
-                {metadata.sprint && !mergedSprints.some((s) => s.name === metadata.sprint) && (
+                {metadata.sprint && !selectableSprints.some((s) => s.name === metadata.sprint) && (
                   <option value={metadata.sprint}>{metadata.sprint} (Custom / Inactive)</option>
                 )}
               </select>

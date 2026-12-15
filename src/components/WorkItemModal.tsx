@@ -46,6 +46,8 @@ export interface WorkItemModalProps {
   onRefresh?: () => Promise<void> | void;
   initialTab?: 'details' | 'associated' | 'children' | 'comments' | 'activity';
   availableSprintDefs?: SprintDefinition[];
+  hideCompletedSprints?: boolean;
+  onToggleHideCompletedSprints?: () => void;
 }
 
 export function WorkItemModal(props: WorkItemModalProps) {
@@ -67,6 +69,8 @@ export function WorkItemModal(props: WorkItemModalProps) {
     onRefresh,
     initialTab = 'details',
     availableSprintDefs = [],
+    hideCompletedSprints,
+    onToggleHideCompletedSprints,
   } = props;
 
   const [activeTab, setActiveTab] = useState<'details' | 'associated' | 'children' | 'comments' | 'activity'>(initialTab);
@@ -297,6 +301,8 @@ export function WorkItemModal(props: WorkItemModalProps) {
               modalRepo={repo}
               modalOwner={owner}
               availableSprintDefs={availableSprintDefs}
+              hideCompletedSprints={hideCompletedSprints}
+              onToggleHideCompletedSprints={onToggleHideCompletedSprints}
             />
           )}
         </div>

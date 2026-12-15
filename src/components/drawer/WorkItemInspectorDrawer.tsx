@@ -803,9 +803,11 @@ export function WorkItemInspectorDrawer({
       ...latestMetadataRef.current,
       sprint: newSprint || null,
     };
+    if (!newSprint || newSprint !== item.metadata?.sprint) {
+      delete updatedMetadata.sprint_id;
+    }
     if (!newSprint) {
       delete updatedMetadata.sprint;
-      delete updatedMetadata.sprint_id;
     }
     setLocalMeta(updatedMetadata);
     latestMetadataRef.current = { ...updatedMetadata };
@@ -1094,6 +1096,9 @@ export function WorkItemInspectorDrawer({
                   {s}
                 </option>
               ))}
+              {sprint && !availableSprints.includes(sprint) && (
+                <option value={sprint}>{sprint}</option>
+              )}
             </select>
           </div>
 

@@ -43,6 +43,7 @@ interface UsePivotTreeOptions {
   onPivotModeChange?: (mode: PivotMode) => void;
   activeScope?: TreeFilterScope;
   onActiveScopeChange?: (scope: TreeFilterScope) => void;
+  hideCompletedSprints?: boolean;
 }
 
 function resolveSprintBadgeInfo(sprintDef?: SprintDefinition): { status?: string; badge?: string } {
@@ -98,6 +99,7 @@ export function usePivotTree({
   onPivotModeChange,
   activeScope: controlledActiveScope,
   onActiveScopeChange,
+  hideCompletedSprints = true,
 }: UsePivotTreeOptions) {
   const [internalPivotMode, setInternalPivotMode] = useState<PivotMode>('sprint');
   const [internalActiveScope, setInternalActiveScope] = useState<TreeFilterScope>({});
@@ -188,6 +190,23 @@ export function usePivotTree({
     } catch {}
   }, [storageKey]);
 
+  const completedSprintCount = useMemo(() => {
+    const sprintNamesFromItems = items
+      .map((i) => i.metadata?.sprint)
+      .filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
+    const sprintNamesFromDefinitions = sprints.map((s) => s.name);
+    const allNames = Array.from(new Set([...sprintNamesFromDefinitions, ...sprintNamesFromItems]));
+
+    let count = 0;
+    for (const name of allNames) {
+      const matchingDefs = sprints.filter((s) => s.name === name || s.id === name);
+      if (matchingDefs.length > 0 && matchingDefs.every((d) => getEffectiveSprintStatus(d) === 'completed')) {
+        count++;
+      }
+    }
+    return count;
+  }, [items, sprints]);
+
   const treeNodes = useMemo<PivotTreeNode[]>(() => {
     // Collect distinct sprint names
     const sprintNamesFromItems = items
@@ -197,7 +216,13 @@ export function usePivotTree({
     const allDistinctSprints = sortSprintNames(
       Array.from(new Set([...sprintNamesFromDefinitions, ...sprintNamesFromItems])),
       sprints
-    );
+    ).filter((sprintName) => {
+      if (!hideCompletedSprints) return true;
+      if (activeScope.sprintName === sprintName) return true;
+      const matchingDefs = sprints.filter((s) => s.name === sprintName || s.id === sprintName);
+      if (matchingDefs.length === 0) return true;
+      return !matchingDefs.every((d) => getEffectiveSprintStatus(d) === 'completed');
+    });
 
     // Unassigned items (no sprint)
     const hasUnassignedItems = items.some((i) => !i.metadata?.sprint || String(i.metadata.sprint).trim() === '');
@@ -441,7 +466,7 @@ export function usePivotTree({
         };
       });
     }
-  }, [items, projects, sprints, pivotMode, scopedProjectSlug, projectSettings]);
+  }, [items, projects, sprints, pivotMode, scopedProjectSlug, projectSettings, hideCompletedSprints, activeScope.sprintName]);
 
   const selectScope = useCallback(
     (scope: TreeFilterScope) => {
@@ -465,6 +490,7 @@ export function usePivotTree({
     pivotMode,
     setPivotMode,
     treeNodes,
+    completedSprintCount,
     activeScope,
     selectScope,
     clearScope,
