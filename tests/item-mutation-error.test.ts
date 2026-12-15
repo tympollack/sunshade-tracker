@@ -3,6 +3,7 @@ import {
   formatWeeklyCapacityBreakdown,
   ItemMutationError,
   parseItemMutationError,
+  parseMutationWarnings,
   toItemMutationError,
 } from '@/lib/item-mutation-error';
 import { saveModalItem } from '@/lib/save-modal-item';
@@ -131,5 +132,71 @@ describe('BUG-TRK-SURFACE-ASSIGNMENT-CAPACITY-ERROR: item mutation error parsing
     expect(mutErr.code).toBe('WEEKLY_CAPACITY_EXCEEDED');
     expect(mutErr.message).toBe('Exceeds 20-hour weekly capacity');
     expect(mutErr.formattedCapacitySummary).toContain('1,200,000 / 1,200,000 tokens');
+  });
+
+  it('parses generic overridable refusal envelope and completion warnings in saveModalItem', async () => {
+    const refusalRes = new Response(
+      JSON.stringify({
+        code: 'COOLDOWN_ACTIVE',
+        error: 'Reassignment cooldown active',
+        overridable: true,
+        details: { cooldown_until: '2026-12-14T00:00:00Z' },
+      }),
+      { status: 429, headers: { 'Content-Type': 'application/json' } }
+    );
+    const parsed = await parseItemMutationError(refusalRes);
+    expect(parsed.overridable).toBe(true);
+    expect(parsed.code).toBe('COOLDOWN_ACTIVE');
+
+    const warnings = parseMutationWarnings({
+      warnings: [{ code: 'MINT_REFUSED', message: 'Mint ceiling reached', mint_status: 'refused' }],
+    });
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0].code).toBe('MINT_REFUSED');
+
+    const item: WorkItem = {
+      id: 'item-warn-1',
+      tenant_id: 't-1',
+      project_id: 'p-1',
+      item_type: 'task',
+      status: 'in_progress',
+      title: 'Complete With Warning',
+      order_index: 1000,
+      metadata: {},
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+
+    const onWarnings = vi.fn();
+    const apiFetch = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          success: true,
+          item: { ...item, status: 'complete', metadata: { mint_status: 'refused' } },
+          warnings: [{ code: 'MINT_REFUSED', message: 'Mint ceiling reached', mint_status: 'refused' }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+
+    await saveModalItem({
+      itemId: 'item-warn-1',
+      updates: { status: 'complete', override_guard: true },
+      items: [item],
+      editingItem: item,
+      allProjects: [{ id: 'p-1', slug: 'tracker', name: 'Tracker' }],
+      projectSlug: 'tracker',
+      tenantSlug: 'pym-energy',
+      setItems: vi.fn(),
+      setEditingItem: vi.fn(),
+      setBulkToast: vi.fn(),
+      onWarnings,
+      fetchData: vi.fn(),
+      apiFetch,
+    });
+
+    expect(onWarnings).toHaveBeenCalledWith([
+      expect.objectContaining({ code: 'MINT_REFUSED', mint_status: 'refused' }),
+    ]);
   });
 });

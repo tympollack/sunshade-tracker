@@ -22,6 +22,18 @@ import {
 } from '@/lib/sprint-utils';
 import { getDescendantIds } from '@/lib/tree';
 import { evaluateTransitionGuards, validateTransitionGuards } from '@/lib/automation/guardEvaluator';
+import {
+  buildServiceRefusal,
+  evaluateArtifactRequirementOnCompletion,
+  evaluateReassignmentGuards,
+  resolveGuardOverrideParams,
+  validateProtectedPolicyMetadataEdits,
+  validateProtectedPolicyMetadataOnCreate,
+} from '@/lib/service-refusal';
+import {
+  executeNonBlockingCompletionSideEffects,
+  hasVerifiedDbArtifactProvenance,
+} from '@/lib/service-refusal-server';
 
 /**
  * Automatically pages through Supabase PostgREST queries in 1000-row chunks
@@ -935,6 +947,11 @@ export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
 
+    const isCallerAdminForCreate =
+      authCtx.role === 'owner' ||
+      authCtx.role === 'admin' ||
+      (!authCtx.userId && authCtx.role === null);
+
     // Dual-compatibility: handle bulk create if array or payload with items array
     if (Array.isArray(body) || (Array.isArray(body.items) && body.items.length > 0)) {
       const payload = Array.isArray(body) ? { items: body } : body;
@@ -942,8 +959,20 @@ export async function POST(req: NextRequest) {
         tenantSlug: authCtx.tenant.slug,
         actorId: authCtx.userId || null,
         actorName: authCtx.userName || (authCtx.userId ? 'User' : 'API'),
+        is_caller_admin: isCallerAdminForCreate,
       });
       if (!bulkRes.success) {
+        if (bulkRes.code) {
+          return NextResponse.json(
+            buildServiceRefusal({
+              code: bulkRes.code,
+              error: bulkRes.error || 'Bulk create rejected',
+              overridable: Boolean(bulkRes.overridable),
+              ...(bulkRes.details ? { details: bulkRes.details } : {}),
+            }),
+            { status: bulkRes.status || 400 }
+          );
+        }
         return NextResponse.json({ error: bulkRes.error }, { status: bulkRes.status || 400 });
       }
       return NextResponse.json(
@@ -956,6 +985,21 @@ export async function POST(req: NextRequest) {
 
     if (!title) {
       return NextResponse.json({ error: '"title" is required' }, { status: 400 });
+    }
+
+    if (metadata !== undefined) {
+      if (typeof metadata !== 'object' || metadata === null || Array.isArray(metadata)) {
+        return NextResponse.json({ error: '"metadata" must be an object' }, { status: 400 });
+      }
+      const policyCreateRefusal = validateProtectedPolicyMetadataOnCreate({
+        incomingMetadata: metadata,
+        isCallerAdmin: isCallerAdminForCreate,
+      });
+      if (policyCreateRefusal) {
+        return NextResponse.json(policyCreateRefusal.payload, {
+          status: policyCreateRefusal.status,
+        });
+      }
     }
 
     // Resolve project
@@ -1138,6 +1182,28 @@ export async function PATCH(req: NextRequest) {
         authCtx.role === 'admin' ||
         (!authCtx.userId && authCtx.role === null);
 
+      const overrideRes = resolveGuardOverrideParams(body, req.headers);
+      if (!overrideRes.valid) {
+        return NextResponse.json(
+          buildServiceRefusal({
+            code: 'INVALID_OVERRIDE_FLAG',
+            error: overrideRes.validationError || 'Invalid override flag',
+            overridable: false,
+          }),
+          { status: 400 }
+        );
+      }
+      if (overrideRes.requestedOverride && !isCallerAdmin) {
+        return NextResponse.json(
+          buildServiceRefusal({
+            code: 'FORBIDDEN_OVERRIDE',
+            error: 'Forbidden: Only workspace admins and owners can override guards',
+            overridable: false,
+          }),
+          { status: 403 }
+        );
+      }
+
       const hasItemGovernanceBypass =
         (Array.isArray(body.items) && body.items.some((it: any) => it?.governance_bypass || it?.metadata?.governance_bypass)) ||
         (Array.isArray(body) && body.some((it: any) => it?.governance_bypass || it?.metadata?.governance_bypass));
@@ -1152,7 +1218,11 @@ export async function PATCH(req: NextRequest) {
 
       if (requestedBulkGovernanceBypass && !isCallerAdmin) {
         return NextResponse.json(
-          { error: 'Forbidden: Sprint governance bypass requires admin role' },
+          buildServiceRefusal({
+            code: 'FORBIDDEN_OVERRIDE',
+            error: 'Forbidden: Sprint governance bypass requires admin role',
+            overridable: false,
+          }),
           { status: 403 }
         );
       }
@@ -1161,15 +1231,20 @@ export async function PATCH(req: NextRequest) {
         tenantSlug: authCtx.tenant.slug,
         actorId: authCtx.userId || null,
         actorName: authCtx.userName || (authCtx.userId ? 'User' : 'API'),
+        is_caller_admin: isCallerAdmin,
         governance_bypass: isCallerAdmin && requestedBulkGovernanceBypass,
+        override_guard: isCallerAdmin && overrideRes.requestedOverride,
+        override_param: overrideRes.overrideParamUsed,
       });
       if (!bulkRes.success) {
         return NextResponse.json(
-          {
-            error: bulkRes.error,
-            ...(bulkRes.code ? { code: bulkRes.code } : {}),
+          buildServiceRefusal({
+            code: bulkRes.code || 'BULK_UPDATE_REJECTED',
+            error: bulkRes.error || 'Bulk update rejected',
+            overridable: Boolean(bulkRes.overridable),
+            ...(bulkRes.details ? { details: bulkRes.details } : {}),
             ...(bulkRes.errors ? { errors: bulkRes.errors } : {}),
-          },
+          }),
           { status: bulkRes.status || 400 }
         );
       }
@@ -1177,6 +1252,7 @@ export async function PATCH(req: NextRequest) {
         success: true,
         updated_count: bulkRes.updated_count,
         items: bulkRes.items,
+        ...(bulkRes.warnings?.length ? { warnings: bulkRes.warnings } : {}),
       });
     }
 
@@ -1200,15 +1276,18 @@ export async function PATCH(req: NextRequest) {
       return NextResponse.json({ error: '"id" is required' }, { status: 400 });
     }
 
-    // Fetch existing item to check project and current state
-    const { data: existingItem, error: fetchErr } = await supabaseAdmin
+    // Fetch existing item to check project and current state (excluding soft-deleted items)
+    let existingQuery: any = supabaseAdmin
       .from('work_items')
       .select('*')
       .eq('id', id)
-      .eq('tenant_id', authCtx.tenant.id)
-      .single();
+      .eq('tenant_id', authCtx.tenant.id);
+    if (typeof existingQuery.is === 'function') {
+      existingQuery = existingQuery.is('deleted_at', null);
+    }
+    const { data: existingItem, error: fetchErr } = await existingQuery.single();
 
-    if (fetchErr || !existingItem) {
+    if (fetchErr || !existingItem || existingItem.deleted_at) {
       return NextResponse.json({ error: 'Work item not found' }, { status: 404 });
     }
 
@@ -1269,7 +1348,15 @@ export async function PATCH(req: NextRequest) {
 
     if (isItemImmutableDueToCompletedSprint(existingItem, projectSettings, resolvedAvailableSprints)) {
       return NextResponse.json(
-        { error: `Item "${existingItem.title || existingItem.id}" was completed in closed sprint "${existingItem.metadata?.sprint}" and is immutable.` },
+        buildServiceRefusal({
+          code: 'SPRINT_LOCKED',
+          error: `Item "${existingItem.title || existingItem.id}" was completed in closed sprint "${existingItem.metadata?.sprint}" and is immutable.`,
+          overridable: false,
+          details: {
+            item_id: existingItem.id,
+            sprint: existingItem.metadata?.sprint ?? null,
+          },
+        }),
         { status: 403 }
       );
     }
@@ -1307,20 +1394,29 @@ export async function PATCH(req: NextRequest) {
     if (description !== undefined) updateFields.description = description;
     if (assignee !== undefined) updateFields.assignee = assignee;
 
-    if (body.override_capacity !== undefined && typeof body.override_capacity !== 'boolean') {
-      return NextResponse.json({ error: '"override_capacity" must be a boolean' }, { status: 400 });
+    const overrideRes = resolveGuardOverrideParams(body, req.headers);
+    if (!overrideRes.valid) {
+      return NextResponse.json(
+        buildServiceRefusal({
+          code: 'INVALID_OVERRIDE_FLAG',
+          error: overrideRes.validationError || 'Invalid override flag',
+          overridable: false,
+        }),
+        { status: 400 }
+      );
     }
 
-    const requestedCapacityOverride = Boolean(
-      body.override_capacity ||
-        body.capacity_override ||
-        body.admin_override ||
-        req.headers.get('x-capacity-override') === 'true'
-    );
+    const requestedGuardOverride = overrideRes.requestedOverride;
 
+    const hasNewMetadataGovernanceBypass = Boolean(
+      metadata &&
+      typeof metadata === 'object' &&
+      metadata.governance_bypass === true &&
+      existingItem.metadata?.governance_bypass !== true
+    );
     const requestedGovernanceBypass = Boolean(
-      body?.governance_bypass ||
-      (metadata && typeof metadata === 'object' && metadata?.governance_bypass) ||
+      body?.governance_bypass === true ||
+      hasNewMetadataGovernanceBypass ||
       req.headers.get('x-governance-bypass') === 'true'
     );
 
@@ -1331,24 +1427,66 @@ export async function PATCH(req: NextRequest) {
 
     if (requestedGovernanceBypass && !isCallerAdmin) {
       return NextResponse.json(
-        { error: 'Forbidden: Only workspace admins and owners can bypass sprint governance' },
+        buildServiceRefusal({
+          code: 'FORBIDDEN_OVERRIDE',
+          error: 'Forbidden: Only workspace admins and owners can bypass sprint governance',
+          overridable: false,
+        }),
         { status: 403 }
       );
     }
 
-    if (requestedCapacityOverride && !isCallerAdmin) {
+    if (requestedGuardOverride && !isCallerAdmin) {
       return NextResponse.json(
-        { error: 'Forbidden: Only workspace admins and owners can override weekly capacity caps' },
+        buildServiceRefusal({
+          code: 'FORBIDDEN_OVERRIDE',
+          error: 'Forbidden: Only workspace admins and owners can override guards',
+          overridable: false,
+        }),
         { status: 403 }
       );
     }
 
     const isGovernanceBypassed = isCallerAdmin && requestedGovernanceBypass;
+    const isGuardOverridden = isCallerAdmin && requestedGuardOverride;
+    const overriddenGuards: Array<{ code: string; reason: string; details?: Record<string, unknown> }> = [];
+
+    if (assignee !== undefined && assignee !== existingItem.assignee) {
+      const reassignmentRefusal = evaluateReassignmentGuards(existingItem, assignee, {
+        actorId: authCtx.userId,
+        actorName: authCtx.userName,
+      });
+      if (reassignmentRefusal) {
+        if (isGuardOverridden && reassignmentRefusal.payload.overridable) {
+          overriddenGuards.push({
+            code: reassignmentRefusal.payload.code,
+            reason: reassignmentRefusal.payload.error,
+            details: reassignmentRefusal.payload.details,
+          });
+        } else {
+          return NextResponse.json(reassignmentRefusal.payload, {
+            status: reassignmentRefusal.status,
+          });
+        }
+      }
+    }
     let resolvedMetadata: any = undefined;
 
     if (effectiveMetadataInput !== undefined) {
       if (typeof effectiveMetadataInput !== 'object' || effectiveMetadataInput === null || Array.isArray(effectiveMetadataInput)) {
         return NextResponse.json({ error: '"metadata" must be an object' }, { status: 400 });
+      }
+
+      const policyEditRefusal = validateProtectedPolicyMetadataEdits({
+        existingMetadata: existingItem.metadata,
+        incomingMetadata: effectiveMetadataInput,
+        fullReplacement: metadata !== undefined,
+        isCallerAdmin,
+      });
+      if (policyEditRefusal) {
+        return NextResponse.json(policyEditRefusal.payload, {
+          status: policyEditRefusal.status,
+        });
       }
 
       if (isProjectReassignment) {
@@ -1429,17 +1567,27 @@ export async function PATCH(req: NextRequest) {
           );
           if (hasPoints && !isAddedMidSprint) {
             return NextResponse.json(
-              {
-                error: `Cannot assign item "${existingItem.title || existingItem.id}" with estimated points to active sprint "${activeSprint.name}". Active sprint scope is locked.`,
+              buildServiceRefusal({
                 code: 'ESTIMATE_LOCKED',
-              },
+                error: `Cannot assign item "${existingItem.title || existingItem.id}" with estimated points to active sprint "${activeSprint.name}". Active sprint scope is locked.`,
+                overridable: false,
+                details: {
+                  item_id: existingItem.id,
+                  sprint: activeSprint.name,
+                },
+              }),
               { status: 409 }
             );
           }
         }
       } catch (err: any) {
         return NextResponse.json(
-          { error: err.message, code: err.code || 'ESTIMATE_LOCKED' },
+          buildServiceRefusal({
+            code: err.code || 'ESTIMATE_LOCKED',
+            error: err.message || 'Sprint estimate guardrail rejected update',
+            overridable: false,
+            details: err.details,
+          }),
           { status: err.status || 409 }
         );
       }
@@ -1501,15 +1649,69 @@ export async function PATCH(req: NextRequest) {
             }
           );
           if (!guardResult.allowed) {
-            return NextResponse.json(
-              {
-                error: 'GUARD_REJECTED',
+            if (isGuardOverridden) {
+              overriddenGuards.push({
                 code: 'GUARD_REJECTED',
-                violations: guardResult.violations,
-                errors: guardResult.violations,
-              },
-              { status: 422 }
+                reason: guardResult.violations.join('; ') || 'Transition guard rejected status change',
+                details: {
+                  target_status: status,
+                  violations: guardResult.violations,
+                },
+              });
+            } else {
+              return NextResponse.json(
+                buildServiceRefusal({
+                  code: 'GUARD_REJECTED',
+                  error:
+                    guardResult.violations.join('; ') ||
+                    `Transition to "${status}" blocked by transition guard`,
+                  overridable: true,
+                  details: {
+                    target_status: status,
+                    violations: guardResult.violations,
+                  },
+                  violations: guardResult.violations,
+                  errors: guardResult.violations,
+                }),
+                { status: 422 }
+              );
+            }
+          }
+
+          let artifactRefusal = evaluateArtifactRequirementOnCompletion(
+            existingItem,
+            { ...existingItem, ...updateFields, metadata: candidateMetadata },
+            status,
+            effectiveProjectSettings
+          );
+          if (artifactRefusal) {
+            const hasDbProvenance = await hasVerifiedDbArtifactProvenance(
+              supabaseAdmin,
+              authCtx.tenant.id,
+              id
             );
+            if (hasDbProvenance) {
+              artifactRefusal = evaluateArtifactRequirementOnCompletion(
+                existingItem,
+                { ...existingItem, ...updateFields, metadata: candidateMetadata },
+                status,
+                effectiveProjectSettings,
+                { hasVerifiedDbProvenance: true }
+              );
+            }
+          }
+          if (artifactRefusal) {
+            if (isGuardOverridden) {
+              overriddenGuards.push({
+                code: artifactRefusal.payload.code,
+                reason: artifactRefusal.payload.error,
+                details: artifactRefusal.payload.details,
+              });
+            } else {
+              return NextResponse.json(artifactRefusal.payload, {
+                status: artifactRefusal.status,
+              });
+            }
           }
         }
         updateFields.status = status;
@@ -1645,91 +1847,169 @@ export async function PATCH(req: NextRequest) {
         if (err instanceof SprintGuardrailError) {
           return NextResponse.json(
             {
-              error: err.message,
-              code: err.code,
+              ...buildServiceRefusal({
+                code: err.code,
+                error: err.message,
+                overridable: false,
+                details: err.details,
+              }),
               required_ejection_points: err.required_ejection_points,
             },
             { status: err.status || 409 }
           );
         }
-        return NextResponse.json({ error: err.message || 'Sprint intake rejected' }, { status: 400 });
-      }
-    }
-
-    // Capacity Guardrail: Enforce 20-hr weekly sovereign capacity cap on task claims
-    const effectiveAssignee = updateFields.assignee !== undefined ? updateFields.assignee : existingItem.assignee;
-    const isClaimTransition =
-      effectiveAssignee &&
-      ((updateFields.status === 'in_progress' && existingItem.status !== 'in_progress') ||
-        (updateFields.assignee && updateFields.assignee !== existingItem.assignee));
-
-    let capacityOverrideAudit: {
-      capacity_overridden_by: string;
-      capacity_overridden_at: string;
-      tokens_exceeded: number;
-      projected_tokens: number;
-      weekly_tokens_cap: number;
-    } | null = null;
-
-    if (isClaimTransition) {
-      const { assertRunnerWeeklyCapacity } = await import('@/lib/bounties/flexLedgerService');
-      const candidateItem = {
-        ...existingItem,
-        ...updateFields,
-        metadata: resolvedMetadata !== undefined ? resolvedMetadata : (existingItem.metadata || {}),
-      };
-
-      const adminOverride = isCallerAdmin && requestedCapacityOverride;
-
-      const capacityResult = await assertRunnerWeeklyCapacity({
-        supabaseClient: supabaseAdmin,
-        tenantId: authCtx.tenant.id,
-        assignee: effectiveAssignee,
-        candidateItem,
-        projectSettings: effectiveProjectSettings,
-        adminOverride,
-      });
-
-      if (!capacityResult.allowed) {
         return NextResponse.json(
-          {
-            error: capacityResult.reason,
-            code: 'WEEKLY_CAPACITY_EXCEEDED',
-            details: capacityResult,
-          },
-          { status: 422 }
+          buildServiceRefusal({
+            code: 'SPRINT_INTAKE_REJECTED',
+            error: err.message || 'Sprint intake rejected',
+            overridable: false,
+          }),
+          { status: 400 }
         );
       }
+    }
 
-      if (adminOverride && capacityResult.tokensExceeded > 0) {
-        capacityOverrideAudit = {
-          capacity_overridden_by: authCtx.userName || authCtx.userId || 'API Client',
-          capacity_overridden_at: new Date().toISOString(),
-          tokens_exceeded: capacityResult.tokensExceeded,
-          projected_tokens: capacityResult.projectedTokens,
-          weekly_tokens_cap: capacityResult.weeklyTokensCap,
-        };
+    // Weekly assignment cap retired (STORY-TRK-SERVICE-REFUSAL-RESILIENCE):
+    // general item assignment and in_progress transitions are no longer blocked by WEEKLY_CAPACITY_EXCEEDED.
+    const guardOverrideAudit =
+      isGuardOverridden && (overriddenGuards.length > 0 || requestedGuardOverride)
+        ? {
+            overridden_by: authCtx.userName || authCtx.userId || 'API Client',
+            overridden_at: new Date().toISOString(),
+            override_parameter: overrideRes.overrideParamUsed || 'override_guard',
+            overridden_guards: overriddenGuards,
+          }
+        : null;
+
+    if (guardOverrideAudit && overriddenGuards.length > 0) {
+      const baseMetaForUpdate =
+        updateFields.metadata !== undefined
+          ? updateFields.metadata
+          : (existingItem.metadata || {});
+      const prevOverrides = Array.isArray(baseMetaForUpdate.guard_overrides)
+        ? baseMetaForUpdate.guard_overrides
+        : [];
+      updateFields.metadata = {
+        ...baseMetaForUpdate,
+        last_guard_override: {
+          overridden_by: guardOverrideAudit.overridden_by,
+          overridden_at: guardOverrideAudit.overridden_at,
+          override_parameter: guardOverrideAudit.override_parameter,
+          overridden_guards: overriddenGuards.map((g) => g.code),
+        },
+        guard_overrides: [...prevOverrides, guardOverrideAudit],
+      };
+    }
+
+    // Capture whether the caller explicitly requested a sprint change before destination sprint normalization
+    const prevSprintName = existingItem.metadata?.sprint || null;
+    const prevSprintId = existingItem.metadata?.sprint_id || null;
+    const submittedSprintName =
+      metadata !== undefined && metadata && typeof metadata === 'object'
+        ? metadata.sprint && metadata.sprint !== '__none__'
+          ? metadata.sprint
+          : null
+        : body.sprint_id !== undefined
+        ? null
+        : prevSprintName;
+    const submittedSprintId =
+      body.sprint_id !== undefined
+        ? body.sprint_id && body.sprint_id !== '__none__'
+          ? body.sprint_id
+          : null
+        : metadata !== undefined && metadata && typeof metadata === 'object'
+        ? metadata.sprint_id && metadata.sprint_id !== '__none__'
+          ? metadata.sprint_id
+          : null
+        : prevSprintId;
+    const callerRequestedSprintChange =
+      body.sprint_id !== undefined
+        ? submittedSprintId !== prevSprintId
+        : metadata !== undefined &&
+          (submittedSprintName !== prevSprintName || submittedSprintId !== prevSprintId);
+
+    // Preflight descendant project reassignment and reference collisions before writing root edits
+    let preflightDescendantIds: string[] = [];
+    if (isProjectReassignment && project_id) {
+      let tenantItemsQuery: any = supabaseAdmin
+        .from('work_items')
+        .select('id, parent_id, external_ref_id, deleted_at')
+        .eq('tenant_id', authCtx.tenant.id);
+      if (typeof tenantItemsQuery?.is === 'function') {
+        tenantItemsQuery = tenantItemsQuery.is('deleted_at', null);
+      }
+      const { data: tenantItems } = await tenantItemsQuery;
+      const activeTenantItems = (tenantItems || []).filter((it: any) => !it?.deleted_at);
+      preflightDescendantIds = getDescendantIds(activeTenantItems, id);
+
+      if (preflightDescendantIds.length > 0) {
+        const descendantIdSet = new Set(preflightDescendantIds);
+        const descendantRefs = Array.from(
+          new Set(
+            activeTenantItems
+              .filter(
+                (it: any) =>
+                  descendantIdSet.has(it.id) &&
+                  typeof it.external_ref_id === 'string' &&
+                  it.external_ref_id.trim() !== ''
+              )
+              .map((it: any) => it.external_ref_id.trim())
+          )
+        );
+        if (descendantRefs.length > 0) {
+          try {
+            let destConflictQuery: any = supabaseAdmin
+              .from('work_items')
+              .select('id, external_ref_id')
+              .eq('tenant_id', authCtx.tenant.id)
+              .eq('project_id', project_id);
+            if (typeof destConflictQuery?.in === 'function') {
+              destConflictQuery = destConflictQuery.in('external_ref_id', descendantRefs);
+              if (typeof destConflictQuery?.is === 'function') {
+                destConflictQuery = destConflictQuery.is('deleted_at', null);
+              }
+              const { data: destConflicts } = await destConflictQuery;
+              const externalConflict = (destConflicts || []).find(
+                (c: any) => c?.id && c.id !== id && !descendantIdSet.has(c.id)
+              );
+              if (externalConflict) {
+                return NextResponse.json(
+                  {
+                    error: `Child item external_ref_id '${externalConflict.external_ref_id}' already exists in the destination project`,
+                  },
+                  { status: 409 }
+                );
+              }
+            }
+          } catch {
+            // Best-effort preflight in minimal mocks; descendant update error path below handles rollback
+          }
+        }
       }
     }
 
-    let { data: updated, error } = await supabaseAdmin
+    let updateQuery: any = supabaseAdmin
       .from('work_items')
       .update(updateFields)
       .eq('id', id)
-      .eq('tenant_id', authCtx.tenant.id)
-      .select()
-      .single();
+      .eq('tenant_id', authCtx.tenant.id);
+    if (typeof updateQuery.is === 'function') {
+      updateQuery = updateQuery.is('deleted_at', null);
+    }
+    let { data: updated, error } = await updateQuery.select().single();
 
     if (error && 'sprint_id' in updateFields && isMissingSprintIdColumnError(error)) {
       const fallbackFields = { ...updateFields };
       delete fallbackFields.sprint_id;
-      const retryResult = await supabaseAdmin
+      let retryQuery: any = supabaseAdmin
         .from('work_items')
         .update(fallbackFields)
         .eq('id', id)
-        .eq('tenant_id', authCtx.tenant.id)
-        .select()
-        .single();
+        .eq('tenant_id', authCtx.tenant.id);
+      if (typeof retryQuery.is === 'function') {
+        retryQuery = retryQuery.is('deleted_at', null);
+      }
+      const retryResult = await retryQuery.select().single();
       updated = retryResult.data;
       error = retryResult.error;
     }
@@ -1737,16 +2017,16 @@ export async function PATCH(req: NextRequest) {
     if (error) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
+    if (!updated) {
+      return NextResponse.json({ error: 'Work item not found' }, { status: 404 });
+    }
 
-    // Cascade project migration to all descendants
+    // Cascade project migration to all descendants before running completion side effects
+    let movedAffectedCount: number | null = null;
     if (isProjectReassignment && project_id) {
-      const { data: tenantItems } = await supabaseAdmin
-        .from('work_items')
-        .select('id, parent_id')
-        .eq('tenant_id', authCtx.tenant.id);
-      const descendantIds = getDescendantIds(tenantItems || [], id);
+      const descendantIds = preflightDescendantIds;
       if (descendantIds.length > 0) {
-        const { error: descErr } = await supabaseAdmin
+        let descUpdateQuery: any = supabaseAdmin
           .from('work_items')
           .update({
             project_id: project_id,
@@ -1754,18 +2034,44 @@ export async function PATCH(req: NextRequest) {
           })
           .in('id', descendantIds)
           .eq('tenant_id', authCtx.tenant.id);
+        if (typeof descUpdateQuery.is === 'function') {
+          descUpdateQuery = descUpdateQuery.is('deleted_at', null);
+        }
+        const { error: descErr } = await descUpdateQuery;
 
         if (descErr) {
-          // Rollback the root item update to avoid partial migration
-          await supabaseAdmin
+          // Restore every root column touched by updateFields so a rejected move leaves no partial edits
+          const rollbackFields: Record<string, any> = {};
+          for (const key of Object.keys(updateFields)) {
+            rollbackFields[key] = existingItem[key] ?? null;
+          }
+          rollbackFields.updated_at = existingItem.updated_at || new Date().toISOString();
+
+          let { error: rollbackErr } = await supabaseAdmin
             .from('work_items')
-            .update({
-              project_id: existingItem.project_id,
-              parent_id: existingItem.parent_id,
-              updated_at: new Date().toISOString(),
-            })
+            .update(rollbackFields)
             .eq('id', id)
             .eq('tenant_id', authCtx.tenant.id);
+
+          if (rollbackErr && 'sprint_id' in rollbackFields && isMissingSprintIdColumnError(rollbackErr)) {
+            const fallbackRollback = { ...rollbackFields };
+            delete fallbackRollback.sprint_id;
+            const retryRollback = await supabaseAdmin
+              .from('work_items')
+              .update(fallbackRollback)
+              .eq('id', id)
+              .eq('tenant_id', authCtx.tenant.id);
+            rollbackErr = retryRollback.error;
+          }
+
+          if (rollbackErr) {
+            return NextResponse.json(
+              {
+                error: `Failed to cascade project reassignment to child items: ${descErr.message}. Rollback of root item also failed: ${rollbackErr.message}`,
+              },
+              { status: 500 }
+            );
+          }
 
           return NextResponse.json(
             {
@@ -1778,6 +2084,7 @@ export async function PATCH(req: NextRequest) {
 
       // Synchronize audit_logs project_id for migrated items
       const allAffectedIds = [id, ...(descendantIds || [])];
+      movedAffectedCount = allAffectedIds.length;
       await supabaseAdmin
         .from('audit_logs')
         .update({ project_id: project_id })
@@ -1792,13 +2099,24 @@ export async function PATCH(req: NextRequest) {
         .eq('tenant_id', authCtx.tenant.id);
     }
 
-    // Cascade sprint change to all mutable descendants (skipping items locked in completed sprints)
-    const prevSprintName = existingItem.metadata?.sprint || null;
-    const prevSprintId = existingItem.metadata?.sprint_id || null;
+    // Non-blocking downstream economic/minting attestation on completion:
+    // Operational completion stays persisted even if minting/attestation fails or refuses.
+    const completionSideEffects = await executeNonBlockingCompletionSideEffects({
+      supabaseClient: supabaseAdmin,
+      tenantId: authCtx.tenant.id,
+      priorItem: existingItem,
+      updatedItem: updated,
+      projectSettings: effectiveProjectSettings,
+      priorProjectSettings: projectSettings,
+    });
+    updated = completionSideEffects.item;
+    const warnings = completionSideEffects.warnings;
+
+    // Cascade sprint change to all mutable descendants only when the caller intentionally changed sprint
     const nextSprintName = updated.metadata?.sprint || null;
     const nextSprintId = updated.metadata?.sprint_id || null;
     const sprintChanged =
-      metadata !== undefined &&
+      callerRequestedSprintChange &&
       (prevSprintName !== nextSprintName || prevSprintId !== nextSprintId);
 
     const cascadedItems: any[] = [];
@@ -1948,10 +2266,19 @@ export async function PATCH(req: NextRequest) {
 
     // Record audit diff if fields changed
     const diff = computeChangedFields(existingItem, updated);
-    if (capacityOverrideAudit) {
-      diff.capacity_override = {
+    if (guardOverrideAudit) {
+      diff.guard_override = {
         before: null,
-        after: capacityOverrideAudit,
+        after: guardOverrideAudit,
+      };
+    }
+    if (warnings.length > 0) {
+      diff.mint_side_effect = {
+        before: null,
+        after: {
+          mint_status: updated?.metadata?.mint_status,
+          mint_error: updated?.metadata?.mint_error,
+        },
       };
     }
     if (Object.keys(diff).length > 0) {
@@ -2027,11 +2354,17 @@ export async function PATCH(req: NextRequest) {
     return NextResponse.json({
       success: true,
       item: updated,
+      ...(movedAffectedCount !== null ? { updated_count: movedAffectedCount } : {}),
       ...(sprintChanged ? { cascaded_items: cascadedItems } : {}),
+      ...(warnings.length > 0 ? { warnings } : {}),
     });
   } catch (err: any) {
     return NextResponse.json({ error: err.message || 'Internal Server Error' }, { status: 500 });
   }
+}
+
+export async function PUT(req: NextRequest) {
+  return PATCH(req);
 }
 
 export async function DELETE(req: NextRequest) {

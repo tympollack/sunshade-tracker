@@ -1,3 +1,7 @@
+import type { MutationWarning } from '@/lib/service-refusal';
+
+export type { MutationWarning };
+
 export interface WeeklyCapacityDetails {
   allowed?: boolean;
   weeklyTokensCap?: number;
@@ -18,7 +22,9 @@ export interface ParsedItemMutationError {
   status: number;
   code?: string;
   error: string;
+  overridable?: boolean;
   errors?: string[];
+  violations?: string[];
   details?: WeeklyCapacityDetails & Record<string, any>;
   formattedCapacitySummary?: string;
 }
@@ -82,7 +88,9 @@ export function formatWeeklyCapacityBreakdown(
 export class ItemMutationError extends Error {
   public readonly status: number;
   public readonly code?: string;
+  public readonly overridable?: boolean;
   public readonly errors?: string[];
+  public readonly violations?: string[];
   public readonly details?: WeeklyCapacityDetails & Record<string, any>;
   public readonly formattedCapacitySummary?: string;
 
@@ -91,10 +99,29 @@ export class ItemMutationError extends Error {
     this.name = 'ItemMutationError';
     this.status = parsed.status;
     this.code = parsed.code;
+    this.overridable = parsed.overridable;
     this.errors = parsed.errors;
+    this.violations = parsed.violations;
     this.details = parsed.details;
     this.formattedCapacitySummary = parsed.formattedCapacitySummary;
   }
+}
+
+export function parseMutationWarnings(body: any): MutationWarning[] {
+  if (!body || typeof body !== 'object' || !Array.isArray(body.warnings)) {
+    return [];
+  }
+  return body.warnings
+    .filter(
+      (w: unknown): w is Record<string, any> =>
+        Boolean(w && typeof w === 'object' && typeof (w as any).message === 'string')
+    )
+    .map((w: Record<string, any>) => ({
+      code: typeof w.code === 'string' ? w.code : 'MUTATION_WARNING',
+      message: w.message,
+      ...(typeof w.mint_status === 'string' ? { mint_status: w.mint_status as MutationWarning['mint_status'] } : {}),
+      ...(w.details && typeof w.details === 'object' ? { details: w.details } : {}),
+    }));
 }
 
 export async function parseItemMutationError(
@@ -106,6 +133,10 @@ export async function parseItemMutationError(
     body && typeof body === 'object' && typeof body.code === 'string'
       ? body.code
       : undefined;
+  const overridable =
+    body && typeof body === 'object' && typeof body.overridable === 'boolean'
+      ? body.overridable
+      : undefined;
   const rawError =
     body && typeof body === 'object' && typeof body.error === 'string' && body.error.trim()
       ? body.error.trim()
@@ -116,19 +147,24 @@ export async function parseItemMutationError(
     body && typeof body === 'object' && Array.isArray(body.errors)
       ? body.errors.filter((e: unknown): e is string => typeof e === 'string' && e.trim().length > 0)
       : undefined;
+  const violations =
+    body && typeof body === 'object' && Array.isArray(body.violations)
+      ? body.violations.filter((e: unknown): e is string => typeof e === 'string' && e.trim().length > 0)
+      : undefined;
   const details =
     body && typeof body === 'object' && body.details && typeof body.details === 'object'
       ? (body.details as WeeklyCapacityDetails & Record<string, any>)
       : undefined;
 
-  const formattedCapacitySummary =
-    code === 'WEEKLY_CAPACITY_EXCEEDED' ? formatWeeklyCapacityBreakdown(details) : undefined;
+  const formattedCapacitySummary = formatWeeklyCapacityBreakdown(details);
 
   return {
     status: res.status,
     code,
     error: rawError,
+    overridable,
     errors,
+    violations,
     details,
     formattedCapacitySummary,
   };
@@ -143,19 +179,20 @@ export function toItemMutationError(
       status: err.status,
       code: err.code,
       error: err.message,
+      overridable: err.overridable,
       errors: err.errors,
+      violations: err.violations,
       details: err.details,
       formattedCapacitySummary:
-        err.formattedCapacitySummary ||
-        (err.code === 'WEEKLY_CAPACITY_EXCEEDED'
-          ? formatWeeklyCapacityBreakdown(err.details)
-          : undefined),
+        err.formattedCapacitySummary || formatWeeklyCapacityBreakdown(err.details),
     };
   }
 
   if (err && typeof err === 'object') {
     const anyErr = err as Record<string, any>;
     const code = typeof anyErr.code === 'string' ? anyErr.code : undefined;
+    const overridable =
+      typeof anyErr.overridable === 'boolean' ? anyErr.overridable : undefined;
     const details =
       anyErr.details && typeof anyErr.details === 'object' ? anyErr.details : undefined;
     const message =
@@ -169,14 +206,14 @@ export function toItemMutationError(
       status: typeof anyErr.status === 'number' ? anyErr.status : 500,
       code,
       error: message,
+      overridable,
       errors: Array.isArray(anyErr.errors) ? anyErr.errors : undefined,
+      violations: Array.isArray(anyErr.violations) ? anyErr.violations : undefined,
       details,
       formattedCapacitySummary:
         typeof anyErr.formattedCapacitySummary === 'string'
           ? anyErr.formattedCapacitySummary
-          : code === 'WEEKLY_CAPACITY_EXCEEDED'
-          ? formatWeeklyCapacityBreakdown(details)
-          : undefined,
+          : formatWeeklyCapacityBreakdown(details),
     };
   }
 

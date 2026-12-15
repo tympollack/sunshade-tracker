@@ -1,7 +1,12 @@
 import { WorkItem } from '@/types/tracker';
-import { reassignWorkItemProject } from '@/app/actions/trackerActions';
+import type { reassignWorkItemProject } from '@/app/actions/trackerActions';
 import { broadcastItemMutation } from '@/lib/sync-channel';
-import { ItemMutationError, parseItemMutationError } from '@/lib/item-mutation-error';
+import {
+  ItemMutationError,
+  MutationWarning,
+  parseItemMutationError,
+  parseMutationWarnings,
+} from '@/lib/item-mutation-error';
 
 export interface ProjectSummary {
   id: string;
@@ -11,7 +16,7 @@ export interface ProjectSummary {
 
 export interface SaveModalItemParams {
   itemId: string;
-  updates: Partial<WorkItem> & { override_capacity?: boolean };
+  updates: Partial<WorkItem> & { override_guard?: boolean; override_capacity?: boolean };
   items: WorkItem[];
   editingItem: WorkItem | null;
   allProjects: ProjectSummary[];
@@ -21,6 +26,7 @@ export interface SaveModalItemParams {
   setItems: React.Dispatch<React.SetStateAction<WorkItem[]>>;
   setEditingItem: React.Dispatch<React.SetStateAction<WorkItem | null>>;
   setBulkToast: (msg: string | null) => void;
+  onWarnings?: (warnings: MutationWarning[]) => void;
   fetchData: () => Promise<void> | void;
   apiFetch?: (path: string, options?: RequestInit) => Promise<Response>;
   reassignProjectFn?: typeof reassignWorkItemProject;
@@ -39,6 +45,7 @@ export async function saveModalItem({
   setItems,
   setEditingItem,
   setBulkToast,
+  onWarnings,
   fetchData,
   apiFetch = (path, options) =>
     fetch(path, {
@@ -50,7 +57,7 @@ export async function saveModalItem({
         ...(options?.headers || {}),
       },
     }),
-  reassignProjectFn = reassignWorkItemProject,
+  reassignProjectFn,
   broadcastMutationFn = broadcastItemMutation,
 }: SaveModalItemParams): Promise<void> {
   const existingItem = items.find((it) => it.id === itemId) || editingItem;
@@ -63,43 +70,95 @@ export async function saveModalItem({
   );
 
   if (isMovingProject && updates.project_id) {
-    const moveResult = await reassignProjectFn(itemId, updates.project_id, tenantSlug, {
-      status: updates.status,
-      item_type: updates.item_type,
-      metadata: updates.metadata,
-    });
-    if (!moveResult.success) {
-      throw new Error(moveResult.error || 'Failed to reassign work item project');
-    }
+    let updatedCount: number | undefined;
 
-    const { override_capacity: _overrideCap, ...otherUpdates } = updates;
-    delete otherUpdates.project_id;
-    if (otherUpdates.status === updates.status) delete otherUpdates.status;
-    if (otherUpdates.item_type === updates.item_type) delete otherUpdates.item_type;
-    if (updates.metadata) delete otherUpdates.metadata;
-    if (Object.keys(otherUpdates).length > 0) {
+    if (reassignProjectFn) {
+      const moveResult = await reassignProjectFn(itemId, updates.project_id, tenantSlug, {
+        status: updates.status,
+        item_type: updates.item_type,
+        metadata: updates.metadata,
+        assignee: updates.assignee,
+        override_guard: updates.override_guard,
+        override_capacity: updates.override_capacity,
+      });
+      if (!moveResult.success) {
+        if (moveResult.code) {
+          throw new ItemMutationError({
+            status: moveResult.status || 422,
+            code: moveResult.code,
+            error: moveResult.error || 'Failed to reassign work item project',
+            overridable: moveResult.overridable,
+            details: moveResult.details,
+            errors: moveResult.violations,
+            violations: moveResult.violations,
+          });
+        }
+        throw new Error(moveResult.error || 'Failed to reassign work item project');
+      }
+      updatedCount = moveResult.updatedCount;
+      if (Array.isArray(moveResult.warnings) && moveResult.warnings.length > 0) {
+        onWarnings?.(moveResult.warnings);
+      }
+
+      const { override_guard: _overrideGuard, override_capacity: _overrideCap, ...otherUpdates } = updates;
+      delete otherUpdates.project_id;
+      if (otherUpdates.status === updates.status) delete otherUpdates.status;
+      if (otherUpdates.item_type === updates.item_type) delete otherUpdates.item_type;
+      if (updates.metadata) delete otherUpdates.metadata;
+      if (otherUpdates.assignee === updates.assignee) delete otherUpdates.assignee;
+      if (Object.keys(otherUpdates).length > 0) {
+        const res = await apiFetch('/api/v1/items', {
+          method: 'PATCH',
+          body: JSON.stringify({
+            id: itemId,
+            ...otherUpdates,
+            ...(updates.override_guard
+              ? { override_guard: true }
+              : updates.override_capacity
+              ? { override_capacity: true }
+              : {}),
+          }),
+        });
+        if (!res.ok) {
+          const parsedErr = await parseItemMutationError(res, 'Failed to save changes');
+          throw new ItemMutationError(parsedErr);
+        }
+        const movePatchData = await res.json().catch(() => null);
+        const moveWarnings = parseMutationWarnings(movePatchData);
+        if (moveWarnings.length > 0) {
+          onWarnings?.(moveWarnings);
+        }
+      }
+    } else {
+      // Single atomic PATCH validates reassignment guards, policy metadata, transition/artifact guards,
+      // destination schema, descendant cascade, and completion minting side effects before persisting.
       const res = await apiFetch('/api/v1/items', {
         method: 'PATCH',
-        body: JSON.stringify({
-          id: itemId,
-          ...otherUpdates,
-          ...(updates.override_capacity ? { override_capacity: true } : {}),
-        }),
+        body: JSON.stringify({ id: itemId, ...updates }),
       });
       if (!res.ok) {
         const parsedErr = await parseItemMutationError(res, 'Failed to save changes');
         throw new ItemMutationError(parsedErr);
       }
+      const movePatchData = await res.json().catch(() => null);
+      if (typeof movePatchData?.updated_count === 'number') {
+        updatedCount = movePatchData.updated_count;
+      }
+      const moveWarnings = parseMutationWarnings(movePatchData);
+      if (moveWarnings.length > 0) {
+        onWarnings?.(moveWarnings);
+      }
     }
 
     const destProject = allProjects.find((p) => p.id === updates.project_id);
-    const childCount = Math.max(0, (moveResult.updatedCount ?? 1) - 1);
+    const { getDescendantIds } = await import('@/lib/tree');
+    const descendantIds = new Set(getDescendantIds(items, itemId));
+    const childCount =
+      typeof updatedCount === 'number' ? Math.max(0, updatedCount - 1) : descendantIds.size;
     setBulkToast(`Moved item and ${childCount} child task${childCount !== 1 ? 's' : ''} to ${destProject?.name || 'new project'}`);
     setTimeout(() => setBulkToast(null), 4000);
 
     // Optimistically remove migrated item and its descendants from local project state
-    const { getDescendantIds } = await import('@/lib/tree');
-    const descendantIds = new Set(getDescendantIds(items, itemId));
     const removedIdSet = new Set([itemId, ...descendantIds]);
     setItems((prev) => prev.filter((it) => !removedIdSet.has(it.id)));
 
@@ -123,7 +182,11 @@ export async function saveModalItem({
   }
 
   const data = await res.json().catch(() => ({}));
-  const { override_capacity: _overrideCap, ...cleanUpdates } = updates;
+  const warnings = parseMutationWarnings(data);
+  if (warnings.length > 0) {
+    onWarnings?.(warnings);
+  }
+  const { override_guard: _overrideGuard, override_capacity: _overrideCap, ...cleanUpdates } = updates;
   const itemUpdates = { ...cleanUpdates, ...(data?.item || {}) };
 
   // Normal save (within same project)

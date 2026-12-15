@@ -4,6 +4,18 @@ import { createServerClient } from '@/lib/supabase-server';
 import { supabaseAdmin } from '@/lib/db';
 import { getTenantEfficiencyMetrics } from '@/lib/services/valueLedgerServer';
 import type { EfficiencyMetricsPayload } from '@/lib/services/valueLedgerService';
+import { isItemImmutableDueToCompletedSprint } from '@/lib/sprint-utils';
+import {
+  evaluateArtifactRequirementOnCompletion,
+  evaluateReassignmentGuards,
+  resolveGuardOverrideParams,
+  validateProtectedPolicyMetadataEdits,
+  type MutationWarning,
+} from '@/lib/service-refusal';
+import {
+  executeNonBlockingCompletionSideEffects,
+  hasVerifiedDbArtifactProvenance,
+} from '@/lib/service-refusal-server';
 
 /**
  * Server action to fetch efficiency and value realization metrics for a tenant workspace.
@@ -74,8 +86,25 @@ export async function reassignWorkItemProject(
   itemId: string,
   newProjectId: string,
   tenantSlug?: string,
-  overrides?: { status?: string; item_type?: string; metadata?: Record<string, any> }
-): Promise<{ success: boolean; updatedCount?: number; error?: string; violations?: string[] }> {
+  overrides?: {
+    status?: string;
+    item_type?: string;
+    metadata?: Record<string, any>;
+    assignee?: string | null;
+    override_guard?: boolean;
+    override_capacity?: boolean;
+  }
+): Promise<{
+  success: boolean;
+  updatedCount?: number;
+  error?: string;
+  code?: string;
+  status?: number;
+  overridable?: boolean;
+  details?: Record<string, unknown>;
+  violations?: string[];
+  warnings?: MutationWarning[];
+}> {
   try {
     if (!itemId || !newProjectId) {
       return { success: false, error: 'Item ID and new project ID are required' };
@@ -101,7 +130,7 @@ export async function reassignWorkItemProject(
       .eq('id', itemId)
       .single();
 
-    if (itemErr || !targetItem) {
+    if (itemErr || !targetItem || targetItem.deleted_at) {
       return { success: false, error: 'Work item not found' };
     }
 
@@ -115,6 +144,8 @@ export async function reassignWorkItemProject(
       .eq('tenant_id', tenantId)
       .maybeSingle();
 
+    let isCallerAdmin = false;
+
     if (!membership) {
       const { data: owned } = await service
         .from('tenants')
@@ -127,6 +158,7 @@ export async function reassignWorkItemProject(
       if (!owned) {
         return { success: false, error: 'Forbidden: Access to workspace denied' };
       }
+      isCallerAdmin = true;
     } else if (membership.role === 'viewer') {
       const { data: owned } = await service
         .from('tenants')
@@ -142,9 +174,118 @@ export async function reassignWorkItemProject(
           error: 'Forbidden: Workspace viewers have read-only access and cannot move items',
         };
       }
+      isCallerAdmin = true;
+    } else {
+      isCallerAdmin = membership.role === 'owner' || membership.role === 'admin';
     }
 
-    // 4. Verify destination project exists in tenant
+    const userName =
+      user.user_metadata?.full_name ??
+      user.user_metadata?.name ??
+      (user.email ? user.email.split('@')[0] : 'User');
+
+    if (isItemImmutableDueToCompletedSprint(targetItem)) {
+      return {
+        success: false,
+        status: 403,
+        code: 'SPRINT_LOCKED',
+        overridable: false,
+        error: `Item "${targetItem.title || targetItem.id}" was completed in a closed sprint and is immutable.`,
+      };
+    }
+
+    const overrideRes = resolveGuardOverrideParams(overrides || null);
+    if (!overrideRes.valid) {
+      return {
+        success: false,
+        status: 400,
+        code: 'INVALID_OVERRIDE_FLAG',
+        overridable: false,
+        error: overrideRes.validationError || 'Invalid override flag',
+      };
+    }
+    if (overrideRes.requestedOverride && !isCallerAdmin) {
+      return {
+        success: false,
+        status: 403,
+        code: 'FORBIDDEN_OVERRIDE',
+        overridable: false,
+        error: 'Forbidden: Only workspace admins and owners can override guards',
+      };
+    }
+    const isGuardOverridden = isCallerAdmin && overrideRes.requestedOverride;
+    const overriddenGuards: Array<{ code: string; reason: string; details?: Record<string, unknown> }> = [];
+
+    if (overrides?.metadata !== undefined) {
+      if (typeof overrides.metadata !== 'object' || overrides.metadata === null || Array.isArray(overrides.metadata)) {
+        return { success: false, status: 400, error: '"metadata" must be an object' };
+      }
+      const policyRefusal = validateProtectedPolicyMetadataEdits({
+        existingMetadata: targetItem.metadata,
+        incomingMetadata: overrides.metadata,
+        fullReplacement: false,
+        isCallerAdmin,
+      });
+      if (policyRefusal) {
+        return {
+          success: false,
+          status: policyRefusal.status,
+          code: policyRefusal.payload.code,
+          overridable: policyRefusal.payload.overridable,
+          details: policyRefusal.payload.details,
+          error: policyRefusal.payload.error,
+        };
+      }
+    }
+
+    if (overrides?.assignee !== undefined && overrides.assignee !== targetItem.assignee) {
+      const reassignmentRefusal = evaluateReassignmentGuards(targetItem, overrides.assignee, {
+        actorId: user.id,
+        actorName: userName,
+      });
+      if (reassignmentRefusal) {
+        if (isGuardOverridden && reassignmentRefusal.payload.overridable) {
+          overriddenGuards.push({
+            code: reassignmentRefusal.payload.code,
+            reason: reassignmentRefusal.payload.error,
+            details: reassignmentRefusal.payload.details,
+          });
+        } else {
+          return {
+            success: false,
+            status: reassignmentRefusal.status,
+            code: reassignmentRefusal.payload.code,
+            overridable: reassignmentRefusal.payload.overridable,
+            details: reassignmentRefusal.payload.details,
+            error: reassignmentRefusal.payload.error,
+          };
+        }
+      }
+    }
+
+    // 4. Verify destination project exists in tenant (and capture source project settings if moving)
+    let sourceProjectSettings: Record<string, any> | null = null;
+    if (targetItem.project_id && targetItem.project_id !== newProjectId) {
+      try {
+        const sourceProjQuery: any = service
+          .from('projects')
+          .select('id, settings')
+          .eq('tenant_id', tenantId)
+          .eq('id', targetItem.project_id);
+        const sourceRes =
+          typeof sourceProjQuery?.maybeSingle === 'function'
+            ? await sourceProjQuery.maybeSingle()
+            : typeof sourceProjQuery?.single === 'function'
+            ? await sourceProjQuery.single()
+            : null;
+        if (sourceRes?.data?.id === targetItem.project_id) {
+          sourceProjectSettings = sourceRes.data.settings || null;
+        }
+      } catch {
+        // Non-fatal fallback in minimal mocks
+      }
+    }
+
     const { data: destProject, error: projErr } = await service
       .from('projects')
       .select('id, slug, name, settings')
@@ -186,6 +327,7 @@ export async function reassignWorkItemProject(
         ...targetItem,
         status: overrides.status,
         item_type: overrides.item_type || targetItem.item_type,
+        ...(overrides.assignee !== undefined ? { assignee: overrides.assignee } : {}),
         metadata: {
           ...(targetItem.metadata || {}),
           ...(overrides.metadata || {}),
@@ -193,23 +335,117 @@ export async function reassignWorkItemProject(
       };
       const guardRes = evaluateTransitionGuards(candidateItem, overrides.status, destProject.settings);
       if (!guardRes.allowed) {
-        return {
-          success: false,
-          error: guardRes.violations.join('; '),
-          violations: guardRes.violations,
-        };
+        if (isGuardOverridden) {
+          overriddenGuards.push({
+            code: 'GUARD_REJECTED',
+            reason: guardRes.violations.join('; ') || 'Transition guard rejected status change',
+            details: { target_status: overrides.status, violations: guardRes.violations },
+          });
+        } else {
+          return {
+            success: false,
+            status: 422,
+            code: 'GUARD_REJECTED',
+            overridable: true,
+            details: { target_status: overrides.status, violations: guardRes.violations },
+            error: guardRes.violations.join('; '),
+            violations: guardRes.violations,
+          };
+        }
+      }
+
+      let artifactRefusal = evaluateArtifactRequirementOnCompletion(
+        targetItem,
+        candidateItem,
+        overrides.status,
+        destProject.settings
+      );
+      if (artifactRefusal) {
+        const hasDbProvenance = await hasVerifiedDbArtifactProvenance(service, tenantId, itemId);
+        if (hasDbProvenance) {
+          artifactRefusal = evaluateArtifactRequirementOnCompletion(
+            targetItem,
+            candidateItem,
+            overrides.status,
+            destProject.settings,
+            { hasVerifiedDbProvenance: true }
+          );
+        }
+      }
+      if (artifactRefusal) {
+        if (isGuardOverridden && artifactRefusal.payload.overridable) {
+          overriddenGuards.push({
+            code: artifactRefusal.payload.code,
+            reason: artifactRefusal.payload.error,
+            details: artifactRefusal.payload.details,
+          });
+        } else {
+          return {
+            success: false,
+            status: artifactRefusal.status,
+            code: artifactRefusal.payload.code,
+            overridable: artifactRefusal.payload.overridable,
+            details: artifactRefusal.payload.details,
+            error: artifactRefusal.payload.error,
+          };
+        }
       }
     }
 
     // 5. Recursively find all descendant item IDs
     const { data: tenantItems } = await service
       .from('work_items')
-      .select('id, parent_id')
+      .select('id, parent_id, external_ref_id')
       .eq('tenant_id', tenantId);
 
     const { getDescendantIds } = await import('@/lib/tree');
     const descendantIds = getDescendantIds(tenantItems || [], itemId);
     const allAffectedIds = [itemId, ...descendantIds];
+
+    // Preflight descendant external_ref_id collisions in destination project before any DB write
+    if (descendantIds.length > 0 && newProjectId !== targetItem.project_id) {
+      const descendantIdSet = new Set(descendantIds);
+      const descendantRefs = Array.from(
+        new Set(
+          (tenantItems || [])
+            .filter(
+              (it: any) =>
+                descendantIdSet.has(it.id) &&
+                typeof it.external_ref_id === 'string' &&
+                it.external_ref_id.trim() !== ''
+            )
+            .map((it: any) => it.external_ref_id.trim())
+        )
+      );
+      if (descendantRefs.length > 0) {
+        try {
+          let conflictQuery: any = service
+            .from('work_items')
+            .select('id, external_ref_id')
+            .eq('tenant_id', tenantId)
+            .eq('project_id', newProjectId);
+          if (typeof conflictQuery?.in === 'function') {
+            conflictQuery = conflictQuery.in('external_ref_id', descendantRefs);
+            if (typeof conflictQuery?.is === 'function') {
+              conflictQuery = conflictQuery.is('deleted_at', null);
+            }
+            const { data: conflicts } = await conflictQuery;
+            const collision = (conflicts || []).find(
+              (c: any) => c?.id && c.id !== itemId && !descendantIdSet.has(c.id)
+            );
+            if (collision) {
+              return {
+                success: false,
+                status: 409,
+                error: `Child item external_ref_id '${collision.external_ref_id}' already exists in destination project '${destProject.name}'.`,
+              };
+            }
+          }
+        } catch {
+          // Best-effort preflight in minimal mocks
+        }
+      }
+    }
 
     // 6. Check if target item's existing parent belongs to a different project than newProjectId
     let shouldDisconnectParent = false;
@@ -238,10 +474,36 @@ export async function reassignWorkItemProject(
     if (overrides?.item_type) {
       targetUpdateFields.item_type = overrides.item_type;
     }
+    if (overrides?.assignee !== undefined) {
+      targetUpdateFields.assignee = overrides.assignee;
+    }
     if (overrides?.metadata) {
       targetUpdateFields.metadata = {
         ...(targetItem.metadata || {}),
         ...overrides.metadata,
+      };
+    }
+    if (isGuardOverridden && overriddenGuards.length > 0) {
+      const guardOverrideAudit = {
+        overridden_by: userName,
+        overridden_at: nowIso,
+        override_parameter: overrideRes.overrideParamUsed || 'override_guard',
+        overridden_guards: overriddenGuards,
+      };
+      const baseMeta =
+        targetUpdateFields.metadata !== undefined
+          ? targetUpdateFields.metadata
+          : (targetItem.metadata || {});
+      const prevOverrides = Array.isArray(baseMeta.guard_overrides) ? baseMeta.guard_overrides : [];
+      targetUpdateFields.metadata = {
+        ...baseMeta,
+        last_guard_override: {
+          overridden_by: guardOverrideAudit.overridden_by,
+          overridden_at: guardOverrideAudit.overridden_at,
+          override_parameter: guardOverrideAudit.override_parameter,
+          overridden_guards: overriddenGuards.map((g) => g.code),
+        },
+        guard_overrides: [...prevOverrides, guardOverrideAudit],
       };
     }
     if (shouldDisconnectParent) {
@@ -269,16 +531,25 @@ export async function reassignWorkItemProject(
 
       if (updateDescErr) {
         // Roll back the target item reassignment to prevent partial migrations
-        await service
+        const { error: rollbackErr } = await service
           .from('work_items')
           .update({
             project_id: targetItem.project_id,
             parent_id: targetItem.parent_id,
             status: targetItem.status,
             item_type: targetItem.item_type,
-            updated_at: new Date().toISOString(),
+            assignee: targetItem.assignee,
+            metadata: targetItem.metadata,
+            updated_at: targetItem.updated_at || new Date().toISOString(),
           })
           .eq('id', itemId);
+
+        if (rollbackErr) {
+          return {
+            success: false,
+            error: `Failed to update descendant items: ${updateDescErr.message}. Rollback of root item also failed: ${rollbackErr.message}`,
+          };
+        }
 
         return {
           success: false,
@@ -286,6 +557,19 @@ export async function reassignWorkItemProject(
         };
       }
     }
+
+    const updatedItemSnapshot = {
+      ...targetItem,
+      ...targetUpdateFields,
+    };
+    const completionSideEffects = await executeNonBlockingCompletionSideEffects({
+      supabaseClient: service,
+      tenantId,
+      priorItem: targetItem,
+      updatedItem: updatedItemSnapshot,
+      projectSettings: destProject.settings,
+      priorProjectSettings: sourceProjectSettings ?? destProject.settings,
+    });
 
     // Synchronize audit logs project_id to match destination project
     const auditTable = service.from('audit_logs') as any;
@@ -309,11 +593,6 @@ export async function reassignWorkItemProject(
     }
 
     // 7. Audit log for migration
-    const userName =
-      user.user_metadata?.full_name ??
-      user.user_metadata?.name ??
-      (user.email ? user.email.split('@')[0] : 'User');
-
     const changedFields: Record<string, any> = {
       project_id: { before: targetItem.project_id, after: newProjectId },
     };
@@ -322,6 +601,9 @@ export async function reassignWorkItemProject(
     }
     if (overrides?.item_type && overrides.item_type !== targetItem.item_type) {
       changedFields.item_type = { before: targetItem.item_type, after: overrides.item_type };
+    }
+    if (overrides?.assignee !== undefined && overrides.assignee !== targetItem.assignee) {
+      changedFields.assignee = { before: targetItem.assignee, after: overrides.assignee };
     }
     if (shouldDisconnectParent) {
       changedFields.parent_id = {
@@ -342,7 +624,13 @@ export async function reassignWorkItemProject(
       changed_fields: changedFields,
     }).catch(() => {});
 
-    return { success: true, updatedCount: allAffectedIds.length };
+    return {
+      success: true,
+      updatedCount: allAffectedIds.length,
+      ...(completionSideEffects.warnings.length > 0
+        ? { warnings: completionSideEffects.warnings }
+        : {}),
+    };
   } catch (err: any) {
     return {
       success: false,

@@ -29,7 +29,10 @@ export interface ProjectModalsProps {
   // Editing item
   editingItem: WorkItem | null;
   setEditingItem: (item: WorkItem | null) => void;
-  handleSaveModalItem: (id: string, updates: Partial<WorkItem> & { override_capacity?: boolean }) => Promise<void>;
+  handleSaveModalItem: (
+    id: string,
+    updates: Partial<WorkItem> & { override_guard?: boolean; override_capacity?: boolean }
+  ) => Promise<void>;
   handleDeleteItem: (id: string) => Promise<boolean | void>;
   handleModalCreateChildItem: (payload: QuickAddPayload) => Promise<WorkItem | void>;
   fetchData: () => Promise<void>;
