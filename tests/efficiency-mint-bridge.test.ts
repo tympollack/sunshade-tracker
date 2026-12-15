@@ -174,9 +174,10 @@ describe('Dual-Recipient Efficiency Mint Bridge Service', () => {
     });
   });
 
-  describe('attestAndMintEfficiencyYield RPC bridge', () => {
-    it('skips RPC call when item is completely ineligible', async () => {
+  describe('attestAndMintEfficiencyYield Bounty Engine gateway', () => {
+    it('skips gateway call when item is completely ineligible (personal_organizer or non-completed)', async () => {
       const mockClient = { rpc: vi.fn() };
+      const mockFetch = vi.fn();
       const choreItem: WorkItemWithProjectMode = {
         id: 'chore-skip',
         project_id: 'p-personal',
@@ -184,66 +185,148 @@ describe('Dual-Recipient Efficiency Mint Bridge Service', () => {
         status: 'complete',
       };
 
-      const res = await attestAndMintEfficiencyYield(mockClient, choreItem);
+      const res = await attestAndMintEfficiencyYield(mockClient, choreItem, {
+        bountyEngineUrl: 'https://bounty.sunshade.icu',
+        serviceToken: 'svc-token',
+        fetchFn: mockFetch as any,
+      });
       expect(res.status).toBe('skipped');
+      expect(mockFetch).not.toHaveBeenCalled();
       expect(mockClient.rpc).not.toHaveBeenCalled();
+
+      const openItem: WorkItemWithProjectMode = {
+        id: 'open-skip',
+        project_id: 'p-standard',
+        project_ledger_mode: 'standard_workspace',
+        status: 'in_progress',
+      };
+      const openRes = await attestAndMintEfficiencyYield(mockClient, openItem, {
+        bountyEngineUrl: 'https://bounty.sunshade.icu',
+        serviceToken: 'svc-token',
+        fetchFn: mockFetch as any,
+      });
+      expect(openRes.status).toBe('skipped');
+      expect(mockFetch).not.toHaveBeenCalled();
     });
 
-    it('invokes attest_and_mint_efficiency_yield RPC with exact parameter mapping for verified item', async () => {
-      const mockRpc = vi.fn().mockResolvedValue({
-        data: {
-          status: 'attested',
-          attestation: {
-            id: 'attestation-uuid-1',
-            work_item_id: 'item-uuid-1',
-            upkeep_tokens_minted: 3000,
-            bounty_tokens_minted: 12000,
-          },
-        },
-        error: null,
-      });
-      const mockClient = { rpc: mockRpc };
+    it('posts raw domain facts to Bounty Engine POST /api/v1/bounties/attest with Idempotency-Key and never invokes direct RPC', async () => {
+      const mockRpc = vi.fn();
+      const mockClient = { rpc: mockRpc, schema: vi.fn(() => ({ rpc: mockRpc })) };
+
+      const mockFetch = vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            success: true,
+            status: 'attested',
+            attestation: {
+              id: 'attestation-uuid-1',
+              work_item_id: 'item-uuid-1',
+              upkeep_tokens_minted: 3000,
+              bounty_tokens_minted: 12000,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      );
 
       const verifiedItem: WorkItemWithProjectMode = {
         id: 'item-uuid-1',
         tenant_id: 'tenant-uuid-1',
         project_id: 'project-uuid-1',
+        external_ref_id: 'TASK-TRK-1',
+        item_type: 'task',
         project_ledger_mode: 'audited_production',
         status: 'complete',
         assignee: 'tympollack',
         assignee_id: 'user-uuid-99',
         metadata: {
+          story_points: 5,
+          complexity: 3,
           commit_sha: 'commit-abcdef123456',
         },
       };
 
-      const res = await attestAndMintEfficiencyYield(mockClient, verifiedItem);
-      expect(mockRpc).toHaveBeenCalledTimes(1);
-      const [rpcName, rpcPayload] = mockRpc.mock.calls[0];
+      const res = await attestAndMintEfficiencyYield(mockClient, verifiedItem, {
+        bountyEngineUrl: 'https://bounty.sunshade.icu/',
+        serviceToken: 'internal-svc-secret',
+        fetchFn: mockFetch as any,
+      });
 
-      expect(rpcName).toBe('attest_and_mint_efficiency_yield');
-      expect(rpcPayload.p_work_item_id).toBe('item-uuid-1');
-      expect(rpcPayload.p_tenant_id).toBe('tenant-uuid-1');
-      expect(rpcPayload.p_project_id).toBe('project-uuid-1');
-      expect(rpcPayload.p_assignee).toBe('tympollack');
-      expect(rpcPayload.p_recipient_user_id).toBe('user-uuid-99');
-      expect(rpcPayload.p_upkeep_hours).toBe(0.05);
-      expect(rpcPayload.p_bounty_hours).toBe(0.20);
-      expect(rpcPayload.p_neglect_multiplier).toBe(1.0);
-      expect(rpcPayload.p_artifact_type).toBe('commit_sha');
-      expect(rpcPayload.p_artifact_ref).toBe('commit-abcdef123456');
+      expect(mockRpc).not.toHaveBeenCalled();
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+
+      const [calledUrl, calledInit] = mockFetch.mock.calls[0];
+      expect(calledUrl).toBe('https://bounty.sunshade.icu/api/v1/bounties/attest');
+      expect(calledInit.method).toBe('POST');
+      expect(calledInit.redirect).toBe('manual');
+      expect(calledInit.headers).toMatchObject({
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer internal-svc-secret',
+        'Idempotency-Key': 'complete:item-uuid-1',
+      });
+
+      const sentBody = JSON.parse(calledInit.body);
+      expect(sentBody).toMatchObject({
+        work_item_id: 'item-uuid-1',
+        tenant_id: 'tenant-uuid-1',
+        project_id: 'project-uuid-1',
+        assignee: 'tympollack',
+        recipient_user_id: 'user-uuid-99',
+        story_points: 5,
+        complexity: 3,
+        item_type: 'task',
+        artifact_type: 'commit_sha',
+        artifact_ref: 'commit-abcdef123456',
+        external_ref_id: 'TASK-TRK-1',
+      });
+      // Tracker must send raw domain facts and leave token/multiplier calculation to Bounty Engine
+      expect(sentBody.p_upkeep_hours).toBeUndefined();
+      expect(sentBody.p_bounty_hours).toBeUndefined();
+      expect(sentBody.upkeep_hours).toBeUndefined();
+      expect(sentBody.bounty_hours).toBeUndefined();
+      expect(sentBody.neglect_multiplier).toBeUndefined();
 
       expect(res.status).toBe('attested');
       expect(res.attestation?.id).toBe('attestation-uuid-1');
     });
 
-    it('throws error when RPC returns database error', async () => {
-      const mockRpc = vi.fn().mockResolvedValue({
-        data: null,
-        error: { message: 'Unique violation on work_item_id' },
-      });
-      const mockClient = { rpc: mockRpc };
+    it('falls back to HUB_API_URL when BOUNTY_ENGINE_URL is unset', async () => {
+      const prevBountyUrl = process.env.BOUNTY_ENGINE_URL;
+      const prevHubApiUrl = process.env.HUB_API_URL;
+      const prevToken = process.env.BOUNTY_ENGINE_API_KEY;
+      delete process.env.BOUNTY_ENGINE_URL;
+      process.env.HUB_API_URL = 'https://hub-stag.sunshade.icu';
+      process.env.BOUNTY_ENGINE_API_KEY = 'hub-bootstrap-token';
 
+      try {
+        const mockFetch = vi.fn().mockResolvedValue(
+          new Response(JSON.stringify({ status: 'attested', attestation: { id: 'att-hub' } }), {
+            status: 200,
+          })
+        );
+        const item: WorkItemWithProjectMode = {
+          id: 'item-hub-fallback',
+          tenant_id: 't-1',
+          project_id: 'p-1',
+          status: 'complete',
+          metadata: { commit_sha: 'commit-abcdef123456' },
+        };
+
+        const res = await attestAndMintEfficiencyYield({}, item, { fetchFn: mockFetch as any });
+        expect(res.status).toBe('attested');
+        expect(mockFetch.mock.calls[0][0]).toBe('https://hub-stag.sunshade.icu/api/v1/bounties/attest');
+        expect(mockFetch.mock.calls[0][1].headers.Authorization).toBe('Bearer hub-bootstrap-token');
+      } finally {
+        if (prevBountyUrl === undefined) delete process.env.BOUNTY_ENGINE_URL;
+        else process.env.BOUNTY_ENGINE_URL = prevBountyUrl;
+        if (prevHubApiUrl === undefined) delete process.env.HUB_API_URL;
+        else process.env.HUB_API_URL = prevHubApiUrl;
+        if (prevToken === undefined) delete process.env.BOUNTY_ENGINE_API_KEY;
+        else process.env.BOUNTY_ENGINE_API_KEY = prevToken;
+      }
+    });
+
+    it('throws structured BountyAttestationError on non-2xx, timeout, or missing service token', async () => {
       const item: WorkItemWithProjectMode = {
         id: 'item-fail',
         project_id: 'p-1',
@@ -252,9 +335,53 @@ describe('Dual-Recipient Efficiency Mint Bridge Service', () => {
         metadata: { commit_sha: 'commit-abcdef123456' },
       };
 
-      await expect(attestAndMintEfficiencyYield(mockClient, item)).rejects.toThrow(
-        'RPC attest_and_mint_efficiency_yield failed: Unique violation on work_item_id'
+      const failFetch = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ error: 'Upstream ledger unavailable' }), { status: 503 })
       );
+
+      await expect(
+        attestAndMintEfficiencyYield({}, item, {
+          bountyEngineUrl: 'https://bounty.sunshade.icu',
+          serviceToken: 'svc-token',
+          fetchFn: failFetch as any,
+        })
+      ).rejects.toThrow('Bounty Engine attestation failed (HTTP 503): Upstream ledger unavailable');
+
+      const abortFetch = vi.fn().mockRejectedValue(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+      await expect(
+        attestAndMintEfficiencyYield({}, item, {
+          bountyEngineUrl: 'https://bounty.sunshade.icu',
+          serviceToken: 'svc-token',
+          fetchFn: abortFetch as any,
+          timeoutMs: 50,
+        })
+      ).rejects.toThrow('timed out');
+
+      const prevEnvTokens = {
+        BOUNTY_ENGINE_SERVICE_TOKEN: process.env.BOUNTY_ENGINE_SERVICE_TOKEN,
+        BOUNTY_ENGINE_API_KEY: process.env.BOUNTY_ENGINE_API_KEY,
+        ENGINE_API_KEY: process.env.ENGINE_API_KEY,
+        SUNSHADE_INTERNAL_SERVICE_TOKEN: process.env.SUNSHADE_INTERNAL_SERVICE_TOKEN,
+        INTERNAL_SERVICE_TOKEN: process.env.INTERNAL_SERVICE_TOKEN,
+      };
+      delete process.env.BOUNTY_ENGINE_SERVICE_TOKEN;
+      delete process.env.BOUNTY_ENGINE_API_KEY;
+      delete process.env.ENGINE_API_KEY;
+      delete process.env.SUNSHADE_INTERNAL_SERVICE_TOKEN;
+      delete process.env.INTERNAL_SERVICE_TOKEN;
+      try {
+        await expect(
+          attestAndMintEfficiencyYield({}, item, {
+            bountyEngineUrl: 'https://bounty.sunshade.icu',
+            fetchFn: vi.fn() as any,
+          })
+        ).rejects.toThrow('internal service token is not configured');
+      } finally {
+        for (const [k, v] of Object.entries(prevEnvTokens)) {
+          if (v === undefined) delete process.env[k];
+          else process.env[k] = v;
+        }
+      }
     });
 
     it('clamps neglect_multiplier between 1.0 and 3.0 to prevent bounty inflation', () => {
@@ -275,11 +402,11 @@ describe('Dual-Recipient Efficiency Mint Bridge Service', () => {
     });
 
     it('locks authoritative IDs strictly to the verified item, ignoring caller override attempts', async () => {
-      const mockRpc = vi.fn().mockResolvedValue({
-        data: { status: 'attested', attestation: { id: 'att-1' } },
-        error: null,
-      });
-      const mockClient = { rpc: mockRpc };
+      const mockFetch = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ status: 'attested', attestation: { id: 'att-1' } }), {
+          status: 200,
+        })
+      );
 
       const item: WorkItemWithProjectMode = {
         id: 'real-item-id',
@@ -293,21 +420,24 @@ describe('Dual-Recipient Efficiency Mint Bridge Service', () => {
       };
 
       // Attacker passes params attempting to redirect mint to evil IDs
-      await attestAndMintEfficiencyYield(mockClient, item, {
+      await attestAndMintEfficiencyYield({}, item, {
         workItemId: 'evil-work-item-id',
         tenantId: 'evil-tenant-id',
         recipientUserId: 'evil-user-id',
         assignee: 'evil-runner',
+        bountyEngineUrl: 'https://bounty.sunshade.icu',
+        serviceToken: 'svc-token',
+        fetchFn: mockFetch as any,
       } as any);
 
-      expect(mockRpc).toHaveBeenCalledTimes(1);
-      const [, rpcPayload] = mockRpc.mock.calls[0];
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      const sentBody = JSON.parse(mockFetch.mock.calls[0][1].body);
 
-      expect(rpcPayload.p_work_item_id).toBe('real-item-id');
-      expect(rpcPayload.p_tenant_id).toBe('real-tenant-id');
-      expect(rpcPayload.p_project_id).toBe('real-project-id');
-      expect(rpcPayload.p_assignee).toBe('real-runner');
-      expect(rpcPayload.p_recipient_user_id).toBe('real-user-id');
+      expect(sentBody.work_item_id).toBe('real-item-id');
+      expect(sentBody.tenant_id).toBe('real-tenant-id');
+      expect(sentBody.project_id).toBe('real-project-id');
+      expect(sentBody.assignee).toBe('real-runner');
+      expect(sentBody.recipient_user_id).toBe('real-user-id');
     });
   });
 

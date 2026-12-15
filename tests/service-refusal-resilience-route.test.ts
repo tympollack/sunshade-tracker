@@ -381,79 +381,104 @@ describe('TASK-TRK-DECOUPLE-COMPLETION-AND-STANDARDIZE-REFUSALS', () => {
     ]);
   });
 
-  it('persists operational complete status and returns structured warnings when downstream minting refuses or fails', async () => {
+  it('persists operational complete status and returns structured warnings when Bounty Engine attestation refuses or fails', async () => {
     const item = makeExistingItem({
       metadata: { pr_url: 'https://github.com/org/repo/pull/42' },
     });
 
-    // Case 1: Weekly mint ceiling / refusal error from RPC
-    const { capturedUpdates } = setupMocks(item, {
-      rpcImpl: vi.fn().mockResolvedValue({
-        data: null,
-        error: { message: 'Weekly mint ceiling reached for tenant' },
-      }),
-    });
+    const prevBountyUrl = process.env.BOUNTY_ENGINE_URL;
+    const prevBountyKey = process.env.BOUNTY_ENGINE_API_KEY;
+    process.env.BOUNTY_ENGINE_URL = 'https://bounty.sunshade.icu';
+    process.env.BOUNTY_ENGINE_API_KEY = 'test-bounty-key';
 
-    vi.mocked(authGuard.authenticate).mockResolvedValue({
-      errorResponse: null,
-      context: {
-        tenant: { id: 'tenant-1', slug: 'pym-energy' },
-        userId: 'member-1',
-        role: 'member',
-        userName: 'Bob',
-      } as any,
-    });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
 
-    const resRefused = await itemsPATCH(
-      new NextRequest('http://localhost:3000/api/v1/items', {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: 'item-1', status: 'complete' }),
-      })
-    );
+    try {
+      // Case 1: Weekly mint ceiling / refusal error from Bounty Engine
+      const { capturedUpdates } = setupMocks(item);
+      fetchSpy.mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'Weekly mint ceiling reached for tenant' }), {
+          status: 422,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
 
-    expect(resRefused.status).toBe(200);
-    const jsonRefused = await resRefused.json();
-    expect(jsonRefused.success).toBe(true);
-    expect(jsonRefused.item.status).toBe('complete');
-    expect(jsonRefused.item.metadata.mint_status).toBe('refused');
-    expect(jsonRefused.item.metadata.mint_error).toContain('Weekly mint ceiling reached');
-    expect(jsonRefused.warnings).toEqual([
-      expect.objectContaining({
-        code: 'MINT_REFUSED',
-        mint_status: 'refused',
-      }),
-    ]);
-    // Persisted status: complete first, then metadata annotation
-    expect(capturedUpdates[0].status).toBe('complete');
-    expect(capturedUpdates[1].metadata.mint_status).toBe('refused');
+      vi.mocked(authGuard.authenticate).mockResolvedValue({
+        errorResponse: null,
+        context: {
+          tenant: { id: 'tenant-1', slug: 'pym-energy' },
+          userId: 'member-1',
+          role: 'member',
+          userName: 'Bob',
+        } as any,
+      });
 
-    // Case 2: Downstream Hub 503 / timeout -> deferred warning, operational complete preserved in bulk route too
-    setupMocks(item, {
-      rpcImpl: vi.fn().mockRejectedValue(new Error('Hub gateway 503 timeout')),
-    });
+      const resRefused = await itemsPATCH(
+        new NextRequest('http://localhost:3000/api/v1/items', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: 'item-1', status: 'complete' }),
+        })
+      );
 
-    const bulkRes = await bulkPATCH(
-      new NextRequest('http://localhost:3000/api/v1/items/bulk', {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ids: ['item-1'],
-          updates: { status: 'complete' },
+      expect(resRefused.status).toBe(200);
+      const jsonRefused = await resRefused.json();
+      expect(jsonRefused.success).toBe(true);
+      expect(jsonRefused.item.status).toBe('complete');
+      expect(jsonRefused.item.metadata.mint_status).toBe('refused');
+      expect(jsonRefused.item.metadata.mint_error).toContain('Weekly mint ceiling reached');
+      expect(jsonRefused.warnings).toEqual([
+        expect.objectContaining({
+          code: 'MINT_REFUSED',
+          mint_status: 'refused',
         }),
-      })
-    );
-    expect(bulkRes.status).toBe(200);
-    const bulkJson = await bulkRes.json();
-    expect(bulkJson.success).toBe(true);
-    expect(bulkJson.items[0].status).toBe('complete');
-    expect(bulkJson.items[0].metadata.mint_status).toBe('deferred');
-    expect(bulkJson.warnings).toEqual([
-      expect.objectContaining({
-        code: 'MINT_DEFERRED',
-        mint_status: 'deferred',
-      }),
-    ]);
+      ]);
+      expect(fetchSpy).toHaveBeenCalledWith(
+        'https://bounty.sunshade.icu/api/v1/bounties/attest',
+        expect.objectContaining({
+          method: 'POST',
+          headers: expect.objectContaining({
+            Authorization: 'Bearer test-bounty-key',
+            'Idempotency-Key': 'complete:item-1',
+          }),
+        })
+      );
+      // Persisted status: complete first, then metadata annotation
+      expect(capturedUpdates[0].status).toBe('complete');
+      expect(capturedUpdates[1].metadata.mint_status).toBe('refused');
+
+      // Case 2: Downstream Bounty Engine 503 / timeout -> deferred warning, operational complete preserved in bulk route too
+      setupMocks(item);
+      fetchSpy.mockRejectedValueOnce(new Error('Hub gateway 503 timeout'));
+
+      const bulkRes = await bulkPATCH(
+        new NextRequest('http://localhost:3000/api/v1/items/bulk', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ids: ['item-1'],
+            updates: { status: 'complete' },
+          }),
+        })
+      );
+      expect(bulkRes.status).toBe(200);
+      const bulkJson = await bulkRes.json();
+      expect(bulkJson.success).toBe(true);
+      expect(bulkJson.items[0].status).toBe('complete');
+      expect(bulkJson.items[0].metadata.mint_status).toBe('deferred');
+      expect(bulkJson.warnings).toEqual([
+        expect.objectContaining({
+          code: 'MINT_DEFERRED',
+          mint_status: 'deferred',
+        }),
+      ]);
+    } finally {
+      fetchSpy.mockRestore();
+      if (prevBountyUrl === undefined) delete process.env.BOUNTY_ENGINE_URL;
+      else process.env.BOUNTY_ENGINE_URL = prevBountyUrl;
+      if (prevBountyKey === undefined) delete process.env.BOUNTY_ENGINE_API_KEY;
+      else process.env.BOUNTY_ENGINE_API_KEY = prevBountyKey;
+    }
   });
 
   it('rejects non-boolean override_guard with HTTP 400 standardized envelope', async () => {
@@ -484,12 +509,19 @@ describe('TASK-TRK-DECOUPLE-COMPLETION-AND-STANDARDIZE-REFUSALS', () => {
     expect(json.error).toContain('"override_guard" must be a boolean');
   });
 
-  it('scopes completion minting RPC to public schema, preserves concurrent metadata edits, and honors custom terminal statuses', async () => {
-    const publicRpcSpy = vi.fn().mockResolvedValue({
-      data: null,
-      error: { message: 'Weekly mint ceiling reached' },
-    });
-    const schemaCalls: string[] = [];
+  it('routes completion minting through Bounty Engine HTTP gateway without direct RPCs, preserves concurrent metadata edits, and honors custom terminal statuses', async () => {
+    const publicRpcSpy = vi.fn();
+    const prevBountyUrl = process.env.BOUNTY_ENGINE_URL;
+    const prevBountyKey = process.env.BOUNTY_ENGINE_API_KEY;
+    process.env.BOUNTY_ENGINE_URL = 'https://bounty.sunshade.icu';
+    process.env.BOUNTY_ENGINE_API_KEY = 'test-bounty-key';
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: 'Weekly mint ceiling reached' }), {
+        status: 422,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    );
 
     let selectCount = 0;
     const item = makeExistingItem({
@@ -499,7 +531,6 @@ describe('TASK-TRK-DECOUPLE-COMPLETION-AND-STANDARDIZE-REFUSALS', () => {
 
     (supabaseAdmin as any).rpc = vi.fn();
     (supabaseAdmin as any).schema = vi.fn((schemaName: string) => {
-      schemaCalls.push(schemaName);
       if (schemaName === 'public') {
         return { rpc: publicRpcSpy };
       }
@@ -511,7 +542,7 @@ describe('TASK-TRK-DECOUPLE-COMPLETION-AND-STANDARDIZE-REFUSALS', () => {
         return {
           select: vi.fn(() => {
             selectCount++;
-            // Simulate concurrent metadata edit landing while mint RPC was in flight
+            // Simulate concurrent metadata edit landing while attestation request was in flight
             const rowToReturn =
               selectCount >= 2
                 ? {
@@ -585,26 +616,39 @@ describe('TASK-TRK-DECOUPLE-COMPLETION-AND-STANDARDIZE-REFUSALS', () => {
       } as any,
     });
 
-    const res = await itemsPATCH(
-      new NextRequest('http://localhost:3000/api/v1/items', {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: 'item-1', status: 'deployed_live' }),
-      })
-    );
+    try {
+      const res = await itemsPATCH(
+        new NextRequest('http://localhost:3000/api/v1/items', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: 'item-1', status: 'deployed_live' }),
+        })
+      );
 
-    expect(res.status).toBe(200);
-    const json = await res.json();
-    expect(json.item.status).toBe('deployed_live');
-    expect(schemaCalls).toContain('public');
-    expect(publicRpcSpy).toHaveBeenCalledWith(
-      'attest_and_mint_efficiency_yield',
-      expect.objectContaining({ p_work_item_id: 'item-1' })
-    );
-    expect((supabaseAdmin as any).rpc).not.toHaveBeenCalled();
-    expect(json.item.metadata.concurrent_review_note).toBe('Approved by QA during mint');
-    expect(json.item.metadata.mint_status).toBe('refused');
-    expect(json.warnings).toEqual([expect.objectContaining({ code: 'MINT_REFUSED' })]);
+      expect(res.status).toBe(200);
+      const json = await res.json();
+      expect(json.item.status).toBe('deployed_live');
+      expect(publicRpcSpy).not.toHaveBeenCalled();
+      expect((supabaseAdmin as any).rpc).not.toHaveBeenCalled();
+      expect(fetchSpy).toHaveBeenCalledWith(
+        'https://bounty.sunshade.icu/api/v1/bounties/attest',
+        expect.objectContaining({
+          method: 'POST',
+          headers: expect.objectContaining({
+            'Idempotency-Key': 'complete:item-1',
+          }),
+        })
+      );
+      expect(json.item.metadata.concurrent_review_note).toBe('Approved by QA during mint');
+      expect(json.item.metadata.mint_status).toBe('refused');
+      expect(json.warnings).toEqual([expect.objectContaining({ code: 'MINT_REFUSED' })]);
+    } finally {
+      fetchSpy.mockRestore();
+      if (prevBountyUrl === undefined) delete process.env.BOUNTY_ENGINE_URL;
+      else process.env.BOUNTY_ENGINE_URL = prevBountyUrl;
+      if (prevBountyKey === undefined) delete process.env.BOUNTY_ENGINE_API_KEY;
+      else process.env.BOUNTY_ENGINE_API_KEY = prevBountyKey;
+    }
   });
 
   it('rejects bulk payloads on single-item /api/v1/items/[id] PATCH and PUT', async () => {

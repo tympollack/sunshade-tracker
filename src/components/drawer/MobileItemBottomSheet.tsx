@@ -27,6 +27,7 @@ export interface MobileItemBottomSheetProps {
   projectSlug?: string;
   projectSettings?: ProjectSettings | null;
   customMetadataFields?: CustomMetadataFieldDefinition[];
+  onMintRetried?: (updatedItem: WorkItem) => void;
 }
 
 export function MobileItemBottomSheet(props: MobileItemBottomSheetProps) {

@@ -99,6 +99,7 @@ export interface ProjectModalsProps {
   getStatusesForProject?: (projectSlug: string) => StatusDefinition[];
   // Archive in-flight state
   isArchiving?: boolean;
+  onMintRetried?: (updatedItem: WorkItem) => void;
 }
 
 export function ProjectModals(props: ProjectModalsProps) {
@@ -174,6 +175,7 @@ export function ProjectModals(props: ProjectModalsProps) {
     getHierarchyForProject,
     getStatusesForProject,
     isArchiving = false,
+    onMintRetried,
   } = props;
 
   const isAnyModalOpen = Boolean(
@@ -215,6 +217,7 @@ export function ProjectModals(props: ProjectModalsProps) {
         availableSprintDefs={availableSprintDefs}
         hideCompletedSprints={hideCompletedSprints}
         onToggleHideCompletedSprints={onToggleHideCompletedSprints}
+        onMintRetried={onMintRetried}
       />
 
       {!isReadOnly && (

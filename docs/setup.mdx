@@ -97,6 +97,9 @@ Configure these only when you use the related integration.
 | `WEBHOOK_SIGNING_SECRET` | CI runner webhook secret alias checked before `CI_RUNNER_WEBHOOK_SECRET`. |
 | `SUNSHADE_ECOSYSTEM_WEBHOOK_SECRET` | Shared ecosystem webhook secret and fallback for several inbound webhook routes. |
 | `SUNSHADE_WEBHOOK_SECRET` | Shared webhook fallback secret. |
+| `BOUNTY_ENGINE_URL` | Base URL for the Bounty Engine attestation gateway (`POST /api/v1/bounties/attest`). Falls back to `HUB_API_URL`, `NEXT_PUBLIC_HUB_API_URL`, or Hub base URL. |
+| `HUB_API_URL` | Optional co-hosted Hub API URL fallback when `BOUNTY_ENGINE_URL` is unset. |
+| `BOUNTY_ENGINE_API_KEY` | Internal service bearer token sent to `POST /api/v1/bounties/attest` (aliases: `BOUNTY_ENGINE_SERVICE_TOKEN`, `ENGINE_API_KEY`, `SUNSHADE_INTERNAL_SERVICE_TOKEN`). |
 | `ALLOW_LOCAL_WEBHOOKS` | Local-only escape hatch that lets outbound automation webhooks target local or private hosts. Never enable it in production. |
 
 Several webhook routes also accept tenant-specific secrets stored in workspace metadata.

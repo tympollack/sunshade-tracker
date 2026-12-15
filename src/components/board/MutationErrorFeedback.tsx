@@ -104,13 +104,22 @@ export function MutationErrorToast({
 export interface MutationWarningToastProps {
   warnings: MutationWarning[] | null;
   onDismiss: () => void;
+  onRetryMint?: (workItemId: string) => void | Promise<void>;
+  isRetryingMint?: boolean;
 }
+
+const RETRYABLE_MINT_WARNING_CODES = new Set(['MINT_FAILED', 'MINT_DEFERRED', 'MINT_REFUSED']);
 
 /**
  * Non-blocking amber warning toast rendered when a 200 mutation succeeds
  * operationally (e.g., marked complete) but includes downstream side-effect warnings.
  */
-export function MutationWarningToast({ warnings, onDismiss }: MutationWarningToastProps) {
+export function MutationWarningToast({
+  warnings,
+  onDismiss,
+  onRetryMint,
+  isRetryingMint = false,
+}: MutationWarningToastProps) {
   if (!warnings || warnings.length === 0) return null;
 
   return (
@@ -122,16 +131,41 @@ export function MutationWarningToast({ warnings, onDismiss }: MutationWarningToa
     >
       <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
       <div className="flex-1 min-w-0 space-y-1.5">
-        {warnings.map((w, idx) => (
-          <div key={`${w.code}-${idx}`} className="flex items-start gap-2 flex-wrap">
-            {w.code && (
-              <span className="px-1.5 py-0.5 rounded bg-amber-900/90 border border-amber-500/50 font-mono text-[10px] font-semibold text-amber-200 shrink-0">
-                {w.code}
-              </span>
-            )}
-            <p className="font-semibold text-amber-100 leading-snug break-words">{w.message}</p>
-          </div>
-        ))}
+        {warnings.map((w, idx) => {
+          const retryWorkItemId =
+            w.code &&
+            RETRYABLE_MINT_WARNING_CODES.has(w.code) &&
+            typeof w.details?.work_item_id === 'string' &&
+            w.details.work_item_id.trim()
+              ? w.details.work_item_id.trim()
+              : null;
+
+          return (
+            <div key={`${w.code}-${idx}`} className="space-y-1.5">
+              <div className="flex items-start gap-2 flex-wrap">
+                {w.code && (
+                  <span className="px-1.5 py-0.5 rounded bg-amber-900/90 border border-amber-500/50 font-mono text-[10px] font-semibold text-amber-200 shrink-0">
+                    {w.code}
+                  </span>
+                )}
+                <p className="font-semibold text-amber-100 leading-snug break-words">{w.message}</p>
+              </div>
+              {retryWorkItemId && onRetryMint && (
+                <div>
+                  <button
+                    type="button"
+                    onClick={() => onRetryMint(retryWorkItemId)}
+                    disabled={isRetryingMint}
+                    data-testid="toast-retry-mint-btn"
+                    className="inline-flex items-center min-h-[32px] px-3 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/60 text-amber-100 font-semibold text-[11px] transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    {isRetryingMint ? 'Retrying Mint...' : 'Retry Mint'}
+                  </button>
+                </div>
+              )}
+            </div>
+          );
+        })}
       </div>
       <button
         type="button"

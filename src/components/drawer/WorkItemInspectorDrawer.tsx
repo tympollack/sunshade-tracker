@@ -29,6 +29,8 @@ import { normalizeAssignee } from '@/lib/assignee-utils';
 import { TransitionGuardWarningBanner } from '@/components/board/TransitionGuardFeedback';
 import { InlineMutationErrorBanner } from '@/components/board/MutationErrorFeedback';
 import { TransitionChecklist } from '@/components/work-items/TransitionChecklist';
+import { MintAttestationBanner } from '@/components/work-items/MintAttestationBanner';
+import { isItemCompletedInSettings } from '@/lib/sprint-utils';
 import { ParsedItemMutationError, toItemMutationError } from '@/lib/item-mutation-error';
 
 export const RESERVED_METADATA_KEYS = new Set([
@@ -44,6 +46,9 @@ export const RESERVED_METADATA_KEYS = new Set([
   'updated_at',
   'closed_at',
   'deleted_at',
+  'mint_status',
+  'mint_error',
+  'mint_attempted_at',
 ]);
 
 export const CORE_ITEM_KEYS = new Set([
@@ -345,6 +350,7 @@ export interface WorkItemInspectorDrawerProps {
   projectSlug?: string;
   projectSettings?: ProjectSettings | null;
   customMetadataFields?: CustomMetadataFieldDefinition[];
+  onMintRetried?: (updatedItem: WorkItem) => void;
 }
 
 export function WorkItemInspectorDrawer({
@@ -363,6 +369,7 @@ export function WorkItemInspectorDrawer({
   projectSlug,
   projectSettings,
   customMetadataFields,
+  onMintRetried,
 }: WorkItemInspectorDrawerProps) {
   const [copiedLink, setCopiedLink] = useState(false);
   const [title, setTitle] = useState(item?.title || '');
@@ -439,12 +446,12 @@ export function WorkItemInspectorDrawer({
   useEffect(() => {
     if (item) {
       const isSameItem = currentDrawerItemIdRef.current === item.id;
+      const prevConfirmed = lastConfirmedItemRef.current;
       currentDrawerItemIdRef.current = item.id;
       if (!isSameItem || pendingSavesRef.current === 0) {
         lastConfirmedItemRef.current = item;
       }
 
-      setTitle(item.title || '');
       setStatus(item.status || '');
       setAssignee(normalizeAssignee(item.assignee) || '');
       const pts = item.metadata?.story_points ?? item.metadata?.points;
@@ -462,17 +469,28 @@ export function WorkItemInspectorDrawer({
       if (!isSameItem) {
         // Switching to a different item: clear cached hydration details and reset fields from new item
         hydratedDrawerDetailsRef.current = null;
+        setTitle(item.title || '');
         setDescription(item.description || '');
         const meta = item.metadata ? { ...item.metadata } : {};
         setLocalMeta(meta);
         latestMetadataRef.current = meta;
       } else {
-        // Same item updated inline (e.g. delta refresh, status, points or title changed):
-        // Preserve hydrated description and hidden metadata like agent_prompt
-        if (item.description !== undefined && item.description !== null) {
-          setDescription(item.description);
-        } else if (hydratedDrawerDetailsRef.current?.description) {
-          setDescription(hydratedDrawerDetailsRef.current.description);
+        // Same item updated inline (e.g. delta refresh, mint retry, status, points or title changed):
+        // Preserve unsaved local title/description drafts and hydrated hidden metadata like agent_prompt
+        const isTitleDirty = Boolean(prevConfirmed && title !== (prevConfirmed.title || ''));
+        if (!isTitleDirty) {
+          setTitle(item.title || '');
+        }
+
+        const baselineDesc =
+          prevConfirmed?.description ?? hydratedDrawerDetailsRef.current?.description ?? '';
+        const isDescDirty = Boolean(prevConfirmed && description !== baselineDesc);
+        if (!isDescDirty) {
+          if (item.description !== undefined && item.description !== null) {
+            setDescription(item.description);
+          } else if (hydratedDrawerDetailsRef.current?.description) {
+            setDescription(hydratedDrawerDetailsRef.current.description);
+          }
         }
 
         const incomingMeta = item.metadata ? { ...item.metadata } : {};
@@ -924,6 +942,37 @@ export function WorkItemInspectorDrawer({
             overrideTestId="inspector-capacity-override-btn"
           />
         )}
+
+        <MintAttestationBanner
+          item={item}
+          metadata={localMeta}
+          tenantSlug={tenantSlug}
+          isReadOnly={isReadOnly}
+          isCompleted={isItemCompletedInSettings(
+            status,
+            projectSettings ||
+              (availableStatuses.length > 0
+                ? ({ statuses: availableStatuses } as ProjectSettings)
+                : undefined)
+          )}
+          onMintRetried={(updatedItem) => {
+            if (updatedItem?.metadata) {
+              const nextMeta = { ...updatedItem.metadata };
+              setLocalMeta(nextMeta);
+              latestMetadataRef.current = nextMeta;
+              if (
+                hydratedDrawerDetailsRef.current &&
+                hydratedDrawerDetailsRef.current.id === updatedItem.id
+              ) {
+                hydratedDrawerDetailsRef.current.metadata = nextMeta;
+              }
+            }
+            if (currentDrawerItemIdRef.current === updatedItem.id) {
+              lastConfirmedItemRef.current = updatedItem;
+            }
+            onMintRetried?.(updatedItem);
+          }}
+        />
 
         {/* Transition Guard Blank Field Warnings */}
         <TransitionGuardWarningBanner
