@@ -11,6 +11,7 @@ import {
   evaluateArtifactRequirementOnCompletion,
   evaluateReassignmentGuards,
   validateProtectedPolicyMetadataEdits,
+  validateProtectedPolicyMetadataOnCreate,
   type MutationWarning,
 } from '@/lib/service-refusal';
 import {
@@ -484,8 +485,22 @@ export async function handleBulkGetItems(
 export async function handleBulkCreateItems(
   tenantId: string,
   payload: BulkCreatePayload,
-  options?: { tenantSlug?: string; actorId?: string | null; actorName?: string | null }
-): Promise<{ success: boolean; count: number; items: WorkItem[]; error?: string; status?: number }> {
+  options?: {
+    tenantSlug?: string;
+    actorId?: string | null;
+    actorName?: string | null;
+    is_caller_admin?: boolean;
+  }
+): Promise<{
+  success: boolean;
+  count: number;
+  items: WorkItem[];
+  error?: string;
+  code?: string;
+  overridable?: boolean;
+  details?: Record<string, unknown>;
+  status?: number;
+}> {
   if (!payload || !Array.isArray(payload.items) || payload.items.length === 0) {
     return {
       success: false,
@@ -612,6 +627,34 @@ export async function handleBulkCreateItems(
         error: `Item at index ${i} is missing required field "title"`,
         status: 400,
       };
+    }
+
+    if (it.metadata !== undefined) {
+      if (typeof it.metadata !== 'object' || it.metadata === null || Array.isArray(it.metadata)) {
+        return {
+          success: false,
+          count: 0,
+          items: [],
+          error: `Item "${it.title}" metadata must be an object`,
+          status: 400,
+        };
+      }
+      const policyCreateRefusal = validateProtectedPolicyMetadataOnCreate({
+        incomingMetadata: it.metadata,
+        isCallerAdmin: Boolean(options?.is_caller_admin),
+      });
+      if (policyCreateRefusal) {
+        return {
+          success: false,
+          count: 0,
+          items: [],
+          code: policyCreateRefusal.payload.code,
+          overridable: policyCreateRefusal.payload.overridable,
+          details: policyCreateRefusal.payload.details,
+          error: policyCreateRefusal.payload.error,
+          status: policyCreateRefusal.status,
+        };
+      }
     }
 
     const itemProject =

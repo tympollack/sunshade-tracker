@@ -2,7 +2,9 @@ import React, { useRef, useState } from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { NextRequest } from 'next/server';
 import { render, screen, fireEvent, act } from '@testing-library/react';
-import { PATCH as itemsPATCH, PUT as itemsPUT } from '@/app/api/v1/items/route';
+import { PATCH as itemsPATCH, POST as itemsPOST, PUT as itemsPUT } from '@/app/api/v1/items/route';
+import { POST as bulkPOST } from '@/app/api/v1/items/bulk/route';
+import { POST as ingestPOST } from '@/app/api/v1/items/ingest/route';
 import { reassignWorkItemProject } from '@/app/actions/trackerActions';
 import * as authGuard from '@/lib/auth-guard';
 import { supabaseAdmin } from '@/lib/db';
@@ -1098,6 +1100,752 @@ describe('PR #195 review fixes: atomic moves, cascade override continuation, min
       });
       expect(screen.getByTestId('statuses')).toHaveTextContent('story-1:complete,sub-1:complete,sub-2:complete');
       expect(screen.queryByTestId('mutation-error-toast')).toBeNull();
+    });
+  });
+
+  describe('PR #196 review fixes', () => {
+    it('PR196-BUG_0001: preflights child external_ref_id collisions and rolls back all root edits if descendant cascade fails', async () => {
+      const rootItem = {
+        id: 'story-rb-1',
+        tenant_id: 'tenant-1',
+        project_id: 'proj-a',
+        parent_id: null,
+        external_ref_id: 'STR-1',
+        item_type: 'story',
+        status: 'in_progress',
+        title: 'Original Title',
+        description: 'Original Description',
+        assignee: 'alice',
+        order_index: 1000,
+        metadata: { tag: 'orig' },
+        updated_at: '2026-12-14T00:00:00Z',
+      };
+      const childItem = {
+        id: 'task-rb-1',
+        tenant_id: 'tenant-1',
+        project_id: 'proj-a',
+        parent_id: 'story-rb-1',
+        external_ref_id: 'TSK-DUP',
+      };
+
+      vi.mocked(authGuard.authenticate).mockResolvedValue({
+        errorResponse: null,
+        context: {
+          tenant: { id: 'tenant-1', slug: 'pym-energy' },
+          userId: 'admin-1',
+          role: 'admin',
+          userName: 'Alice',
+        } as any,
+      });
+
+      // Case 1: Preflight detects child external_ref_id collision in destination -> 409 before any write
+      const preflightUpdates: any[] = [];
+      vi.mocked(supabaseAdmin.from).mockImplementation((table: string) => {
+        if (table === 'work_items') {
+          return {
+            select: vi.fn((cols: string) => {
+              const eqArgs: Record<string, any> = {};
+              const chain: any = {
+                eq: vi.fn((col: string, val: any) => {
+                  eqArgs[col] = val;
+                  return chain;
+                }),
+                in: vi.fn(() => chain),
+                is: vi.fn(() => chain),
+                single: vi.fn().mockResolvedValue({ data: rootItem, error: null }),
+                maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }),
+                then: (resolve: any) => {
+                  if (eqArgs.project_id === 'proj-b') {
+                    return resolve({ data: [{ id: 'existing-dest-task', external_ref_id: 'TSK-DUP' }], error: null });
+                  }
+                  return resolve({ data: [rootItem, childItem], error: null });
+                },
+              };
+              return chain;
+            }),
+            update: vi.fn((fields: any) => {
+              preflightUpdates.push(fields);
+              return { eq: vi.fn().mockResolvedValue({ data: null, error: null }) };
+            }),
+          } as any;
+        }
+        if (table === 'projects') {
+          return {
+            select: vi.fn(() => {
+              const chain: any = {
+                eq: vi.fn(() => chain),
+                is: vi.fn(() => chain),
+                single: vi.fn().mockResolvedValue({
+                  data: { id: 'proj-b', slug: 'proj-b', name: 'Project B', settings: destProjectSettings },
+                  error: null,
+                }),
+              };
+              return chain;
+            }),
+          } as any;
+        }
+        return {
+          select: vi.fn(() => ({ eq: vi.fn().mockResolvedValue({ data: [], error: null }) })),
+        } as any;
+      });
+
+      const collisionRes = await itemsPATCH(
+        new NextRequest('http://localhost:3000/api/v1/items', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            id: rootItem.id,
+            project_id: 'proj-b',
+            title: 'Renamed Title',
+            description: 'Edited Description',
+          }),
+        })
+      );
+      expect(collisionRes.status).toBe(409);
+      expect(preflightUpdates).toHaveLength(0);
+
+      // Case 2: Descendant cascade fails unexpectedly -> rollback restores title, description, project_id, etc.
+      let dbRoot = { ...rootItem };
+      const updateCalls: any[] = [];
+      vi.mocked(supabaseAdmin.from).mockImplementation((table: string) => {
+        if (table === 'work_items') {
+          return {
+            select: vi.fn(() => {
+              const eqArgs: Record<string, any> = {};
+              const chain: any = {
+                eq: vi.fn((col: string, val: any) => {
+                  eqArgs[col] = val;
+                  return chain;
+                }),
+                in: vi.fn(() => chain),
+                is: vi.fn(() => chain),
+                single: vi.fn().mockResolvedValue({ data: dbRoot, error: null }),
+                maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }),
+                then: (resolve: any) => {
+                  if (eqArgs.project_id === 'proj-b') {
+                    return resolve({ data: [], error: null });
+                  }
+                  return resolve({ data: [rootItem, childItem], error: null });
+                },
+              };
+              return chain;
+            }),
+            update: vi.fn((fields: any) => {
+              updateCalls.push(fields);
+              let isDescendantIn = false;
+              const chain: any = {
+                eq: vi.fn(() => chain),
+                in: vi.fn(() => {
+                  isDescendantIn = true;
+                  return chain;
+                }),
+                is: vi.fn(() => chain),
+                select: vi.fn(() => ({
+                  single: vi.fn().mockImplementation(() => {
+                    dbRoot = { ...dbRoot, ...fields };
+                    return Promise.resolve({ data: dbRoot, error: null });
+                  }),
+                })),
+                then: (resolve: any) => {
+                  if (isDescendantIn) {
+                    return resolve({ data: null, error: { message: 'duplicate key value violates unique constraint' } });
+                  }
+                  dbRoot = { ...dbRoot, ...fields };
+                  return resolve({ data: dbRoot, error: null });
+                },
+              };
+              return chain;
+            }),
+          } as any;
+        }
+        if (table === 'projects') {
+          return {
+            select: vi.fn(() => {
+              const chain: any = {
+                eq: vi.fn(() => chain),
+                is: vi.fn(() => chain),
+                single: vi.fn().mockResolvedValue({
+                  data: { id: 'proj-b', slug: 'proj-b', name: 'Project B', settings: destProjectSettings },
+                  error: null,
+                }),
+              };
+              return chain;
+            }),
+          } as any;
+        }
+        return {
+          select: vi.fn(() => ({ eq: vi.fn().mockResolvedValue({ data: [], error: null }) })),
+        } as any;
+      });
+
+      const descFailRes = await itemsPATCH(
+        new NextRequest('http://localhost:3000/api/v1/items', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            id: rootItem.id,
+            project_id: 'proj-b',
+            title: 'Renamed Title',
+            description: 'Edited Description',
+          }),
+        })
+      );
+      expect(descFailRes.status).toBe(500);
+      expect(dbRoot.project_id).toBe('proj-a');
+      expect(dbRoot.title).toBe('Original Title');
+      expect(dbRoot.description).toBe('Original Description');
+    });
+
+    it('PR196-BUG_0002: project move with matching sprint name normalizes root without overwriting child sprints', async () => {
+      const srcSprintId = '11111111-1111-1111-1111-111111111111';
+      const destSprintId = '22222222-2222-2222-2222-222222222222';
+      const rootStory: WorkItem = {
+        id: 'story-sp-1',
+        tenant_id: 'tenant-1',
+        project_id: 'proj-a',
+        item_type: 'story',
+        status: 'in_progress',
+        title: 'Story in Sprint 1',
+        order_index: 1000,
+        metadata: { sprint: 'Sprint 1', sprint_id: srcSprintId },
+        created_at: '2026-12-14T00:00:00Z',
+        updated_at: '2026-12-14T00:00:00Z',
+      };
+      const backlogChild: WorkItem = {
+        id: 'task-sp-child',
+        tenant_id: 'tenant-1',
+        project_id: 'proj-a',
+        parent_id: 'story-sp-1',
+        item_type: 'task',
+        status: 'not_started',
+        title: 'Backlog Child',
+        order_index: 2000,
+        metadata: {},
+        created_at: '2026-12-14T00:00:00Z',
+        updated_at: '2026-12-14T00:00:00Z',
+      };
+
+      const updatedRows: Array<{ id: string | string[]; fields: any }> = [];
+      let persistedRoot = { ...rootStory };
+
+      vi.mocked(authGuard.authenticate).mockResolvedValue({
+        errorResponse: null,
+        context: {
+          tenant: { id: 'tenant-1', slug: 'pym-energy' },
+          userId: 'member-1',
+          role: 'member',
+          userName: 'Alice',
+        } as any,
+      });
+
+      vi.mocked(supabaseAdmin.from).mockImplementation((table: string) => {
+        if (table === 'work_items') {
+          return {
+            select: vi.fn(() => {
+              const chain: any = {
+                eq: vi.fn(() => chain),
+                in: vi.fn(() => chain),
+                is: vi.fn(() => chain),
+                single: vi.fn().mockResolvedValue({ data: persistedRoot, error: null }),
+                maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }),
+                then: (resolve: any) => resolve({ data: [rootStory, backlogChild], error: null }),
+              };
+              return chain;
+            }),
+            update: vi.fn((fields: any) => {
+              let target: any = 'unknown';
+              const chain: any = {
+                eq: vi.fn((col: string, val: any) => {
+                  if (col === 'id') target = val;
+                  return chain;
+                }),
+                in: vi.fn((col: string, vals: any) => {
+                  if (col === 'id') target = vals;
+                  return chain;
+                }),
+                is: vi.fn(() => chain),
+                select: vi.fn(() => ({
+                  single: vi.fn().mockImplementation(() => {
+                    updatedRows.push({ id: target, fields });
+                    persistedRoot = { ...persistedRoot, ...fields };
+                    return Promise.resolve({ data: persistedRoot, error: null });
+                  }),
+                })),
+                then: (resolve: any) => {
+                  updatedRows.push({ id: target, fields });
+                  return resolve({ data: null, error: null });
+                },
+              };
+              return chain;
+            }),
+          } as any;
+        }
+        if (table === 'projects') {
+          return {
+            select: vi.fn(() => {
+              const eqVals: Record<string, any> = {};
+              const chain: any = {
+                eq: vi.fn((col: string, val: any) => {
+                  eqVals[col] = val;
+                  return chain;
+                }),
+                is: vi.fn(() => chain),
+                single: vi.fn().mockImplementation(() => {
+                  const isDest = eqVals.id === 'proj-b';
+                  return Promise.resolve({
+                    data: {
+                      id: isDest ? 'proj-b' : 'proj-a',
+                      slug: isDest ? 'proj-b' : 'proj-a',
+                      name: isDest ? 'Project B' : 'Project A',
+                      settings: {
+                        ...destProjectSettings,
+                        sprint_settings: {
+                          sprints: [
+                            {
+                              id: isDest ? destSprintId : srcSprintId,
+                              name: 'Sprint 1',
+                              status: 'planned',
+                            },
+                          ],
+                        },
+                      },
+                    },
+                    error: null,
+                  });
+                }),
+              };
+              return chain;
+            }),
+            update: vi.fn(() => ({
+              in: vi.fn(() => ({ eq: vi.fn().mockResolvedValue({ data: null, error: null }) })),
+            })),
+          } as any;
+        }
+        if (table === 'sprints') {
+          return {
+            select: vi.fn(() => {
+              const chain: any = {
+                eq: vi.fn(() => chain),
+                or: vi.fn(() => chain),
+                then: (resolve: any) => resolve({ data: [], error: null }),
+              };
+              return chain;
+            }),
+          } as any;
+        }
+        if (table === 'audit_logs') {
+          return {
+            update: vi.fn(() => ({
+              in: vi.fn(() => ({ eq: vi.fn().mockResolvedValue({ data: null, error: null }) })),
+            })),
+          } as any;
+        }
+        return {
+          select: vi.fn(() => ({ eq: vi.fn().mockResolvedValue({ data: [], error: null }) })),
+        } as any;
+      });
+
+      await saveModalItem({
+        itemId: rootStory.id,
+        updates: {
+          project_id: 'proj-b',
+          metadata: { sprint: 'Sprint 1', sprint_id: srcSprintId },
+        },
+        items: [rootStory, backlogChild],
+        editingItem: rootStory,
+        allProjects: [
+          { id: 'proj-a', slug: 'proj-a', name: 'Project A' },
+          { id: 'proj-b', slug: 'proj-b', name: 'Project B' },
+        ],
+        projectSlug: 'proj-a',
+        tenantSlug: 'pym-energy',
+        setItems: vi.fn(),
+        setEditingItem: vi.fn(),
+        setBulkToast: vi.fn(),
+        fetchData: vi.fn(),
+        apiFetch: (path, options) =>
+          itemsPATCH(
+            new NextRequest(`http://localhost:3000${path}`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: options?.body as string,
+            })
+          ),
+      });
+
+      // Root normalized to destination Sprint 1 ID, but child update only touched project_id (no sprint overwrite)
+      expect(persistedRoot.metadata?.sprint_id).toBe(destSprintId);
+      const childSprintOverwrite = updatedRows.find(
+        (u) => u.id === 'task-sp-child' && (u.fields.sprint_id !== undefined || u.fields.metadata?.sprint)
+      );
+      expect(childSprintOverwrite).toBeUndefined();
+    });
+
+    it('PR196-BUG_0003: cross-project move-and-complete evaluates prior status with source settings and new status with destination settings', async () => {
+      const sourceSettings: ProjectSettings = {
+        ...sourceProjectSettings,
+        statuses: [
+          { id: 'in_review', label: 'In Review', color: '#f59e0b', order: 1 }, // active in source
+          { id: 'done', label: 'Done', color: '#22c55e', order: 2, is_completed: true },
+        ],
+      };
+      const destSettings: ProjectSettings = {
+        ...destProjectSettings,
+        statuses: [
+          { id: 'in_review', label: 'In Review', color: '#22c55e', order: 1, is_completed: true }, // terminal in dest
+          { id: 'done', label: 'Done', color: '#22c55e', order: 2, is_completed: true },
+        ],
+      };
+
+      const rpcSpy = vi.fn().mockResolvedValue({ data: { status: 'attested' }, error: null });
+      const client = {
+        schema: vi.fn(() => client),
+        rpc: rpcSpy,
+        from: vi.fn(() => ({
+          select: vi.fn(() => {
+            const chain: any = {
+              eq: vi.fn(() => chain),
+              is: vi.fn(() => chain),
+              maybeSingle: vi.fn().mockResolvedValue({
+                data: { id: 'item-lc-1', metadata: {}, updated_at: '2026-12-14T00:00:00Z' },
+                error: null,
+              }),
+            };
+            return chain;
+          }),
+          update: vi.fn((fields: any) => {
+            const chain: any = {
+              eq: vi.fn(() => chain),
+              is: vi.fn(() => chain),
+              select: vi.fn(() => ({
+                maybeSingle: vi.fn().mockResolvedValue({
+                  data: { id: 'item-lc-1', status: 'done', metadata: fields.metadata },
+                  error: null,
+                }),
+              })),
+            };
+            return chain;
+          }),
+        })),
+      };
+
+      // Direction 1: active in_review in source -> terminal done in dest => MUST mint
+      await executeNonBlockingCompletionSideEffects({
+        supabaseClient: client,
+        tenantId: 'tenant-1',
+        priorItem: { id: 'item-lc-1', status: 'in_review', metadata: {} },
+        updatedItem: {
+          id: 'item-lc-1',
+          tenant_id: 'tenant-1',
+          project_id: 'proj-b',
+          status: 'done',
+          metadata: { pr_url: 'https://github.com/org/repo/pull/10' },
+        },
+        priorProjectSettings: sourceSettings,
+        projectSettings: destSettings,
+      });
+      expect(rpcSpy).toHaveBeenCalledTimes(1);
+
+      // Direction 2: terminal done in source -> active in_review in dest (where source had done completed) => MUST NOT mint
+      rpcSpy.mockClear();
+      await executeNonBlockingCompletionSideEffects({
+        supabaseClient: client,
+        tenantId: 'tenant-1',
+        priorItem: { id: 'item-lc-1', status: 'done', metadata: {} },
+        updatedItem: {
+          id: 'item-lc-1',
+          tenant_id: 'tenant-1',
+          project_id: 'proj-b',
+          status: 'in_review',
+          metadata: { pr_url: 'https://github.com/org/repo/pull/10' },
+        },
+        priorProjectSettings: sourceSettings,
+        projectSettings: destSettings,
+      });
+      expect(rpcSpy).not.toHaveBeenCalled();
+    });
+
+    it('PR196-BUG_0004: thin child card without hydrated description reaches bulk PATCH when completion guard requires description', async () => {
+      const thinChild: WorkItem = {
+        id: 'thin-child-1',
+        tenant_id: 't-1',
+        project_id: 'p-1',
+        parent_id: 'parent-1',
+        item_type: 'task',
+        status: 'in_progress',
+        title: 'Thin Card Child',
+        // description omitted on thin workspace card projection
+        order_index: 1000,
+        metadata: {},
+        created_at: '2026-12-14T00:00:00Z',
+        updated_at: '2026-12-14T00:00:00Z',
+      };
+
+      const settingsRequiringDescription: ProjectSettings = {
+        ...sourceProjectSettings,
+        transition_guards: [
+          {
+            id: 'g-desc',
+            name: 'Description Required',
+            enabled: true,
+            target_status: 'complete',
+            conditions: [{ field: 'description', operator: '$is_not_null', message: 'Description required' }],
+          },
+        ],
+      };
+
+      let itemsState: WorkItem[] = [thinChild];
+      const setItems = vi.fn((updater: any) => {
+        itemsState = typeof updater === 'function' ? updater(itemsState) : updater;
+      });
+      const apiFetch = vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            success: true,
+            items: [{ ...thinChild, description: 'Saved DB description', status: 'complete' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      );
+
+      const ok = await executeWorkspaceCascadeChildStatusUpdate({
+        unfinishedChildren: [thinChild],
+        targetStatus: 'complete',
+        options: { parentCompleted: true },
+        setItems,
+        apiFetch,
+        isWorkspaceAdmin: false,
+        getItemProjectSettings: () => settingsRequiringDescription,
+        defaultStatuses: settingsRequiringDescription.statuses,
+        setGuardToast: vi.fn(),
+        setGuardRejectedItemIds: vi.fn(),
+        setMutationErrorToast: vi.fn(),
+        setPendingCapacityRetry: vi.fn(),
+        setMutationWarningToast: vi.fn(),
+        invalidateCapacityRetryForItem: vi.fn(),
+        setBulkToast: vi.fn(),
+      });
+
+      expect(ok).toBe(true);
+      expect(apiFetch).toHaveBeenCalledTimes(1);
+      expect(itemsState[0].status).toBe('complete');
+    });
+
+    it('PR196-BUG_0005: member project move preserves persisted metadata.governance_bypass without 403 rejection', async () => {
+      const taskWithSavedBypass: WorkItem = {
+        id: 'task-bypass-1',
+        tenant_id: 'tenant-1',
+        project_id: 'proj-a',
+        item_type: 'task',
+        status: 'in_progress',
+        title: 'Bypassed Task',
+        order_index: 1000,
+        metadata: {
+          governance_bypass: true,
+          added_mid_sprint: true,
+        },
+        created_at: '2026-12-14T00:00:00Z',
+        updated_at: '2026-12-14T00:00:00Z',
+      };
+
+      let persisted = { ...taskWithSavedBypass };
+      vi.mocked(authGuard.authenticate).mockResolvedValue({
+        errorResponse: null,
+        context: {
+          tenant: { id: 'tenant-1', slug: 'pym-energy' },
+          userId: 'member-1',
+          role: 'member',
+          userName: 'Bob',
+        } as any,
+      });
+
+      vi.mocked(supabaseAdmin.from).mockImplementation((table: string) => {
+        if (table === 'work_items') {
+          return {
+            select: vi.fn(() => {
+              const chain: any = {
+                eq: vi.fn(() => chain),
+                is: vi.fn(() => chain),
+                single: vi.fn().mockResolvedValue({ data: persisted, error: null }),
+                maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }),
+                then: (resolve: any) => resolve({ data: [persisted], error: null }),
+              };
+              return chain;
+            }),
+            update: vi.fn((fields: any) => {
+              persisted = { ...persisted, ...fields };
+              const chain: any = {
+                eq: vi.fn(() => chain),
+                is: vi.fn(() => chain),
+                select: vi.fn(() => ({
+                  single: vi.fn().mockResolvedValue({ data: persisted, error: null }),
+                })),
+              };
+              return chain;
+            }),
+          } as any;
+        }
+        if (table === 'projects') {
+          return {
+            select: vi.fn(() => {
+              const chain: any = {
+                eq: vi.fn(() => chain),
+                is: vi.fn(() => chain),
+                single: vi.fn().mockResolvedValue({
+                  data: { id: 'proj-b', slug: 'proj-b', name: 'Project B', settings: destProjectSettings },
+                  error: null,
+                }),
+              };
+              return chain;
+            }),
+            update: vi.fn(() => ({
+              in: vi.fn(() => ({ eq: vi.fn().mockResolvedValue({ data: null, error: null }) })),
+            })),
+          } as any;
+        }
+        if (table === 'audit_logs') {
+          return {
+            update: vi.fn(() => ({
+              in: vi.fn(() => ({ eq: vi.fn().mockResolvedValue({ data: null, error: null }) })),
+            })),
+          } as any;
+        }
+        return {
+          select: vi.fn(() => ({ eq: vi.fn().mockResolvedValue({ data: [], error: null }) })),
+        } as any;
+      });
+
+      await saveModalItem({
+        itemId: taskWithSavedBypass.id,
+        updates: {
+          project_id: 'proj-b',
+          metadata: { ...taskWithSavedBypass.metadata },
+        },
+        items: [taskWithSavedBypass],
+        editingItem: taskWithSavedBypass,
+        allProjects: [
+          { id: 'proj-a', slug: 'proj-a', name: 'Project A' },
+          { id: 'proj-b', slug: 'proj-b', name: 'Project B' },
+        ],
+        projectSlug: 'proj-a',
+        tenantSlug: 'pym-energy',
+        setItems: vi.fn(),
+        setEditingItem: vi.fn(),
+        setBulkToast: vi.fn(),
+        fetchData: vi.fn(),
+        apiFetch: (path, options) =>
+          itemsPATCH(
+            new NextRequest(`http://localhost:3000${path}`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: options?.body as string,
+            })
+          ),
+      });
+
+      expect(persisted.project_id).toBe('proj-b');
+    });
+
+    it('PR196-SEC_0001: rejects non-admin member creation or ingest supplying verification provenance metadata', async () => {
+      vi.mocked(authGuard.authenticate).mockResolvedValue({
+        errorResponse: null,
+        context: {
+          tenant: { id: 'tenant-1', slug: 'pym-energy' },
+          userId: 'member-1',
+          role: 'member',
+          userName: 'Bob',
+        } as any,
+      });
+
+      vi.mocked(supabaseAdmin.from).mockImplementation((table: string) => {
+        if (table === 'projects') {
+          return {
+            select: vi.fn(() => {
+              const chain: any = {
+                eq: vi.fn(() => chain),
+                is: vi.fn(() => chain),
+                single: vi.fn().mockResolvedValue({
+                  data: { id: 'proj-1', slug: 'proj-1', name: 'Proj 1', settings: destProjectSettings },
+                  error: null,
+                }),
+                maybeSingle: vi.fn().mockResolvedValue({
+                  data: { id: 'proj-1', slug: 'proj-1', name: 'Proj 1', settings: destProjectSettings },
+                  error: null,
+                }),
+              };
+              return chain;
+            }),
+          } as any;
+        }
+        return {
+          select: vi.fn(() => {
+            const chain: any = {
+              eq: vi.fn(() => chain),
+              in: vi.fn(() => chain),
+              is: vi.fn(() => chain),
+              order: vi.fn(() => chain),
+              limit: vi.fn(() => chain),
+              single: vi.fn().mockResolvedValue({ data: null, error: null }),
+              maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }),
+              then: (resolve: any) => resolve({ data: [], error: null }),
+            };
+            return chain;
+          }),
+        } as any;
+      });
+
+      const postCreateRes = await itemsPOST(
+        new NextRequest('http://localhost:3000/api/v1/items', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            project_id: 'proj-1',
+            title: 'Forged Verified Task',
+            metadata: {
+              pr_url: 'https://github.com/org/repo/pull/1',
+              verified_merge: true,
+            },
+          }),
+        })
+      );
+      expect(postCreateRes.status).toBe(403);
+      expect((await postCreateRes.json()).code).toBe('FORBIDDEN_POLICY_EDIT');
+
+      const bulkCreateRes = await bulkPOST(
+        new NextRequest('http://localhost:3000/api/v1/items/bulk', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            project_id: 'proj-1',
+            items: [
+              {
+                title: 'Forged Bulk Item',
+                metadata: { verified_artifact: true },
+              },
+            ],
+          }),
+        })
+      );
+      expect(bulkCreateRes.status).toBe(403);
+      expect((await bulkCreateRes.json()).code).toBe('FORBIDDEN_POLICY_EDIT');
+
+      const ingestRes = await ingestPOST(
+        new NextRequest('http://localhost:3000/api/v1/items/ingest', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            project_slug: 'proj-1',
+            items: [
+              {
+                title: 'Forged Ingest Item',
+                metadata: { artifact_telemetry_synced_at: '2026-12-15T00:00:00Z' },
+              },
+            ],
+          }),
+        })
+      );
+      expect(ingestRes.status).toBe(403);
+      expect((await ingestRes.json()).code).toBe('FORBIDDEN_POLICY_EDIT');
     });
   });
 });

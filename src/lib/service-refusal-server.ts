@@ -20,11 +20,20 @@ export async function executeNonBlockingCompletionSideEffects(params: {
   priorItem: any;
   updatedItem: any;
   projectSettings?: ProjectSettings | Record<string, any> | null;
+  priorProjectSettings?: ProjectSettings | Record<string, any> | null;
 }): Promise<CompletionSideEffectsResult> {
-  const { supabaseClient, tenantId, priorItem, updatedItem, projectSettings } = params;
+  const {
+    supabaseClient,
+    tenantId,
+    priorItem,
+    updatedItem,
+    projectSettings,
+    priorProjectSettings,
+  } = params;
 
+  const priorEffectiveSettings = (priorProjectSettings ?? projectSettings) as ProjectSettings;
   const wasCompleted = priorItem
-    ? isItemCompletedInSettings(priorItem.status, projectSettings as ProjectSettings)
+    ? isItemCompletedInSettings(priorItem.status, priorEffectiveSettings)
     : false;
   const isNowCompleted = isItemCompletedInSettings(updatedItem?.status, projectSettings as ProjectSettings);
 

@@ -229,7 +229,7 @@ export function validateProtectedPolicyMetadataEdits(params: {
   const existing = existingMetadata && typeof existingMetadata === 'object' ? existingMetadata : {};
 
   for (const key of PROTECTED_VERIFICATION_POLICY_KEYS) {
-    if (key in incomingMetadata) {
+    if (key in incomingMetadata && incomingMetadata[key] !== undefined) {
       if (!stableMetaEqual(incomingMetadata[key], existing[key])) {
         return {
           status: 403,
@@ -255,7 +255,7 @@ export function validateProtectedPolicyMetadataEdits(params: {
   }
 
   for (const key of PROTECTED_LOCK_POLICY_KEYS) {
-    if (key in incomingMetadata) {
+    if (key in incomingMetadata && incomingMetadata[key] !== undefined) {
       if (!stableMetaEqual(incomingMetadata[key], existing[key])) {
         return {
           status: 403,
@@ -281,6 +281,22 @@ export function validateProtectedPolicyMetadataEdits(params: {
   }
 
   return null;
+}
+
+/**
+ * Validates that non-admin callers cannot supply protected verification or lock policy
+ * fields in metadata when creating or ingesting new work items.
+ */
+export function validateProtectedPolicyMetadataOnCreate(params: {
+  incomingMetadata: Record<string, any> | null | undefined;
+  isCallerAdmin: boolean;
+}): ServiceRefusalResult | null {
+  return validateProtectedPolicyMetadataEdits({
+    existingMetadata: {},
+    incomingMetadata: params.incomingMetadata,
+    fullReplacement: false,
+    isCallerAdmin: params.isCallerAdmin,
+  });
 }
 
 /**

@@ -633,7 +633,7 @@ export async function executeWorkspaceCascadeChildStatusUpdate(params: {
   setItems: React.Dispatch<React.SetStateAction<WorkItem[]>>;
   apiFetch: (path: string, init?: RequestInit) => Promise<Response>;
   isWorkspaceAdmin: boolean;
-  getItemProjectSettings: (item: WorkItem) => ProjectSettings;
+  getItemProjectSettings?: (item: WorkItem) => ProjectSettings;
   defaultStatuses: StatusDefinition[];
   setGuardToast: (toast: { message: string; errors?: string[] } | null) => void;
   setGuardRejectedItemIds: React.Dispatch<React.SetStateAction<Set<string>>>;
@@ -650,7 +650,6 @@ export async function executeWorkspaceCascadeChildStatusUpdate(params: {
     setItems,
     apiFetch,
     isWorkspaceAdmin,
-    getItemProjectSettings,
     defaultStatuses,
     setGuardToast,
     setGuardRejectedItemIds,
@@ -669,80 +668,8 @@ export async function executeWorkspaceCascadeChildStatusUpdate(params: {
     unfinishedChildren.map((c) => [c.id, captureCapacityRetrySnapshot(c)])
   );
 
-  // Evaluate local transition guards for child items before issuing bulk PATCH
-  if (!options?.override_guard) {
-    const failedChildIds: string[] = [];
-    const childGuardErrors: string[] = [];
-    for (const child of unfinishedChildren) {
-      const childSettings = getItemProjectSettings(child);
-      const guardResult = validateTransitionGuards(child, targetStatus, childSettings);
-      if (!guardResult.allowed) {
-        failedChildIds.push(child.id);
-        for (const errMsg of guardResult.errors) {
-          if (!childGuardErrors.includes(errMsg)) {
-            childGuardErrors.push(errMsg);
-          }
-        }
-      }
-    }
-
-    if (failedChildIds.length > 0) {
-      const msg = formatGuardRejectionMessage(
-        targetStatus,
-        childGuardErrors,
-        defaultStatuses
-      );
-      const highlightRejected = () => {
-        setGuardRejectedItemIds(new Set(failedChildIds));
-        setTimeout(() => {
-          setGuardRejectedItemIds(new Set());
-        }, 3000);
-      };
-
-      if (isWorkspaceAdmin) {
-        setMutationErrorToast({
-          status: 422,
-          code: 'GUARD_REJECTED',
-          error: options?.parentCompleted
-            ? `Parent completed, but ${childIds.length} child item${childIds.length === 1 ? ' was' : 's were'} not updated: ${msg}`
-            : msg,
-          overridable: true,
-          errors: childGuardErrors,
-          violations: childGuardErrors,
-          details: {
-            target_status: targetStatus,
-            violations: childGuardErrors,
-          },
-        });
-        setPendingCapacityRetry({
-          itemId: childIds[0],
-          itemIds: childIds,
-          kind: 'bulk_status',
-          expectedSnapshot: expectedSnapshots[childIds[0]],
-          expectedSnapshots,
-          retry: () =>
-            executeWorkspaceCascadeChildStatusUpdate({
-              ...params,
-              options: {
-                override_guard: true,
-                parentCompleted: options?.parentCompleted,
-              },
-            }).then(() => undefined),
-        });
-        highlightRejected();
-      } else {
-        setGuardToast({
-          message: options?.parentCompleted
-            ? `Parent completed, but child items were blocked: ${msg}`
-            : msg,
-          errors: childGuardErrors,
-        });
-        highlightRejected();
-      }
-      return false;
-    }
-  }
-
+  // Rely on server-side /api/v1/items/bulk validation as the authority for child guards
+  // because workspace cards use thin projections that omit fields such as description.
   setItems((prev) =>
     prev.map((it) => (childIdSet.has(it.id) ? { ...it, status: targetStatus } : it))
   );
