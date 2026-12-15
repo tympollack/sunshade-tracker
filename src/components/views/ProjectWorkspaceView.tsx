@@ -248,6 +248,17 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   const [isLhnCollapsed, setIsLhnCollapsed] = useState(false);
   const [isKioskMode, setIsKioskMode] = useState(false);
 
+  const exitKioskMode = useCallback(() => {
+    setIsKioskMode(false);
+    if (typeof document !== 'undefined') {
+      try {
+        if (document.fullscreenElement && typeof document.exitFullscreen === 'function') {
+          document.exitFullscreen().catch(() => {});
+        }
+      } catch {}
+    }
+  }, []);
+
   const handleToggleKioskMode = useCallback(() => {
     setIsKioskMode((prev) => {
       const next = !prev;
@@ -267,6 +278,13 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       return next;
     });
   }, []);
+
+  // Exit kiosk mode and fullscreen whenever navigating away from Live Deck
+  useEffect(() => {
+    if (isKioskMode && activeTab !== 'live') {
+      exitKioskMode();
+    }
+  }, [isKioskMode, activeTab, exitKioskMode]);
 
   // Tree View Filtering & Sorting States
   const [treeSelectedStatuses, setTreeSelectedStatuses] = useState<string[] | null>(null);
@@ -3758,7 +3776,18 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         return;
       }
 
+      if (
+        typeof document !== 'undefined' &&
+        (document.querySelector('[role="dialog"][aria-modal="true"], [aria-modal="true"]') ||
+          activeEl?.closest('[role="dialog"], [aria-modal="true"]'))
+      ) {
+        return;
+      }
+
       e.preventDefault();
+      if (isKioskMode && targetTab !== 'live') {
+        exitKioskMode();
+      }
       handleTabChange(targetTab);
     };
 
@@ -3766,6 +3795,8 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     return () => window.removeEventListener('keydown', handleViewShortcutKeyDown);
   }, [
     handleTabChange,
+    isKioskMode,
+    exitKioskMode,
     isQuickAddOpen,
     isSearchOpen,
     editingItem,

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useRef } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { PRIMARY_VIEW_TABS, PrimaryViewTabId, DashboardTab } from '@/components/Navigation';
 
 export interface ViewSwitcherProps {
@@ -26,6 +26,16 @@ export function ViewSwitcher({
 }: ViewSwitcherProps) {
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
+  useEffect(() => {
+    const activeIndex = PRIMARY_VIEW_TABS.findIndex((t) => t.id === activeTab);
+    if (activeIndex >= 0) {
+      const btn = tabRefs.current[activeIndex];
+      if (btn && typeof btn.scrollIntoView === 'function') {
+        btn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }
+    }
+  }, [activeTab]);
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
     const total = PRIMARY_VIEW_TABS.length;
     let nextIndex: number | null = null;
@@ -48,10 +58,12 @@ export function ViewSwitcher({
     }
   };
 
+  const hasActivePrimaryTab = PRIMARY_VIEW_TABS.some((view) => view.id === activeTab);
+
   const containerClasses =
     variant === 'compact'
-      ? 'flex items-center gap-1 bg-slate-900/95 border border-slate-800/90 p-1 rounded-xl text-xs shadow-inner overflow-x-auto no-scrollbar w-full'
-      : 'flex items-center gap-0.5 bg-slate-900/95 border border-slate-800/90 p-1 rounded-xl text-xs shadow-inner overflow-x-auto no-scrollbar shrink-0';
+      ? 'flex items-center gap-1 bg-slate-900/95 border border-slate-800/90 p-1 rounded-xl text-xs shadow-inner overflow-x-auto no-scrollbar w-full min-w-0'
+      : 'flex items-center gap-0.5 bg-slate-900/95 border border-slate-800/90 p-1 rounded-xl text-xs shadow-inner overflow-x-auto no-scrollbar min-w-0 flex-1';
 
   return (
     <div
@@ -72,6 +84,7 @@ export function ViewSwitcher({
             type="button"
             role="tab"
             aria-selected={isActive}
+            tabIndex={isActive || (index === 0 && !hasActivePrimaryTab) ? 0 : -1}
             aria-label={tab.label}
             aria-keyshortcuts={tab.shortcut}
             data-testid={`view-switcher-tab-${tab.id}`}

@@ -103,7 +103,7 @@ export function ProjectHeader(props: ProjectHeaderProps) {
 
       {/* Unified Primary Screen Switcher & Secondary Tools */}
       <div
-        className="hidden md:flex items-center gap-1.5 my-auto self-center md:mx-2 lg:mx-3 min-w-0 shrink"
+        className="hidden md:flex items-center gap-1.5 my-auto self-center md:mx-2 lg:mx-3 min-w-0 flex-1 max-w-fit"
         data-testid="desktop-view-nav"
       >
         <ViewSwitcher

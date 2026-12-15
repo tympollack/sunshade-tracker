@@ -81,6 +81,23 @@ describe('TASK-TRK-UNIFIED-VIEW-SWITCHER-DESIGN: Segmented ViewSwitcher & Keyboa
     expect(onTabChange).toHaveBeenCalledWith('board');
   });
 
+  it('uses roving tabIndex on the active view (or first tab for non-primary views) and allows bounded header scrolling', () => {
+    const { rerender } = render(<ViewSwitcher activeTab="sprint" onTabChange={vi.fn()} />);
+
+    const switcher = screen.getByTestId('top-view-tabs');
+    expect(switcher).toHaveClass('min-w-0', 'flex-1', 'overflow-x-auto', 'no-scrollbar');
+
+    expect(screen.getByTestId('view-switcher-tab-board')).toHaveAttribute('tabIndex', '-1');
+    expect(screen.getByTestId('view-switcher-tab-tree')).toHaveAttribute('tabIndex', '-1');
+    expect(screen.getByTestId('view-switcher-tab-sprint')).toHaveAttribute('tabIndex', '0');
+    expect(screen.getByTestId('view-switcher-tab-live')).toHaveAttribute('tabIndex', '-1');
+
+    // Non-primary tab ('spark') falls back to tabIndex=0 on the first primary tab
+    rerender(<ViewSwitcher activeTab="spark" onTabChange={vi.fn()} />);
+    expect(screen.getByTestId('view-switcher-tab-board')).toHaveAttribute('tabIndex', '0');
+    expect(screen.getByTestId('view-switcher-tab-sprint')).toHaveAttribute('tabIndex', '-1');
+  });
+
   it('mounts ViewSwitcher separately from NavToolsDropdown inside ProjectHeader desktop-view-nav', () => {
     const onTabChange = vi.fn();
     render(
@@ -114,6 +131,9 @@ describe('TASK-TRK-UNIFIED-VIEW-SWITCHER-DESIGN: Segmented ViewSwitcher & Keyboa
     expect(desktopNav).toContainElement(switcher);
     expect(desktopNav).toContainElement(toolsTrigger);
     expect(switcher).not.toContainElement(toolsTrigger);
+    expect(desktopNav).toHaveClass('min-w-0', 'flex-1', 'max-w-fit');
+    expect(switcher).toHaveClass('min-w-0', 'flex-1', 'overflow-x-auto');
+    expect(toolsTrigger.parentElement).toHaveClass('shrink-0');
 
     expect(screen.getByTestId('view-switcher-tab-sprint')).toHaveAttribute('aria-selected', 'true');
     fireEvent.click(screen.getByTestId('view-switcher-tab-live'));
@@ -209,6 +229,77 @@ describe('TASK-TRK-UNIFIED-VIEW-SWITCHER-DESIGN: Segmented ViewSwitcher & Keyboa
       await waitFor(() => {
         expect(screen.getByTestId('view-switcher-tab-board')).toHaveAttribute('aria-selected', 'true');
       });
+    });
+
+    it('exits kiosk mode and fullscreen when switching away from Live Deck via keyboard shortcut', async () => {
+      const exitFullscreenMock = vi.fn().mockResolvedValue(undefined);
+      const originalFullscreenDesc = Object.getOwnPropertyDescriptor(document, 'fullscreenElement');
+      const originalExitFullscreen = document.exitFullscreen;
+
+      Object.defineProperty(document, 'fullscreenElement', {
+        configurable: true,
+        get: () => document.documentElement,
+      });
+      document.exitFullscreen = exitFullscreenMock;
+
+      try {
+        render(
+          <ProjectWorkspaceView
+            tenantSlug="sunshade"
+            projectSlug="tracker"
+            searchParams={{ tab: 'live' }}
+          />
+        );
+
+        const kioskBtn = await screen.findByTestId('live-kiosk-toggle-btn');
+        fireEvent.click(kioskBtn);
+
+        // Header hides in kiosk mode
+        await waitFor(() => {
+          expect(screen.queryByTestId('workspace-header')).not.toBeInTheDocument();
+        });
+
+        // Pressing '1' switches back to Kanban, exits kiosk mode, and exits browser fullscreen
+        fireEvent.keyDown(window, { key: '1' });
+
+        await waitFor(() => {
+          expect(screen.getByTestId('workspace-header')).toBeInTheDocument();
+        });
+        expect(screen.getByTestId('view-switcher-tab-board')).toHaveAttribute('aria-selected', 'true');
+        expect(exitFullscreenMock).toHaveBeenCalledTimes(1);
+      } finally {
+        if (originalFullscreenDesc) {
+          Object.defineProperty(document, 'fullscreenElement', originalFullscreenDesc);
+        } else {
+          delete (document as any).fullscreenElement;
+        }
+        document.exitFullscreen = originalExitFullscreen;
+      }
+    });
+
+    it('suppresses global 1-4 shortcuts while Customize Dashboard modal drawer is open', async () => {
+      render(
+        <ProjectWorkspaceView
+          tenantSlug="sunshade"
+          projectSlug="tracker"
+          searchParams={{ tab: 'live' }}
+        />
+      );
+
+      await screen.findByTestId('top-view-tabs');
+      const customizeBtn = await screen.findByRole('button', { name: /customize/i });
+      fireEvent.click(customizeBtn);
+
+      const drawer = await screen.findByTestId('customize-dashboard-drawer');
+      expect(drawer).toBeInTheDocument();
+      expect(drawer).toHaveAttribute('aria-modal', 'true');
+
+      const closeBtn = screen.getByTestId('customize-dashboard-close-btn');
+      closeBtn.focus();
+
+      fireEvent.keyDown(closeBtn, { key: '1' });
+      expect(screen.getByTestId('view-switcher-tab-live')).toHaveAttribute('aria-selected', 'true');
+      expect(screen.getByTestId('customize-dashboard-drawer')).toBeInTheDocument();
     });
   });
 });

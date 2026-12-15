@@ -255,7 +255,7 @@ describe('BUG-TRK-TOPNAV-BREATHING-ROOM: Vertical Spacing & Centering', () => {
     // Top view switcher tabs container with vertical centering and horizontal spacing separation
     expect(pageContent).toContain('testId="top-view-tabs"');
     expect(pageContent).toContain('my-auto self-center');
-    expect(pageContent).toContain('hidden md:flex items-center gap-1.5 my-auto self-center md:mx-2 lg:mx-3 min-w-0 shrink');
+    expect(pageContent).toContain('hidden md:flex items-center gap-1.5 my-auto self-center md:mx-2 lg:mx-3 min-w-0 flex-1 max-w-fit');
 
     // Asserts no extraneous vertical line divider is present
     expect(pageContent).not.toContain('data-testid="nav-breadcrumb-page-divider"');
