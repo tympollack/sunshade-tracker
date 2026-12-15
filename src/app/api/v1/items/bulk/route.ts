@@ -148,12 +148,29 @@ export async function POST(req: NextRequest) {
 
     const payload = Array.isArray(body) ? { items: body } : body;
 
+    const isCallerAdminForCreate =
+      authCtx.role === 'owner' ||
+      authCtx.role === 'admin' ||
+      (!authCtx.userId && authCtx.role === null);
+
     const res = await handleBulkCreateItems(authCtx.tenant.id, payload, {
       tenantSlug: authCtx.tenant.slug,
       actorId: authCtx.userId || null,
       actorName: authCtx.userName || (authCtx.userId ? 'User' : 'Bulk API'),
+      is_caller_admin: isCallerAdminForCreate,
     });
     if (!res.success) {
+      if (res.code) {
+        return NextResponse.json(
+          buildServiceRefusal({
+            code: res.code,
+            error: res.error || 'Bulk create rejected',
+            overridable: Boolean(res.overridable),
+            ...(res.details ? { details: res.details } : {}),
+          }),
+          { status: res.status || 400 }
+        );
+      }
       return NextResponse.json({ error: res.error }, { status: res.status || 400 });
     }
 

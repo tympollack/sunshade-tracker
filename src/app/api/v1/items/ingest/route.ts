@@ -49,6 +49,7 @@ import { deriveProjectPrefix, generateSequentialRefsForBatch } from '@/lib/ref-g
 import { executeProjectAutomations } from '@/lib/automation-engine';
 import { recordArtifactTelemetry } from '@/lib/services/efficiencyMintBridge';
 import { hasVerifiableArtifactProof, PR_URL_REGEX } from '@/lib/services/valueLedgerService';
+import { validateProtectedPolicyMetadataEdits } from '@/lib/service-refusal';
 
 
 const MAX_INGEST_BATCHES = 25;
@@ -477,6 +478,25 @@ async function ingestIntoProject(
       new Set(extRefIds)
     );
     let genRefIdx = 0;
+
+    const isCallerAdmin =
+      auth.context.role === 'owner' ||
+      auth.context.role === 'admin' ||
+      (!auth.context.userId && auth.context.role === null);
+
+    // Pre-validate protected verification/lock metadata fields for non-admin session callers
+    for (const item of items) {
+      const prior = item.external_ref_id ? priorItemsMap.get(item.external_ref_id.trim()) : null;
+      const policyRefusal = validateProtectedPolicyMetadataEdits({
+        existingMetadata: prior?.metadata || {},
+        incomingMetadata: item.metadata || {},
+        fullReplacement: false,
+        isCallerAdmin,
+      });
+      if (policyRefusal) {
+        return NextResponse.json(policyRefusal.payload, { status: policyRefusal.status });
+      }
+    }
 
     // Items are written one at a time, so a mid-loop failure cannot roll back earlier writes.
     // Stop at the first failure, still run audit/notification/automation follow-ups for the

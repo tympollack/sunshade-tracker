@@ -70,6 +70,7 @@ describe('TASK-TRK-DECOUPLE-COMPLETION-AND-STANDARDIZE-REFUSALS', () => {
       assignee: 'alice',
       order_index: 1000,
       metadata: {},
+      updated_at: '2026-12-13T00:00:00Z',
       ...overrides,
     };
   }
@@ -97,9 +98,9 @@ describe('TASK-TRK-DECOUPLE-COMPLETION-AND-STANDARDIZE-REFUSALS', () => {
               eq: vi.fn(() => chain),
               in: vi.fn(() => chain),
               is: vi.fn(() => chain),
-              single: vi.fn().mockResolvedValue({ data: existingItem, error: null }),
-              maybeSingle: vi.fn().mockResolvedValue({ data: existingItem, error: null }),
-              then: (resolve: any) => resolve({ data: [existingItem], error: null }),
+              single: vi.fn().mockImplementation(() => Promise.resolve({ data: persistedRow, error: null })),
+              maybeSingle: vi.fn().mockImplementation(() => Promise.resolve({ data: persistedRow, error: null })),
+              then: (resolve: any) => resolve({ data: [persistedRow], error: null }),
             };
             return chain;
           }),

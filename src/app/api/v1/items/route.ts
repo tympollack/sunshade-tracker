@@ -28,8 +28,12 @@ import {
   evaluateReassignmentGuards,
   resolveGuardOverrideParams,
   validateProtectedPolicyMetadataEdits,
+  validateProtectedPolicyMetadataOnCreate,
 } from '@/lib/service-refusal';
-import { executeNonBlockingCompletionSideEffects } from '@/lib/service-refusal-server';
+import {
+  executeNonBlockingCompletionSideEffects,
+  hasVerifiedDbArtifactProvenance,
+} from '@/lib/service-refusal-server';
 
 /**
  * Automatically pages through Supabase PostgREST queries in 1000-row chunks
@@ -943,6 +947,11 @@ export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
 
+    const isCallerAdminForCreate =
+      authCtx.role === 'owner' ||
+      authCtx.role === 'admin' ||
+      (!authCtx.userId && authCtx.role === null);
+
     // Dual-compatibility: handle bulk create if array or payload with items array
     if (Array.isArray(body) || (Array.isArray(body.items) && body.items.length > 0)) {
       const payload = Array.isArray(body) ? { items: body } : body;
@@ -950,8 +959,20 @@ export async function POST(req: NextRequest) {
         tenantSlug: authCtx.tenant.slug,
         actorId: authCtx.userId || null,
         actorName: authCtx.userName || (authCtx.userId ? 'User' : 'API'),
+        is_caller_admin: isCallerAdminForCreate,
       });
       if (!bulkRes.success) {
+        if (bulkRes.code) {
+          return NextResponse.json(
+            buildServiceRefusal({
+              code: bulkRes.code,
+              error: bulkRes.error || 'Bulk create rejected',
+              overridable: Boolean(bulkRes.overridable),
+              ...(bulkRes.details ? { details: bulkRes.details } : {}),
+            }),
+            { status: bulkRes.status || 400 }
+          );
+        }
         return NextResponse.json({ error: bulkRes.error }, { status: bulkRes.status || 400 });
       }
       return NextResponse.json(
@@ -964,6 +985,21 @@ export async function POST(req: NextRequest) {
 
     if (!title) {
       return NextResponse.json({ error: '"title" is required' }, { status: 400 });
+    }
+
+    if (metadata !== undefined) {
+      if (typeof metadata !== 'object' || metadata === null || Array.isArray(metadata)) {
+        return NextResponse.json({ error: '"metadata" must be an object' }, { status: 400 });
+      }
+      const policyCreateRefusal = validateProtectedPolicyMetadataOnCreate({
+        incomingMetadata: metadata,
+        isCallerAdmin: isCallerAdminForCreate,
+      });
+      if (policyCreateRefusal) {
+        return NextResponse.json(policyCreateRefusal.payload, {
+          status: policyCreateRefusal.status,
+        });
+      }
     }
 
     // Resolve project
@@ -1240,15 +1276,18 @@ export async function PATCH(req: NextRequest) {
       return NextResponse.json({ error: '"id" is required' }, { status: 400 });
     }
 
-    // Fetch existing item to check project and current state
-    const { data: existingItem, error: fetchErr } = await supabaseAdmin
+    // Fetch existing item to check project and current state (excluding soft-deleted items)
+    let existingQuery: any = supabaseAdmin
       .from('work_items')
       .select('*')
       .eq('id', id)
-      .eq('tenant_id', authCtx.tenant.id)
-      .single();
+      .eq('tenant_id', authCtx.tenant.id);
+    if (typeof existingQuery.is === 'function') {
+      existingQuery = existingQuery.is('deleted_at', null);
+    }
+    const { data: existingItem, error: fetchErr } = await existingQuery.single();
 
-    if (fetchErr || !existingItem) {
+    if (fetchErr || !existingItem || existingItem.deleted_at) {
       return NextResponse.json({ error: 'Work item not found' }, { status: 404 });
     }
 
@@ -1369,9 +1408,15 @@ export async function PATCH(req: NextRequest) {
 
     const requestedGuardOverride = overrideRes.requestedOverride;
 
+    const hasNewMetadataGovernanceBypass = Boolean(
+      metadata &&
+      typeof metadata === 'object' &&
+      metadata.governance_bypass === true &&
+      existingItem.metadata?.governance_bypass !== true
+    );
     const requestedGovernanceBypass = Boolean(
-      body?.governance_bypass ||
-      (metadata && typeof metadata === 'object' && metadata?.governance_bypass) ||
+      body?.governance_bypass === true ||
+      hasNewMetadataGovernanceBypass ||
       req.headers.get('x-governance-bypass') === 'true'
     );
 
@@ -1633,12 +1678,28 @@ export async function PATCH(req: NextRequest) {
             }
           }
 
-          const artifactRefusal = evaluateArtifactRequirementOnCompletion(
+          let artifactRefusal = evaluateArtifactRequirementOnCompletion(
             existingItem,
             { ...existingItem, ...updateFields, metadata: candidateMetadata },
             status,
             effectiveProjectSettings
           );
+          if (artifactRefusal) {
+            const hasDbProvenance = await hasVerifiedDbArtifactProvenance(
+              supabaseAdmin,
+              authCtx.tenant.id,
+              id
+            );
+            if (hasDbProvenance) {
+              artifactRefusal = evaluateArtifactRequirementOnCompletion(
+                existingItem,
+                { ...existingItem, ...updateFields, metadata: candidateMetadata },
+                status,
+                effectiveProjectSettings,
+                { hasVerifiedDbProvenance: true }
+              );
+            }
+          }
           if (artifactRefusal) {
             if (isGuardOverridden) {
               overriddenGuards.push({
@@ -1840,24 +1901,115 @@ export async function PATCH(req: NextRequest) {
       };
     }
 
-    let { data: updated, error } = await supabaseAdmin
+    // Capture whether the caller explicitly requested a sprint change before destination sprint normalization
+    const prevSprintName = existingItem.metadata?.sprint || null;
+    const prevSprintId = existingItem.metadata?.sprint_id || null;
+    const submittedSprintName =
+      metadata !== undefined && metadata && typeof metadata === 'object'
+        ? metadata.sprint && metadata.sprint !== '__none__'
+          ? metadata.sprint
+          : null
+        : body.sprint_id !== undefined
+        ? null
+        : prevSprintName;
+    const submittedSprintId =
+      body.sprint_id !== undefined
+        ? body.sprint_id && body.sprint_id !== '__none__'
+          ? body.sprint_id
+          : null
+        : metadata !== undefined && metadata && typeof metadata === 'object'
+        ? metadata.sprint_id && metadata.sprint_id !== '__none__'
+          ? metadata.sprint_id
+          : null
+        : prevSprintId;
+    const callerRequestedSprintChange =
+      body.sprint_id !== undefined
+        ? submittedSprintId !== prevSprintId
+        : metadata !== undefined &&
+          (submittedSprintName !== prevSprintName || submittedSprintId !== prevSprintId);
+
+    // Preflight descendant project reassignment and reference collisions before writing root edits
+    let preflightDescendantIds: string[] = [];
+    if (isProjectReassignment && project_id) {
+      let tenantItemsQuery: any = supabaseAdmin
+        .from('work_items')
+        .select('id, parent_id, external_ref_id, deleted_at')
+        .eq('tenant_id', authCtx.tenant.id);
+      if (typeof tenantItemsQuery?.is === 'function') {
+        tenantItemsQuery = tenantItemsQuery.is('deleted_at', null);
+      }
+      const { data: tenantItems } = await tenantItemsQuery;
+      const activeTenantItems = (tenantItems || []).filter((it: any) => !it?.deleted_at);
+      preflightDescendantIds = getDescendantIds(activeTenantItems, id);
+
+      if (preflightDescendantIds.length > 0) {
+        const descendantIdSet = new Set(preflightDescendantIds);
+        const descendantRefs = Array.from(
+          new Set(
+            activeTenantItems
+              .filter(
+                (it: any) =>
+                  descendantIdSet.has(it.id) &&
+                  typeof it.external_ref_id === 'string' &&
+                  it.external_ref_id.trim() !== ''
+              )
+              .map((it: any) => it.external_ref_id.trim())
+          )
+        );
+        if (descendantRefs.length > 0) {
+          try {
+            let destConflictQuery: any = supabaseAdmin
+              .from('work_items')
+              .select('id, external_ref_id')
+              .eq('tenant_id', authCtx.tenant.id)
+              .eq('project_id', project_id);
+            if (typeof destConflictQuery?.in === 'function') {
+              destConflictQuery = destConflictQuery.in('external_ref_id', descendantRefs);
+              if (typeof destConflictQuery?.is === 'function') {
+                destConflictQuery = destConflictQuery.is('deleted_at', null);
+              }
+              const { data: destConflicts } = await destConflictQuery;
+              const externalConflict = (destConflicts || []).find(
+                (c: any) => c?.id && c.id !== id && !descendantIdSet.has(c.id)
+              );
+              if (externalConflict) {
+                return NextResponse.json(
+                  {
+                    error: `Child item external_ref_id '${externalConflict.external_ref_id}' already exists in the destination project`,
+                  },
+                  { status: 409 }
+                );
+              }
+            }
+          } catch {
+            // Best-effort preflight in minimal mocks; descendant update error path below handles rollback
+          }
+        }
+      }
+    }
+
+    let updateQuery: any = supabaseAdmin
       .from('work_items')
       .update(updateFields)
       .eq('id', id)
-      .eq('tenant_id', authCtx.tenant.id)
-      .select()
-      .single();
+      .eq('tenant_id', authCtx.tenant.id);
+    if (typeof updateQuery.is === 'function') {
+      updateQuery = updateQuery.is('deleted_at', null);
+    }
+    let { data: updated, error } = await updateQuery.select().single();
 
     if (error && 'sprint_id' in updateFields && isMissingSprintIdColumnError(error)) {
       const fallbackFields = { ...updateFields };
       delete fallbackFields.sprint_id;
-      const retryResult = await supabaseAdmin
+      let retryQuery: any = supabaseAdmin
         .from('work_items')
         .update(fallbackFields)
         .eq('id', id)
-        .eq('tenant_id', authCtx.tenant.id)
-        .select()
-        .single();
+        .eq('tenant_id', authCtx.tenant.id);
+      if (typeof retryQuery.is === 'function') {
+        retryQuery = retryQuery.is('deleted_at', null);
+      }
+      const retryResult = await retryQuery.select().single();
       updated = retryResult.data;
       error = retryResult.error;
     }
@@ -1865,28 +2017,16 @@ export async function PATCH(req: NextRequest) {
     if (error) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
+    if (!updated) {
+      return NextResponse.json({ error: 'Work item not found' }, { status: 404 });
+    }
 
-    // Non-blocking downstream economic/minting attestation on completion:
-    // Operational completion stays persisted even if minting/attestation fails or refuses.
-    const completionSideEffects = await executeNonBlockingCompletionSideEffects({
-      supabaseClient: supabaseAdmin,
-      tenantId: authCtx.tenant.id,
-      priorItem: existingItem,
-      updatedItem: updated,
-      projectSettings: effectiveProjectSettings,
-    });
-    updated = completionSideEffects.item;
-    const warnings = completionSideEffects.warnings;
-
-    // Cascade project migration to all descendants
+    // Cascade project migration to all descendants before running completion side effects
+    let movedAffectedCount: number | null = null;
     if (isProjectReassignment && project_id) {
-      const { data: tenantItems } = await supabaseAdmin
-        .from('work_items')
-        .select('id, parent_id')
-        .eq('tenant_id', authCtx.tenant.id);
-      const descendantIds = getDescendantIds(tenantItems || [], id);
+      const descendantIds = preflightDescendantIds;
       if (descendantIds.length > 0) {
-        const { error: descErr } = await supabaseAdmin
+        let descUpdateQuery: any = supabaseAdmin
           .from('work_items')
           .update({
             project_id: project_id,
@@ -1894,18 +2034,44 @@ export async function PATCH(req: NextRequest) {
           })
           .in('id', descendantIds)
           .eq('tenant_id', authCtx.tenant.id);
+        if (typeof descUpdateQuery.is === 'function') {
+          descUpdateQuery = descUpdateQuery.is('deleted_at', null);
+        }
+        const { error: descErr } = await descUpdateQuery;
 
         if (descErr) {
-          // Rollback the root item update to avoid partial migration
-          await supabaseAdmin
+          // Restore every root column touched by updateFields so a rejected move leaves no partial edits
+          const rollbackFields: Record<string, any> = {};
+          for (const key of Object.keys(updateFields)) {
+            rollbackFields[key] = existingItem[key] ?? null;
+          }
+          rollbackFields.updated_at = existingItem.updated_at || new Date().toISOString();
+
+          let { error: rollbackErr } = await supabaseAdmin
             .from('work_items')
-            .update({
-              project_id: existingItem.project_id,
-              parent_id: existingItem.parent_id,
-              updated_at: new Date().toISOString(),
-            })
+            .update(rollbackFields)
             .eq('id', id)
             .eq('tenant_id', authCtx.tenant.id);
+
+          if (rollbackErr && 'sprint_id' in rollbackFields && isMissingSprintIdColumnError(rollbackErr)) {
+            const fallbackRollback = { ...rollbackFields };
+            delete fallbackRollback.sprint_id;
+            const retryRollback = await supabaseAdmin
+              .from('work_items')
+              .update(fallbackRollback)
+              .eq('id', id)
+              .eq('tenant_id', authCtx.tenant.id);
+            rollbackErr = retryRollback.error;
+          }
+
+          if (rollbackErr) {
+            return NextResponse.json(
+              {
+                error: `Failed to cascade project reassignment to child items: ${descErr.message}. Rollback of root item also failed: ${rollbackErr.message}`,
+              },
+              { status: 500 }
+            );
+          }
 
           return NextResponse.json(
             {
@@ -1918,6 +2084,7 @@ export async function PATCH(req: NextRequest) {
 
       // Synchronize audit_logs project_id for migrated items
       const allAffectedIds = [id, ...(descendantIds || [])];
+      movedAffectedCount = allAffectedIds.length;
       await supabaseAdmin
         .from('audit_logs')
         .update({ project_id: project_id })
@@ -1932,13 +2099,24 @@ export async function PATCH(req: NextRequest) {
         .eq('tenant_id', authCtx.tenant.id);
     }
 
-    // Cascade sprint change to all mutable descendants (skipping items locked in completed sprints)
-    const prevSprintName = existingItem.metadata?.sprint || null;
-    const prevSprintId = existingItem.metadata?.sprint_id || null;
+    // Non-blocking downstream economic/minting attestation on completion:
+    // Operational completion stays persisted even if minting/attestation fails or refuses.
+    const completionSideEffects = await executeNonBlockingCompletionSideEffects({
+      supabaseClient: supabaseAdmin,
+      tenantId: authCtx.tenant.id,
+      priorItem: existingItem,
+      updatedItem: updated,
+      projectSettings: effectiveProjectSettings,
+      priorProjectSettings: projectSettings,
+    });
+    updated = completionSideEffects.item;
+    const warnings = completionSideEffects.warnings;
+
+    // Cascade sprint change to all mutable descendants only when the caller intentionally changed sprint
     const nextSprintName = updated.metadata?.sprint || null;
     const nextSprintId = updated.metadata?.sprint_id || null;
     const sprintChanged =
-      metadata !== undefined &&
+      callerRequestedSprintChange &&
       (prevSprintName !== nextSprintName || prevSprintId !== nextSprintId);
 
     const cascadedItems: any[] = [];
@@ -2176,6 +2354,7 @@ export async function PATCH(req: NextRequest) {
     return NextResponse.json({
       success: true,
       item: updated,
+      ...(movedAffectedCount !== null ? { updated_count: movedAffectedCount } : {}),
       ...(sprintChanged ? { cascaded_items: cascadedItems } : {}),
       ...(warnings.length > 0 ? { warnings } : {}),
     });
