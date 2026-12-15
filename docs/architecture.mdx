@@ -91,9 +91,10 @@ Tracker uses them only through the existing efficiency and patronage services.
 
 Tracker also calls these `public` RPC functions:
 
-- `attest_and_mint_efficiency_yield`
 - `mint_attributed_efficiency_upkeep`
 - `apply_directed_patron_boost`
+
+Work-item completion minting is decoupled from direct RPC calls and routes through the Bounty Engine attestation gateway (`POST /api/v1/bounties/attest`).
 
 ### Schema authority rules
 

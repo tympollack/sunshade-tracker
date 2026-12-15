@@ -48,6 +48,7 @@ export async function executeNonBlockingCompletionSideEffects(params: {
       supabaseClient,
       {
         ...updatedItem,
+        tenant_id: updatedItem.tenant_id ?? tenantId,
         project_ledger_mode: (projectSettings as any)?.ledger_mode,
       },
       { tenantId, projectSettings: (projectSettings as Record<string, any>) || null }
@@ -72,6 +73,7 @@ export async function executeNonBlockingCompletionSideEffects(params: {
         message: `Item marked complete, but token minting/attestation was ${classified.mintStatus}: ${classified.mintError}`,
         mint_status: classified.mintStatus,
         details: {
+          work_item_id: updatedItem.id,
           mint_status: classified.mintStatus,
           mint_error: classified.mintError,
         },
@@ -112,6 +114,7 @@ export async function executeNonBlockingCompletionSideEffects(params: {
       message: `Item marked complete, but token minting/attestation ${classified.mintStatus}: ${classified.mintError}`,
       mint_status: classified.mintStatus,
       details: {
+        work_item_id: updatedItem.id,
         mint_status: classified.mintStatus,
         mint_error: classified.mintError,
       },
