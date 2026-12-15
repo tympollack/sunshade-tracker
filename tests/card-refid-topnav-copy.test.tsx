@@ -239,10 +239,11 @@ describe('TRK-05: WorkItemModal One-Click Copy', () => {
 });
 
 describe('BUG-TRK-TOPNAV-BREATHING-ROOM: Vertical Spacing & Centering', () => {
-  it('verifies page.tsx top view tabs container has my-auto and self-center for balanced breathing room', () => {
+  it('verifies ProjectHeader desktop nav container has my-auto and self-center for balanced breathing room', () => {
     const pageFiles = [
       path.resolve(__dirname, '../src/app/(dashboard)/[tenantSlug]/[projectSlug]/page.tsx'),
       path.resolve(__dirname, '../src/components/board/ProjectHeader.tsx'),
+      path.resolve(__dirname, '../src/components/navigation/ViewSwitcher.tsx'),
       path.resolve(__dirname, '../src/components/board/KanbanCard.tsx'),
       path.resolve(__dirname, '../src/components/views/ProjectWorkspaceView.tsx'),
     ];
@@ -252,9 +253,9 @@ describe('BUG-TRK-TOPNAV-BREATHING-ROOM: Vertical Spacing & Centering', () => {
       .join('\n');
 
     // Top view switcher tabs container with vertical centering and horizontal spacing separation
-    expect(pageContent).toContain('data-testid="top-view-tabs"');
+    expect(pageContent).toContain('testId="top-view-tabs"');
     expect(pageContent).toContain('my-auto self-center');
-    expect(pageContent).toContain('hidden md:flex items-center gap-1 bg-slate-900 border border-slate-800 p-1 rounded-lg text-xs overflow-x-auto no-scrollbar shrink-0 my-auto self-center md:mx-2 lg:mx-3');
+    expect(pageContent).toContain('hidden md:flex items-center gap-1.5 my-auto self-center md:mx-2 lg:mx-3 shrink-0');
 
     // Asserts no extraneous vertical line divider is present
     expect(pageContent).not.toContain('data-testid="nav-breadcrumb-page-divider"');

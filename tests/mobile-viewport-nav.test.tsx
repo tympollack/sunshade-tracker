@@ -264,7 +264,7 @@ describe('BUG-TRK-MOBILE-FILTERBAR-SCROLL - Touch Pan Scrolling & Accessible Fil
     expect(pageContent).toContain('overflow-x-auto no-scrollbar w-full py-1 -mx-4 px-4 touch-pan-x');
 
     // Desktop view tabs must be hidden on mobile
-    expect(pageContent).toContain('className="hidden md:flex items-center gap-1 bg-slate-900 border border-slate-800');
+    expect(pageContent).toContain('className="hidden md:flex items-center gap-1.5 my-auto self-center');
 
     // MobileBottomNav must be mounted
     expect(pageContent).toContain('<MobileBottomNav');

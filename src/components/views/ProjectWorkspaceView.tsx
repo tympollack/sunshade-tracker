@@ -50,6 +50,7 @@ import { WorkspaceShell } from '@/components/layout/WorkspaceShell';
 import { normalizeProjectSettings, DEFAULT_PROJECT_SETTINGS } from '@/hooks/useProjectSettings';
 import { ProjectViewErrorBoundary } from '@/components/schema/ProjectViewErrorBoundary';
 import { LeftHandNavTree } from '@/components/navigation/LeftHandNavTree';
+import { getPrimaryViewShortcut } from '@/components/Navigation';
 import type { PivotMode, TreeFilterScope } from '@/hooks/usePivotTree';
 import { WorkItemInspectorDrawer } from '@/components/drawer/WorkItemInspectorDrawer';
 import { SprintInspectorDrawer } from '@/components/drawer/SprintInspectorDrawer';
@@ -3724,6 +3725,60 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     window.addEventListener('keydown', handleSearchKeyDown);
     return () => window.removeEventListener('keydown', handleSearchKeyDown);
   }, []);
+
+  // Global Keyboard Shortcuts for Primary Screen Switcher ('1'..'4')
+  useEffect(() => {
+    const handleViewShortcutKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+      const targetTab = getPrimaryViewShortcut(e.key);
+      if (!targetTab) return;
+
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (activeEl) {
+        const tag = activeEl.tagName?.toUpperCase();
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || activeEl.isContentEditable) {
+          return;
+        }
+      }
+
+      if (
+        isQuickAddOpen ||
+        isSearchOpen ||
+        editingItem ||
+        isManageSprintsOpen ||
+        isReconciliationModalOpen ||
+        isArchiveModalOpen ||
+        !!deleteConfirmItem ||
+        !!cascadePromptState ||
+        !!cascadeCompletionState ||
+        isBulkDeleteModalOpen ||
+        isDiffModalOpen ||
+        !!guardrailBarrierData
+      ) {
+        return;
+      }
+
+      e.preventDefault();
+      handleTabChange(targetTab);
+    };
+
+    window.addEventListener('keydown', handleViewShortcutKeyDown);
+    return () => window.removeEventListener('keydown', handleViewShortcutKeyDown);
+  }, [
+    handleTabChange,
+    isQuickAddOpen,
+    isSearchOpen,
+    editingItem,
+    isManageSprintsOpen,
+    isReconciliationModalOpen,
+    isArchiveModalOpen,
+    deleteConfirmItem,
+    cascadePromptState,
+    cascadeCompletionState,
+    isBulkDeleteModalOpen,
+    isDiffModalOpen,
+    guardrailBarrierData,
+  ]);
 
   const handleRunSparkIngest = async (preParsedPayload?: any) => {
     if (isReadOnly) return;

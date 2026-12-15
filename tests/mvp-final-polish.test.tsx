@@ -186,6 +186,7 @@ describe('BUG-TRK-TOPNAV-HEIGHT-LOCK - Rigid 56px Header & View Tabs Scrollbar P
     const pageFiles = [
       path.resolve(__dirname, '../src/app/(dashboard)/[tenantSlug]/[projectSlug]/page.tsx'),
       path.resolve(__dirname, '../src/components/board/ProjectHeader.tsx'),
+      path.resolve(__dirname, '../src/components/navigation/ViewSwitcher.tsx'),
     ];
     const pageContent = pageFiles
       .filter(fs.existsSync)
