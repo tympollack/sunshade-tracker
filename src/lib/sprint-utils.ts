@@ -272,6 +272,65 @@ export function mergeAndSortSprintDefinitions(
 }
 
 /**
+ * Collects all selectable sprint names across relational `dbSprints`, project settings
+ * `sprint_settings.sprints` (including empty 0-item and `unplanned` lifecycle sprints),
+ * and item metadata, sorted chronologically.
+ */
+export function collectAvailableSprintNames(params: {
+  dbSprints?: SprintDefinition[];
+  settingsSprints?: SprintDefinition[];
+  items?: WorkItem[];
+  isAllProjects?: boolean;
+  currentProjectId?: string | null;
+}): string[] {
+  const {
+    dbSprints = [],
+    settingsSprints = [],
+    items = [],
+    isAllProjects = false,
+    currentProjectId = null,
+  } = params;
+
+  const set = new Set<string>();
+
+  const addConfiguredSprint = (s: SprintDefinition) => {
+    const trimmed = typeof s?.name === 'string' ? s.name.trim() : '';
+    if (!trimmed || trimmed.toLowerCase() === 'unplanned' || trimmed === '__none__') {
+      return;
+    }
+    set.add(trimmed);
+  };
+
+  for (const s of dbSprints) {
+    if (!isAllProjects && currentProjectId && s.project_id && s.project_id !== currentProjectId) {
+      continue;
+    }
+    addConfiguredSprint(s);
+  }
+
+  for (const s of settingsSprints) {
+    addConfiguredSprint(s);
+  }
+
+  for (const it of items) {
+    if (it.metadata?.sprint) {
+      const s = String(it.metadata.sprint).trim();
+      if (s && s.toLowerCase() !== 'unplanned' && s !== '__none__') {
+        set.add(s);
+      }
+    }
+  }
+
+  const scopedDbSprints =
+    !isAllProjects && currentProjectId
+      ? dbSprints.filter((s) => !s.project_id || s.project_id === currentProjectId)
+      : dbSprints;
+  const mergedDefs = [...scopedDbSprints, ...settingsSprints];
+
+  return sortSprintNames(Array.from(set), mergedDefs);
+}
+
+/**
  * Format date range for sprint display (e.g. "Sep 1 – Sep 14, 2026").
  */
 export function formatSprintDateRange(

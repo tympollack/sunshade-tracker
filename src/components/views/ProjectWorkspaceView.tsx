@@ -27,7 +27,7 @@ import { BulkDeleteConfirmModal } from '@/components/BulkDeleteConfirmModal';
 import { useTabUrlSync } from '@/components/rev_trk_02';
 import { detectSchemaDeviations, SchemaDeviation } from '@/lib/schema-deviation';
 import {
-  sortSprintNames,
+  collectAvailableSprintNames,
   isItemImmutableDueToCompletedSprint,
   calculateSprintLeafPoints,
   getItemWorkMetric,
@@ -845,45 +845,16 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   // Relational sprints loaded from tracker.sprints database table
   const [dbSprints, setDbSprints] = useState<SprintDefinition[]>([]);
 
-  // Derive all available sprints from database table (tracker.sprints), project settings, and work item metadata
+  // Derive all available sprints from database table (tracker.sprints), project settings, and work item metadata.
+  // Includes empty (0-item) and 'unplanned' lifecycle sprints so they remain selectable move destinations.
   const availableSprints = useMemo(() => {
-    const set = new Set<string>();
-
-    // 1. Configured relational sprints from tracker.sprints
-    (dbSprints || []).forEach((s: any) => {
-      if (!isAllProjects && currentProjectId && s.project_id && s.project_id !== currentProjectId) {
-        return;
-      }
-      if (s.name && s.status !== 'unplanned' && s.name.toLowerCase() !== 'unplanned') {
-        set.add(s.name);
-      }
+    return collectAvailableSprintNames({
+      dbSprints,
+      settingsSprints: projectSettings.sprint_settings?.sprints || [],
+      items,
+      isAllProjects,
+      currentProjectId,
     });
-
-    // 2. Configured sprints from project settings
-    (projectSettings.sprint_settings?.sprints || []).forEach((s: any) => {
-      if (s.name && s.status !== 'unplanned' && s.name.toLowerCase() !== 'unplanned') {
-        set.add(s.name);
-      }
-    });
-
-    // 3. Work item metadata sprints
-    items.forEach((it) => {
-      if (it.metadata?.sprint) {
-        const s = String(it.metadata.sprint).trim();
-        if (s && s.toLowerCase() !== 'unplanned' && s !== '__none__') {
-          set.add(s);
-        }
-      }
-    });
-
-    const scopedDbSprints = !isAllProjects && currentProjectId
-      ? (dbSprints || []).filter((s) => !s.project_id || s.project_id === currentProjectId)
-      : (dbSprints || []);
-    const mergedDefs = [
-      ...scopedDbSprints,
-      ...(projectSettings.sprint_settings?.sprints || []),
-    ];
-    return sortSprintNames(Array.from(set), mergedDefs);
   }, [items, projectSettings.sprint_settings, dbSprints, isAllProjects, currentProjectId]);
 
   const availableSprintDefs = useMemo<SprintDefinition[]>(() => {

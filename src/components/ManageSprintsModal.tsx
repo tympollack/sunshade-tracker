@@ -21,6 +21,7 @@ import {
   getSprintStatusBadge,
   getEffectiveSprintStatus,
   compareSprints,
+  itemBelongsToSprint,
 } from '@/lib/sprint-utils';
 
 interface ManageSprintsModalProps {
@@ -198,7 +199,9 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
     const target = localSprints.find((s) => s.id === sprintId);
     if (!target) return;
 
-    const assignedCount = items.filter((it) => it.metadata?.sprint === target.name).length;
+    const assignedCount = items.filter((it) =>
+      itemBelongsToSprint(it, [target.name, target.id], target.id)
+    ).length;
     if (
       assignedCount > 0 &&
       !window.confirm(
@@ -459,7 +462,9 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
                   sprint.start_date || sprint.started_at,
                   sprint.end_date || sprint.ends_at
                 );
-                const assignedCount = items.filter((it) => it.metadata?.sprint === sprint.name).length;
+                const assignedCount = items.filter((it) =>
+                  itemBelongsToSprint(it, [sprint.name, sprint.id], sprint.id)
+                ).length;
 
                 return (
                   <div

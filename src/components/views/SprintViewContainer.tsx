@@ -44,6 +44,7 @@ import {
   getCompletedStatusSet,
   isItemCompleted,
   getItemWorkMetric,
+  itemBelongsToSprint,
 } from '@/lib/sprint-utils';
 
 export interface SprintViewContainerProps {
@@ -653,11 +654,9 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
             projectSettings.sprint_settings?.sprints?.find(
               (s: any) => s.name === sprintName || s.id === sprintName
             );
-          const rawSprintItems = items.filter(
-            (it) =>
-              it.metadata?.sprint === sprintName ||
-              it.metadata?.sprint_id === sprintName ||
-              (sprintDef && it.metadata?.sprint_id === sprintDef.id)
+          const sprintIdentifiers = [sprintName, sprintDef?.id].filter(Boolean) as string[];
+          const rawSprintItems = items.filter((it) =>
+            itemBelongsToSprint(it, sprintIdentifiers, sprintDef?.id)
           );
           const sprintItems = filterSprintItems(rawSprintItems);
           const isCompletedSprint = sprintDef?.status === 'completed';
@@ -977,9 +976,10 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
         {(() => {
           const rawBacklogItems = items.filter(
             (it) =>
-              !it.metadata?.sprint ||
-              String(it.metadata.sprint).trim().toLowerCase() === 'unplanned' ||
-              String(it.metadata.sprint).trim() === ''
+              !it.sprint_id &&
+              (!it.metadata?.sprint ||
+                String(it.metadata.sprint).trim().toLowerCase() === 'unplanned' ||
+                String(it.metadata.sprint).trim() === '')
           );
           const backlogItems = filterSprintItems(rawBacklogItems);
           const backlogLeafPoints = calculateSprintLeafPoints(backlogItems, projectSettings);
