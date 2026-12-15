@@ -1,8 +1,10 @@
 'use client';
 
 import React, { use, useState, useEffect, useCallback } from 'react';
+import { useRouter } from 'next/navigation';
 import { AnalyticsHeader, SprintOption } from '@/components/analytics/AnalyticsHeader';
 import { SprintAnalyticsView } from '@/components/analytics/SprintAnalyticsView';
+import { MobileBottomNav } from '@/components/MobileBottomNav';
 import { useSprintTelemetry } from '@/hooks/useSprintTelemetry';
 
 interface PageProps {
@@ -14,6 +16,7 @@ interface PageProps {
 }
 
 export default function ProjectSprintAnalyticsPage(props: PageProps) {
+  const router = useRouter();
   const { tenantSlug, projectSlug } = use(props.params);
 
   // Filter States
@@ -347,7 +350,7 @@ export default function ProjectSprintAnalyticsPage(props: PageProps) {
       />
 
       {/* Main Content Dashboard */}
-      <main className="flex-1 p-4 sm:p-6 max-w-7xl mx-auto w-full space-y-6">
+      <main className="flex-1 p-4 sm:p-6 max-w-7xl mx-auto w-full space-y-6 main-mobile-clearance">
         <SprintAnalyticsView
           isLoading={isLoading}
           isValidating={isValidating}
@@ -379,6 +382,20 @@ export default function ProjectSprintAnalyticsPage(props: PageProps) {
           onChangeEndDate={handleChangeEndDate}
         />
       </main>
+
+      <MobileBottomNav
+        activeTab="analytics"
+        onTabChange={(tab) => {
+          const dest =
+            tab === 'board'
+              ? `/${tenantSlug}/${projectSlug}`
+              : `/${tenantSlug}/${projectSlug}?tab=${tab}`;
+          router.push(dest);
+        }}
+        tenantSlug={tenantSlug}
+        projectSlug={projectSlug}
+        analyticsHref={`/${tenantSlug}/${projectSlug}/analytics`}
+      />
     </div>
   );
 }

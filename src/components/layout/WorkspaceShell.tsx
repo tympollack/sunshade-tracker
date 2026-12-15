@@ -352,8 +352,8 @@ export function WorkspaceShell({
           </>
         )}
 
-        {/* Mobile Left Navigation Trigger (< md) */}
-        {leftPane && !isKioskMode && (
+        {/* Mobile Left Navigation Trigger (< md) — shown only when no header provides toggle */}
+        {leftPane && !isKioskMode && !header && (
           <button
             type="button"
             data-testid="workspace-lhn-mobile-trigger"

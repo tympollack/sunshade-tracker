@@ -3,8 +3,9 @@
 import React, { useState, useRef, useEffect } from 'react';
 import Link from 'next/link';
 import * as NextNav from 'next/navigation';
-import { Kanban, GitFork, Calendar, Wrench, Cpu, Settings, X, BarChart2 } from 'lucide-react';
+import { Wrench, Cpu, Settings, X, BarChart2 } from 'lucide-react';
 import { DashboardTab } from '@/components/rev_trk_02';
+import { PRIMARY_VIEW_TABS } from '@/components/Navigation';
 import { PointModeSwitcher } from '@/components/PointModeSwitcher';
 import { isAnalyticsRoute } from '@/components/NavToolsDropdown';
 
@@ -55,15 +56,18 @@ export function MobileBottomNav({
         setToolsOpen(false);
       }
     }
+    function handleKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        setToolsOpen(false);
+      }
+    }
     document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
   }, [toolsOpen]);
-
-  const primaryTabs = [
-    { id: 'board' as const, label: 'Kanban', icon: Kanban },
-    { id: 'tree' as const, label: 'Hierarchy', icon: GitFork },
-    { id: 'sprint' as const, label: 'Sprint', icon: Calendar },
-  ];
 
   const hookPathname = useSafePathname();
   const currentPathname = pathname ?? hookPathname ?? '';
@@ -183,9 +187,9 @@ export function MobileBottomNav({
       <nav
         data-testid="mobile-bottom-nav"
         aria-label="Mobile Navigation"
-        className="md:hidden fixed bottom-0 inset-x-0 z-40 bg-slate-950/95 backdrop-blur-md border-t border-slate-800/90 flex items-center justify-around px-2 touch-manipulation select-none mobile-bottom-nav safe-area-bottom"
+        className="md:hidden fixed bottom-0 inset-x-0 z-40 bg-slate-950/95 backdrop-blur-md border-t border-slate-800/90 flex items-center justify-around gap-0.5 px-1.5 sm:px-2 touch-manipulation select-none mobile-bottom-nav safe-area-bottom"
       >
-        {primaryTabs.map((tab) => {
+        {PRIMARY_VIEW_TABS.map((tab) => {
           const Icon = tab.icon;
           const isActive = activeTab === tab.id;
           return (
@@ -197,10 +201,12 @@ export function MobileBottomNav({
                 onTabChange(tab.id);
               }}
               data-testid={`mobile-nav-${tab.id}`}
-              className={`relative flex flex-col items-center justify-center flex-1 h-14 py-1 transition-colors cursor-pointer min-h-[44px] ${
+              aria-current={isActive ? 'page' : undefined}
+              title={`${tab.label} (Press ${tab.shortcut})`}
+              className={`relative flex flex-col items-center justify-center flex-1 min-w-0 h-14 px-0.5 py-1 rounded-xl transition-colors cursor-pointer min-h-[44px] ${
                 isActive
-                  ? 'text-emerald-400 font-semibold'
-                  : 'text-slate-400 hover:text-slate-200'
+                  ? 'bg-emerald-500/15 text-emerald-400 font-semibold'
+                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
               }`}
             >
               {isActive && (
@@ -209,8 +215,10 @@ export function MobileBottomNav({
                   className="absolute top-0 w-8 h-0.5 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]"
                 />
               )}
-              <Icon className={`w-4 h-4 mb-0.5 ${isActive ? 'text-emerald-400' : 'text-slate-400'}`} />
-              <span className="text-[10px] tracking-tight">{tab.label}</span>
+              <Icon className={`w-4 h-4 mb-0.5 shrink-0 ${isActive ? 'text-emerald-400' : 'text-slate-400'}`} />
+              <span className="text-[10px] tracking-tight leading-none truncate max-w-full">
+                {tab.shortLabel}
+              </span>
             </button>
           );
         })}
@@ -222,10 +230,10 @@ export function MobileBottomNav({
           onClick={() => setToolsOpen((o) => !o)}
           data-testid="mobile-nav-tools"
           aria-expanded={toolsOpen}
-          className={`relative flex flex-col items-center justify-center flex-1 h-14 py-1 transition-colors cursor-pointer min-h-[44px] ${
+          className={`relative flex flex-col items-center justify-center flex-1 min-w-0 h-14 px-0.5 py-1 rounded-xl transition-colors cursor-pointer min-h-[44px] ${
             isToolsActive || toolsOpen
-              ? 'text-emerald-400 font-semibold'
-              : 'text-slate-400 hover:text-slate-200'
+              ? 'bg-emerald-500/15 text-emerald-400 font-semibold'
+              : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
           }`}
         >
           {isToolsActive && (
@@ -234,8 +242,8 @@ export function MobileBottomNav({
               className="absolute top-0 w-8 h-0.5 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]"
             />
           )}
-          <Wrench className={`w-4 h-4 mb-0.5 ${isToolsActive || toolsOpen ? 'text-emerald-400' : 'text-slate-400'}`} />
-          <span className="text-[10px] tracking-tight">Tools</span>
+          <Wrench className={`w-4 h-4 mb-0.5 shrink-0 ${isToolsActive || toolsOpen ? 'text-emerald-400' : 'text-slate-400'}`} />
+          <span className="text-[10px] tracking-tight leading-none truncate max-w-full">Tools</span>
         </button>
       </nav>
     </>

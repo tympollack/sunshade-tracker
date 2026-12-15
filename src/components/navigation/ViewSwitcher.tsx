@@ -93,6 +93,8 @@ export function ViewSwitcher({
               className={
                 variant === 'compact'
                   ? 'whitespace-nowrap truncate'
+                  : isActive
+                  ? 'inline whitespace-nowrap truncate max-w-[88px] lg:max-w-none'
                   : 'hidden lg:inline whitespace-nowrap'
               }
             >
