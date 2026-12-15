@@ -860,8 +860,13 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   const availableSprintDefs = useMemo<SprintDefinition[]>(() => {
     const map = new Map<string, SprintDefinition>();
 
-    // Relational sprints from tracker.sprints table
-    (dbSprints || []).forEach((s) => {
+    // Relational sprints from tracker.sprints table (project-specific takes precedence over workspace-wide)
+    const sortedDbSprints = [...(dbSprints || [])].sort((a, b) => {
+      const aProj = a.project_id ? 1 : 0;
+      const bProj = b.project_id ? 1 : 0;
+      return aProj - bProj;
+    });
+    sortedDbSprints.forEach((s) => {
       if (!isAllProjects && currentProjectId && s.project_id && s.project_id !== currentProjectId) {
         return;
       }
@@ -882,7 +887,21 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
           : (s.id && UUID_REGEX.test(s.id))
           ? s.id
           : existing?.id || s.id;
-        map.set(s.name, existing ? { ...existing, ...s, id: preservedId, metadata: mergedMetadata } : s);
+        map.set(
+          s.name,
+          existing
+            ? {
+                ...existing,
+                ...s,
+                id: preservedId,
+                start_date: s.start_date !== undefined ? s.start_date : existing.start_date,
+                end_date: s.end_date !== undefined ? s.end_date : existing.end_date,
+                started_at: s.started_at !== undefined ? s.started_at : existing.started_at,
+                ends_at: s.ends_at !== undefined ? s.ends_at : existing.ends_at,
+                metadata: mergedMetadata,
+              }
+            : s
+        );
       }
     });
 
@@ -1268,7 +1287,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
 
       const sprintsUrl = isAllProjects
         ? `/api/v1/sprints?tenant_slug=${tenantSlug}`
-        : `/api/v1/sprints?project_slug=${projectSlug}&tenant_slug=${tenantSlug}`;
+        : `/api/v1/sprints?project_slug=${projectSlug}&tenant_slug=${tenantSlug}&include_workspace=true`;
 
       const settingsPromise = !isAllProjects
         ? apiFetch(`/api/v1/projects/${projectSlug}/settings`)
@@ -4001,7 +4020,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
           <LeftHandNavTree
             items={items}
             projects={allProjects}
-            sprints={availableSprintDefs}
+            sprints={rawSprintDefsForCollapse}
             tenantSlug={tenantSlug}
             allWorkspaces={allWorkspaces}
             currentProjectSlug={projectSlug}
@@ -4315,6 +4334,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
                   visibleSprints={visibleSprints}
                   availableSprints={availableSprints}
                   availableSprintDefs={availableSprintDefs}
+                  allSprintDefs={rawSprintDefsForCollapse}
                   filterSprintItems={filterSprintItems}
                   sprintComparator={sprintComparator}
                   selectedItemIds={selectedItemIds}

@@ -46,9 +46,17 @@ interface UsePivotTreeOptions {
   hideCompletedSprints?: boolean;
 }
 
-function resolveSprintBadgeInfo(sprintDef?: SprintDefinition): { status?: string; badge?: string } {
-  if (!sprintDef) return {};
-  const effectiveStatus = getEffectiveSprintStatus(sprintDef);
+function resolveSprintBadgeInfo(
+  sprints: SprintDefinition[],
+  sprintName: string
+): { status?: string; badge?: string } {
+  const matches = sprints.filter((s) => s.name === sprintName || s.id === sprintName);
+  if (matches.length === 0) return {};
+  const preferred =
+    matches.find((s) => getEffectiveSprintStatus(s) === 'active') ||
+    matches.find((s) => getEffectiveSprintStatus(s) !== 'completed') ||
+    matches[0];
+  const effectiveStatus = getEffectiveSprintStatus(preferred);
   return {
     status: effectiveStatus,
     badge: getSprintStatusBadge(effectiveStatus).shortLabel,
@@ -263,8 +271,7 @@ export function usePivotTree({
           });
 
           // Resolve sprint badge / status
-          const sprintDef = sprints.find((s) => s.name === sprintName);
-          const { status: sprintStatus, badge } = resolveSprintBadgeInfo(sprintDef);
+          const { status: sprintStatus, badge } = resolveSprintBadgeInfo(sprints, sprintName);
 
           if (isSpecificProjectScoped && scopedProj) {
             // When already scoped to a specific project, omit redundant project folder in Cadence mode
@@ -382,8 +389,7 @@ export function usePivotTree({
             const sTotalPoints = childItemNodes.reduce((acc, c) => acc + c.rollupPoints, 0);
             const sChildCount = sItems.length;
 
-            const sprintDef = sprints.find((s) => s.name === sName);
-            const { status: sprintStatus, badge } = resolveSprintBadgeInfo(sprintDef);
+            const { status: sprintStatus, badge } = resolveSprintBadgeInfo(sprints, sName);
 
             return {
               id: `${scopedProj.id}:sprint:${sName}`,
@@ -431,8 +437,7 @@ export function usePivotTree({
             const sTotalPoints = childItemNodes.reduce((acc, c) => acc + c.rollupPoints, 0);
             const sChildCount = sItems.length;
 
-            const sprintDef = sprints.find((s) => s.name === sName);
-            const { status: sprintStatus, badge } = resolveSprintBadgeInfo(sprintDef);
+            const { status: sprintStatus, badge } = resolveSprintBadgeInfo(sprints, sName);
 
             return {
               id: `${projId}:sprint:${sName}`,

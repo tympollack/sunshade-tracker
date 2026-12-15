@@ -189,7 +189,7 @@ export class SprintRelationalService {
    */
   static async listSprints(
     tenantId: string,
-    options?: { projectId?: string; status?: string; isActive?: boolean }
+    options?: { projectId?: string; status?: string; isActive?: boolean; includeWorkspace?: boolean }
   ): Promise<{ data: RelationalSprintRecord[] | null; error: string | null }> {
     try {
       let query = supabaseAdmin
@@ -198,7 +198,11 @@ export class SprintRelationalService {
         .eq('tenant_id', tenantId);
 
       if (options?.projectId) {
-        query = query.eq('project_id', options.projectId);
+        if (options.includeWorkspace && typeof (query as any).or === 'function') {
+          query = (query as any).or(`project_id.eq.${options.projectId},project_id.is.null`);
+        } else {
+          query = query.eq('project_id', options.projectId);
+        }
       }
       if (options?.status) {
         query = query.eq('status', options.status);
@@ -263,7 +267,13 @@ export class SprintRelationalService {
                 .eq('tenant_id', tenantId);
 
               if (options?.projectId) {
-                refetchQuery = refetchQuery.eq('project_id', options.projectId);
+                if (options.includeWorkspace && typeof (refetchQuery as any).or === 'function') {
+                  refetchQuery = (refetchQuery as any).or(
+                    `project_id.eq.${options.projectId},project_id.is.null`
+                  );
+                } else {
+                  refetchQuery = refetchQuery.eq('project_id', options.projectId);
+                }
               }
               if (options?.status) {
                 refetchQuery = refetchQuery.eq('status', options.status);

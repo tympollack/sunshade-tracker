@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Calendar,
   X,
@@ -20,6 +20,7 @@ import {
   formatSprintDateRange,
   getSprintStatusBadge,
   getEffectiveSprintStatus,
+  getSprintDateRangeValues,
   compareSprints,
   itemBelongsToSprint,
 } from '@/lib/sprint-utils';
@@ -50,6 +51,7 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [internalHideCompleted, setInternalHideCompleted] = useState(true);
   const [sessionKeepVisibleIds, setSessionKeepVisibleIds] = useState<Set<string>>(() => new Set());
+  const wasOpenRef = useRef(false);
   const effectiveHideCompleted = controlledHideCompleted ?? internalHideCompleted;
   const handleToggleHideCompleted = () => {
     if (onToggleHideCompletedSprints) {
@@ -67,17 +69,22 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
   const [formStatus, setFormStatus] = useState<'completed' | 'active' | 'planned' | 'unplanned'>('planned');
 
   useEffect(() => {
+    const justOpened = isOpen && !wasOpenRef.current;
+    wasOpenRef.current = isOpen;
+
     if (isOpen) {
       setLocalSprints([...sprints]);
       setIsAdding(false);
       setEditingId(null);
       setError(null);
-      setSessionKeepVisibleIds(new Set());
-      if (controlledHideCompleted === undefined) {
-        setInternalHideCompleted(true);
+      if (justOpened) {
+        setSessionKeepVisibleIds(new Set());
+        if (controlledHideCompleted === undefined) {
+          setInternalHideCompleted(true);
+        }
       }
     }
-  }, [isOpen, sprints, controlledHideCompleted]);
+  }, [isOpen, sprints]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -116,10 +123,9 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
     setIsAdding(false);
     setEditingId(sprint.id);
     setFormName(sprint.name);
-    const start = sprint.start_date || (sprint.started_at ? String(sprint.started_at).slice(0, 10) : '');
-    const end = sprint.end_date || (sprint.ends_at ? String(sprint.ends_at).slice(0, 10) : '');
-    setFormStartDate(start);
-    setFormEndDate(end);
+    const { startDate, endDate } = getSprintDateRangeValues(sprint);
+    setFormStartDate(startDate ? String(startDate).slice(0, 10) : '');
+    setFormEndDate(endDate ? String(endDate).slice(0, 10) : '');
     setFormGoal(sprint.goal || '');
     setFormStatus(sprint.status);
   };
@@ -147,6 +153,8 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
               name: trimmedName,
               start_date: formStartDate || null,
               end_date: formEndDate || null,
+              started_at: formStartDate || null,
+              ends_at: formEndDate || null,
               goal: formGoal.trim() || null,
               status: formStatus,
               is_current: formStatus === 'active' ? true : s.is_current,
@@ -164,6 +172,8 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
         name: trimmedName,
         start_date: formStartDate || null,
         end_date: formEndDate || null,
+        started_at: formStartDate || null,
+        ends_at: formEndDate || null,
         goal: formGoal.trim() || null,
         status: formStatus,
         is_current: formStatus === 'active',
@@ -458,10 +468,8 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
               {displayedSprints.map((sprint) => {
                 const effectiveStatus = getEffectiveSprintStatus(sprint);
                 const badge = getSprintStatusBadge(effectiveStatus);
-                const dateRangeStr = formatSprintDateRange(
-                  sprint.start_date || sprint.started_at,
-                  sprint.end_date || sprint.ends_at
-                );
+                const { startDate, endDate } = getSprintDateRangeValues(sprint);
+                const dateRangeStr = formatSprintDateRange(startDate, endDate);
                 const assignedCount = items.filter((it) =>
                   itemBelongsToSprint(it, [sprint.name, sprint.id], sprint.id)
                 ).length;

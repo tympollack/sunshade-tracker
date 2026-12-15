@@ -17,6 +17,7 @@ import {
   calculateSprintMacroPoints,
   getSprintStatusBadge,
   getEffectiveSprintStatus,
+  getSprintDateRangeValues,
   formatSprintDateRange,
   getCompletedStatusSet,
   isItemCompleted,
@@ -139,8 +140,7 @@ export const SprintHeader: React.FC<SprintHeaderProps> = ({
 
   const effectiveStatus = sprintDef ? getEffectiveSprintStatus(sprintDef) : 'planned';
   const badge = getSprintStatusBadge(effectiveStatus);
-  const startDate = sprintDef?.start_date || sprintDef?.started_at;
-  const endDate = sprintDef?.end_date || sprintDef?.ends_at;
+  const { startDate, endDate } = getSprintDateRangeValues(sprintDef);
 
   // Derive points display string
   const unitSuffix = metricConfig.unit_label || 'pts';

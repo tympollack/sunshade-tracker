@@ -38,13 +38,14 @@ import {
   formatSprintDateRange,
   getSprintStatusBadge,
   getEffectiveSprintStatus,
+  getSprintDateRangeValues,
   isItemImmutableDueToCompletedSprint,
   calculateSprintLeafPoints,
   calculateSprintMacroPoints,
   getCompletedStatusSet,
   isItemCompleted,
   getItemWorkMetric,
-  itemBelongsToSprint,
+  doesItemBelongToSprintLane,
 } from '@/lib/sprint-utils';
 
 export interface SprintViewContainerProps {
@@ -97,6 +98,7 @@ export interface SprintViewContainerProps {
   handleUpdateItemSprint: (itemId: string, sprintName: string | null) => Promise<boolean | void> | void;
   members?: Array<{ id: string; name: string }>;
   availableSprintDefs?: SprintDefinition[];
+  allSprintDefs?: SprintDefinition[];
   onLazyLoadSprint?: (sprintIdentifier: string) => Promise<void>;
   tenantSlug?: string;
   projectSlug?: string;
@@ -133,6 +135,7 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
     visibleSprints,
     availableSprints,
     availableSprintDefs = [],
+    allSprintDefs = [],
     filterSprintItems,
     sprintComparator,
     selectedItemIds,
@@ -299,6 +302,30 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
       }
     }
   };
+
+  const allKnownSprintDefs = React.useMemo(() => {
+    const combined: SprintDefinition[] = [
+      ...allSprintDefs,
+      ...availableSprintDefs,
+      ...(projectSettings.sprint_settings?.sprints || []),
+    ];
+    if (isAllProjects) {
+      for (const proj of allProjects) {
+        for (const s of proj.settings?.sprint_settings?.sprints || []) {
+          combined.push({ ...s, project_id: s.project_id || proj.id });
+        }
+      }
+    }
+    return combined;
+  }, [allSprintDefs, availableSprintDefs, projectSettings.sprint_settings?.sprints, isAllProjects, allProjects]);
+
+  const allKnownSprintIds = React.useMemo(() => {
+    const ids = new Set<string>();
+    for (const def of allKnownSprintDefs) {
+      if (def?.id) ids.add(def.id);
+    }
+    return ids;
+  }, [allKnownSprintDefs]);
 
   const workMetric = getWorkMetricConfig(projectSettings);
 
@@ -649,17 +676,26 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
           </div>
         )}
         {(visibleSprints.length === 0 ? (availableSprints.length === 0 ? ['Sprint 1'] : []) : visibleSprints).map((sprintName) => {
+          const matchingDefs = allKnownSprintDefs.filter(
+            (s) => s.name === sprintName || s.id === sprintName
+          );
+          // For shared portfolio lanes, prefer an active or non-completed definition for lane badge/status display
           const sprintDef =
-            availableSprintDefs.find((s: any) => s.name === sprintName || s.id === sprintName) ||
-            projectSettings.sprint_settings?.sprints?.find(
-              (s: any) => s.name === sprintName || s.id === sprintName
-            );
-          const sprintIdentifiers = [sprintName, sprintDef?.id].filter(Boolean) as string[];
+            matchingDefs.find((s) => getEffectiveSprintStatus(s) === 'active') ||
+            matchingDefs.find((s) => getEffectiveSprintStatus(s) !== 'completed') ||
+            matchingDefs[0];
           const rawSprintItems = items.filter((it) =>
-            itemBelongsToSprint(it, sprintIdentifiers, sprintDef?.id)
+            doesItemBelongToSprintLane({
+              item: it,
+              sprintName,
+              matchingDefs,
+              allKnownSprintIds,
+            })
           );
           const sprintItems = filterSprintItems(rawSprintItems);
-          const isCompletedSprint = sprintDef?.status === 'completed';
+          const isCompletedSprint =
+            matchingDefs.length > 0 &&
+            matchingDefs.every((d) => getEffectiveSprintStatus(d) === 'completed');
           const summary = sprintDef?.metadata?.summary;
           const hasUnloadedTasks = Boolean(isCompletedSprint && summary && summary.total_tasks > rawSprintItems.length);
           const isUsingFrozenSummary = (rawSprintItems.length === 0 || hasUnloadedTasks) && Boolean(summary);
@@ -756,8 +792,7 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
                       ? 'active'
                       : 'planned';
                     const badge = getSprintStatusBadge(canonicalStatus);
-                    const startDate = sprintDef?.start_date || sprintDef?.started_at;
-                    const endDate = sprintDef?.end_date || sprintDef?.ends_at;
+                    const { startDate, endDate } = getSprintDateRangeValues(sprintDef);
                     return (
                       <>
                         <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${badge.dotColor}`} />

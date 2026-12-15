@@ -137,11 +137,23 @@ export function getSprintStatusWeight(status?: string | null): number {
   return SPRINT_STATUS_WEIGHTS[normalized] ?? 3;
 }
 
+export function getSprintDateRangeValues(sprint?: Partial<SprintDefinition> | null): {
+  startDate: string | null;
+  endDate: string | null;
+} {
+  if (!sprint) return { startDate: null, endDate: null };
+  const startDate =
+    sprint.start_date !== undefined ? (sprint.start_date || null) : (sprint.started_at || null);
+  const endDate =
+    sprint.end_date !== undefined ? (sprint.end_date || null) : (sprint.ends_at || null);
+  return { startDate, endDate };
+}
+
 /**
  * Natural chronological comparison between two sprints.
  * 1. Primary sorting by canonical lifecycle status weight (Completed -> Active -> Planned -> Unplanned).
- * 2. Chronological order by start_date / started_at (and end_date / ends_at as tiebreaker) if available.
- * 3. Sprints with start dates precede sprints without.
+ * 2. Chronological order by start_date / started_at (and end_date / ends_at as transitive tiebreaker) if available.
+ * 3. Sprints with start/end dates precede sprints without at each tier.
  * 4. Fall back to natural alphanumeric comparison on sprint names.
  */
 export function compareSprints(
@@ -166,30 +178,36 @@ export function compareSprints(
     }
   }
 
-  const rawStartA = defA?.start_date || defA?.started_at;
-  const rawStartB = defB?.start_date || defB?.started_at;
-  const startA = rawStartA ? new Date(rawStartA).getTime() : null;
-  const startB = rawStartB ? new Date(rawStartB).getTime() : null;
+  const datesA = getSprintDateRangeValues(defA);
+  const datesB = getSprintDateRangeValues(defB);
+  const startA = datesA.startDate ? new Date(datesA.startDate).getTime() : null;
+  const startB = datesB.startDate ? new Date(datesB.startDate).getTime() : null;
+  const validStartA = startA !== null && !isNaN(startA);
+  const validStartB = startB !== null && !isNaN(startB);
 
-  if (startA !== null && !isNaN(startA) && startB !== null && !isNaN(startB)) {
+  if (validStartA && validStartB) {
     if (startA !== startB) {
       return startA - startB;
     }
-  } else if (startA !== null && !isNaN(startA)) {
+  } else if (validStartA) {
     return -1;
-  } else if (startB !== null && !isNaN(startB)) {
+  } else if (validStartB) {
     return 1;
   }
 
-  const rawEndA = defA?.end_date || defA?.ends_at;
-  const rawEndB = defB?.end_date || defB?.ends_at;
-  const endA = rawEndA ? new Date(rawEndA).getTime() : null;
-  const endB = rawEndB ? new Date(rawEndB).getTime() : null;
+  const endA = datesA.endDate ? new Date(datesA.endDate).getTime() : null;
+  const endB = datesB.endDate ? new Date(datesB.endDate).getTime() : null;
+  const validEndA = endA !== null && !isNaN(endA);
+  const validEndB = endB !== null && !isNaN(endB);
 
-  if (endA !== null && !isNaN(endA) && endB !== null && !isNaN(endB)) {
+  if (validEndA && validEndB) {
     if (endA !== endB) {
       return endA - endB;
     }
+  } else if (validEndA) {
+    return -1;
+  } else if (validEndB) {
+    return 1;
   }
 
   // Natural alphanumeric comparison
@@ -214,10 +232,10 @@ export function sortSprintNames(
         map.set(s.name, {
           ...existing,
           ...s,
-          start_date: s.start_date ?? existing.start_date,
-          end_date: s.end_date ?? existing.end_date,
-          started_at: s.started_at ?? existing.started_at,
-          ends_at: s.ends_at ?? existing.ends_at,
+          start_date: s.start_date !== undefined ? s.start_date : existing.start_date,
+          end_date: s.end_date !== undefined ? s.end_date : existing.end_date,
+          started_at: s.started_at !== undefined ? s.started_at : existing.started_at,
+          ends_at: s.ends_at !== undefined ? s.ends_at : existing.ends_at,
           status: s.status || existing.status,
           is_active: s.is_active ?? existing.is_active,
           is_current: s.is_current ?? existing.is_current,
@@ -247,13 +265,17 @@ export function mergeAndSortSprintDefinitions(
     if (!existing) {
       map.set(s.name, s);
     } else {
+      // Preserve project-scoped precedence over workspace-wide definitions when names collide
+      if (projectId && existing.project_id === projectId && !s.project_id) {
+        return;
+      }
       map.set(s.name, {
         ...existing,
         ...s,
-        start_date: s.start_date ?? existing.start_date,
-        end_date: s.end_date ?? existing.end_date,
-        started_at: s.started_at ?? existing.started_at,
-        ends_at: s.ends_at ?? existing.ends_at,
+        start_date: s.start_date !== undefined ? s.start_date : existing.start_date,
+        end_date: s.end_date !== undefined ? s.end_date : existing.end_date,
+        started_at: s.started_at !== undefined ? s.started_at : existing.started_at,
+        ends_at: s.ends_at !== undefined ? s.ends_at : existing.ends_at,
         status: s.status || existing.status,
         is_active: s.is_active ?? existing.is_active,
         is_current: s.is_current ?? existing.is_current,
@@ -273,7 +295,7 @@ export function mergeAndSortSprintDefinitions(
 
 /**
  * Collects all selectable sprint names across relational `dbSprints`, project settings
- * `sprint_settings.sprints` (including empty 0-item and `unplanned` lifecycle sprints),
+ * `sprint_settings.sprints` (including empty 0-item, `unplanned` lifecycle, and real sprints named "Unplanned"),
  * and item metadata, sorted chronologically.
  */
 export function collectAvailableSprintNames(params: {
@@ -295,7 +317,7 @@ export function collectAvailableSprintNames(params: {
 
   const addConfiguredSprint = (s: SprintDefinition) => {
     const trimmed = typeof s?.name === 'string' ? s.name.trim() : '';
-    if (!trimmed || trimmed.toLowerCase() === 'unplanned' || trimmed === '__none__') {
+    if (!trimmed || trimmed === '__none__') {
       return;
     }
     set.add(trimmed);
@@ -665,4 +687,61 @@ export function itemBelongsToSprint(
   return Boolean(
     (metaSprintId && idSet.has(metaSprintId)) || (metaSprintName && idSet.has(metaSprintName))
   );
+}
+
+/**
+ * Determines whether a work item belongs to a sprint swimlane, supporting:
+ * - Multi-project portfolio lanes where multiple project-scoped sprint definitions share a name.
+ * - Synthesized lanes when a relational `sprint_id` (e.g. workspace-wide sprint) is absent from `allKnownSprintIds`.
+ * - Real configured sprints named "Unplanned" without pulling in legacy unbound `{ metadata: { sprint: 'unplanned' } }` backlog items.
+ */
+export function doesItemBelongToSprintLane(params: {
+  item: { sprint_id?: string | null; metadata?: Record<string, any> | null } | null | undefined;
+  sprintName: string;
+  matchingDefs: SprintDefinition[];
+  allKnownSprintIds: Set<string>;
+}): boolean {
+  const { item, sprintName, matchingDefs, allKnownSprintIds } = params;
+  if (!item) return false;
+
+  const matchingIds = new Set<string>();
+  let hasRealUuid = false;
+  for (const d of matchingDefs) {
+    if (d?.id) {
+      matchingIds.add(d.id);
+      if (SPRINT_UUID_RE.test(d.id)) {
+        hasRealUuid = true;
+      }
+    }
+  }
+
+  const relSprintId =
+    typeof item.sprint_id === 'string' && item.sprint_id.trim() ? item.sprint_id.trim() : null;
+
+  if (relSprintId) {
+    if (matchingIds.has(relSprintId)) return true;
+    // If another known sprint owns this relational ID, do not match by stale metadata name
+    if (allKnownSprintIds.has(relSprintId)) return false;
+    // Synthesized lane fallback for unresolved relational IDs (e.g. workspace-wide sprint omitted from local catalog)
+    if (!hasRealUuid && sprintName.toLowerCase() !== 'unplanned') {
+      const metaName =
+        typeof item.metadata?.sprint === 'string' ? item.metadata.sprint.trim() : '';
+      const metaId =
+        typeof item.metadata?.sprint_id === 'string' ? item.metadata.sprint_id.trim() : '';
+      return metaName === sprintName || metaId === sprintName;
+    }
+    return false;
+  }
+
+  // Legacy/unlinked item without relational sprint_id
+  if (sprintName.toLowerCase() === 'unplanned' && matchingDefs.length > 0) {
+    const metaId =
+      typeof item.metadata?.sprint_id === 'string' ? item.metadata.sprint_id.trim() : '';
+    if (metaId && matchingIds.has(metaId)) return true;
+    const metaName =
+      typeof item.metadata?.sprint === 'string' ? item.metadata.sprint.trim() : '';
+    return !hasRealUuid && metaName === sprintName && sprintName !== 'unplanned';
+  }
+
+  return itemBelongsToSprint(item, [sprintName, ...Array.from(matchingIds)]);
 }
