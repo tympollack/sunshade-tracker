@@ -88,6 +88,8 @@ export interface ProjectModalsProps {
   setIsManageSprintsOpen: (open: boolean) => void;
   handleSaveSprints: (sprints: SprintDefinition[]) => Promise<void>;
   availableSprintDefs?: SprintDefinition[];
+  hideCompletedSprints?: boolean;
+  onToggleHideCompletedSprints?: () => void;
   // Global Search
   isSearchOpen: boolean;
   setIsSearchOpen: (open: boolean) => void;
@@ -164,6 +166,8 @@ export function ProjectModals(props: ProjectModalsProps) {
     setIsManageSprintsOpen,
     handleSaveSprints,
     availableSprintDefs,
+    hideCompletedSprints,
+    onToggleHideCompletedSprints,
     isSearchOpen,
     setIsSearchOpen,
     myDisplayName,
@@ -209,6 +213,8 @@ export function ProjectModals(props: ProjectModalsProps) {
         onCreateChildItem={handleModalCreateChildItem}
         onRefresh={fetchData}
         availableSprintDefs={availableSprintDefs}
+        hideCompletedSprints={hideCompletedSprints}
+        onToggleHideCompletedSprints={onToggleHideCompletedSprints}
       />
 
       {!isReadOnly && (
@@ -321,6 +327,8 @@ export function ProjectModals(props: ProjectModalsProps) {
         sprints={availableSprintDefs || projectSettings.sprint_settings?.sprints || []}
         onSaveSprints={handleSaveSprints}
         items={items}
+        hideCompletedSprints={hideCompletedSprints}
+        onToggleHideCompletedSprints={onToggleHideCompletedSprints}
       />
 
       {/* Global Search Pop-Open Modal */}

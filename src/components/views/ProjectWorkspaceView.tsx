@@ -27,7 +27,7 @@ import { BulkDeleteConfirmModal } from '@/components/BulkDeleteConfirmModal';
 import { useTabUrlSync } from '@/components/rev_trk_02';
 import { detectSchemaDeviations, SchemaDeviation } from '@/lib/schema-deviation';
 import {
-  sortSprintNames,
+  collectAvailableSprintNames,
   isItemImmutableDueToCompletedSprint,
   calculateSprintLeafPoints,
   getItemWorkMetric,
@@ -299,7 +299,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         if (stored !== null) return stored === 'true';
       } catch {}
     }
-    return false;
+    return true;
   });
 
   useEffect(() => {
@@ -315,9 +315,9 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     }
     try {
       const stored = localStorage.getItem(`tracker_hide_completed_sprints_${projectSlug}`);
-      setHideCompletedSprints(stored === 'true');
+      setHideCompletedSprints(stored !== null ? stored === 'true' : true);
     } catch {
-      setHideCompletedSprints(false);
+      setHideCompletedSprints(true);
     }
   }, [projectSlug]);
 
@@ -329,8 +329,8 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
           localStorage.setItem(`tracker_hide_completed_sprints_${projectSlug}`, String(next));
         } catch {}
         const url = new URL(window.location.href);
-        if (next) {
-          url.searchParams.set('hideCompleted', 'true');
+        if (!next) {
+          url.searchParams.set('hideCompleted', 'false');
         } else {
           url.searchParams.delete('hideCompleted');
         }
@@ -845,52 +845,28 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   // Relational sprints loaded from tracker.sprints database table
   const [dbSprints, setDbSprints] = useState<SprintDefinition[]>([]);
 
-  // Derive all available sprints from database table (tracker.sprints), project settings, and work item metadata
+  // Derive all available sprints from database table (tracker.sprints), project settings, and work item metadata.
+  // Includes empty (0-item) and 'unplanned' lifecycle sprints so they remain selectable move destinations.
   const availableSprints = useMemo(() => {
-    const set = new Set<string>();
-
-    // 1. Configured relational sprints from tracker.sprints
-    (dbSprints || []).forEach((s: any) => {
-      if (!isAllProjects && currentProjectId && s.project_id && s.project_id !== currentProjectId) {
-        return;
-      }
-      if (s.name && s.status !== 'unplanned' && s.name.toLowerCase() !== 'unplanned') {
-        set.add(s.name);
-      }
+    return collectAvailableSprintNames({
+      dbSprints,
+      settingsSprints: projectSettings.sprint_settings?.sprints || [],
+      items,
+      isAllProjects,
+      currentProjectId,
     });
-
-    // 2. Configured sprints from project settings
-    (projectSettings.sprint_settings?.sprints || []).forEach((s: any) => {
-      if (s.name && s.status !== 'unplanned' && s.name.toLowerCase() !== 'unplanned') {
-        set.add(s.name);
-      }
-    });
-
-    // 3. Work item metadata sprints
-    items.forEach((it) => {
-      if (it.metadata?.sprint) {
-        const s = String(it.metadata.sprint).trim();
-        if (s && s.toLowerCase() !== 'unplanned' && s !== '__none__') {
-          set.add(s);
-        }
-      }
-    });
-
-    const scopedDbSprints = !isAllProjects && currentProjectId
-      ? (dbSprints || []).filter((s) => !s.project_id || s.project_id === currentProjectId)
-      : (dbSprints || []);
-    const mergedDefs = [
-      ...scopedDbSprints,
-      ...(projectSettings.sprint_settings?.sprints || []),
-    ];
-    return sortSprintNames(Array.from(set), mergedDefs);
   }, [items, projectSettings.sprint_settings, dbSprints, isAllProjects, currentProjectId]);
 
   const availableSprintDefs = useMemo<SprintDefinition[]>(() => {
     const map = new Map<string, SprintDefinition>();
 
-    // Relational sprints from tracker.sprints table
-    (dbSprints || []).forEach((s) => {
+    // Relational sprints from tracker.sprints table (project-specific takes precedence over workspace-wide)
+    const sortedDbSprints = [...(dbSprints || [])].sort((a, b) => {
+      const aProj = a.project_id ? 1 : 0;
+      const bProj = b.project_id ? 1 : 0;
+      return aProj - bProj;
+    });
+    sortedDbSprints.forEach((s) => {
       if (!isAllProjects && currentProjectId && s.project_id && s.project_id !== currentProjectId) {
         return;
       }
@@ -911,7 +887,21 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
           : (s.id && UUID_REGEX.test(s.id))
           ? s.id
           : existing?.id || s.id;
-        map.set(s.name, existing ? { ...existing, ...s, id: preservedId, metadata: mergedMetadata } : s);
+        map.set(
+          s.name,
+          existing
+            ? {
+                ...existing,
+                ...s,
+                id: preservedId,
+                start_date: s.start_date !== undefined ? s.start_date : existing.start_date,
+                end_date: s.end_date !== undefined ? s.end_date : existing.end_date,
+                started_at: s.started_at !== undefined ? s.started_at : existing.started_at,
+                ends_at: s.ends_at !== undefined ? s.ends_at : existing.ends_at,
+                metadata: mergedMetadata,
+              }
+            : s
+        );
       }
     });
 
@@ -971,6 +961,21 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     if (!hideCompletedSprints) return availableSprints;
     return availableSprints.filter((sprintName) => !completedSprintNameSet.has(sprintName));
   }, [availableSprints, hideCompletedSprints, completedSprintNameSet]);
+
+  const filterDropdownSprints = useMemo(() => {
+    if (!hideCompletedSprints) return availableSprints;
+    return availableSprints.filter(
+      (sprintName) => !completedSprintNameSet.has(sprintName) || sprintName === selectedSprint
+    );
+  }, [availableSprints, hideCompletedSprints, completedSprintNameSet, selectedSprint]);
+
+  const drawerSelectableSprints = useMemo(() => {
+    if (!hideCompletedSprints) return availableSprints;
+    const currentItemSprint = selectedDrawerItem?.metadata?.sprint;
+    return availableSprints.filter(
+      (sprintName) => !completedSprintNameSet.has(sprintName) || sprintName === currentItemSprint
+    );
+  }, [availableSprints, hideCompletedSprints, completedSprintNameSet, selectedDrawerItem?.metadata?.sprint]);
 
   // Unified sprint resolution helper: delegates to pure resolveTargetSprint from @/lib/sprint-resolver.
   // Scopes sprint definitions and UUIDs strictly to the target project, avoiding cross-project UUID borrowing.
@@ -1282,7 +1287,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
 
       const sprintsUrl = isAllProjects
         ? `/api/v1/sprints?tenant_slug=${tenantSlug}`
-        : `/api/v1/sprints?project_slug=${projectSlug}&tenant_slug=${tenantSlug}`;
+        : `/api/v1/sprints?project_slug=${projectSlug}&tenant_slug=${tenantSlug}&include_workspace=true`;
 
       const settingsPromise = !isAllProjects
         ? apiFetch(`/api/v1/projects/${projectSlug}/settings`)
@@ -4015,7 +4020,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
           <LeftHandNavTree
             items={items}
             projects={allProjects}
-            sprints={availableSprintDefs}
+            sprints={rawSprintDefsForCollapse}
             tenantSlug={tenantSlug}
             allWorkspaces={allWorkspaces}
             currentProjectSlug={projectSlug}
@@ -4031,6 +4036,8 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
             onPivotModeChange={setLhnPivotMode}
             activeScope={lhnActiveScope}
             onActiveScopeChange={setLhnActiveScope}
+            hideCompletedSprints={hideCompletedSprints}
+            onToggleHideCompletedSprints={handleToggleHideCompletedSprints}
             onScopeFilter={(scope) => {
               setIsMobileNavOpen(false);
               if (scope.sprintName !== undefined) {
@@ -4174,7 +4181,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
                   setSelectedLevels={setSelectedLevels}
                   selectedSprint={selectedSprint}
                   setSelectedSprint={setSelectedSprint}
-                  availableSprints={availableSprints}
+                  availableSprints={filterDropdownSprints}
                   availableSprintDefs={availableSprintDefs}
                   items={effectiveBoardItems}
                   timelineSnapshots={timelineSnapshots}
@@ -4242,7 +4249,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
                   handleCollapseAllTreeNodes={handleCollapseAllTreeNodes}
                   selectedSprint={selectedSprint}
                   setSelectedSprint={setSelectedSprint}
-                  availableSprints={availableSprints}
+                  availableSprints={filterDropdownSprints}
                   availableSprintDefs={availableSprintDefs}
                   statusFilterOptions={statusFilterOptions}
                   effectiveTreeStatuses={effectiveTreeStatuses}
@@ -4327,6 +4334,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
                   visibleSprints={visibleSprints}
                   availableSprints={availableSprints}
                   availableSprintDefs={availableSprintDefs}
+                  allSprintDefs={rawSprintDefsForCollapse}
                   filterSprintItems={filterSprintItems}
                   sprintComparator={sprintComparator}
                   selectedItemIds={selectedItemIds}
@@ -4426,7 +4434,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
                 setEditingItem(item);
               }}
               availableStatuses={projectSettings.statuses || []}
-              availableSprints={availableSprints}
+              availableSprints={drawerSelectableSprints}
               availableAssignees={workspaceMembers.map((m) => m.full_name || m.user_id)}
               allItems={items}
               isReadOnly={isReadOnly}
@@ -4461,7 +4469,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
             setEditingItem(item);
           }}
           availableStatuses={projectSettings.statuses || []}
-          availableSprints={availableSprints}
+          availableSprints={drawerSelectableSprints}
           availableAssignees={workspaceMembers.map((m) => m.full_name || m.user_id)}
           allItems={items}
           isReadOnly={isReadOnly}
@@ -4557,6 +4565,8 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         setIsManageSprintsOpen={setIsManageSprintsOpen}
         handleSaveSprints={handleSaveSprints}
         availableSprintDefs={availableSprintDefs}
+        hideCompletedSprints={hideCompletedSprints}
+        onToggleHideCompletedSprints={handleToggleHideCompletedSprints}
         isSearchOpen={isSearchOpen}
         setIsSearchOpen={setIsSearchOpen}
       />
@@ -4607,7 +4617,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       {!isReadOnly && activeTab === 'sprint' && selectedItemIds.size > 0 && (
         <BulkActionsToolbar
           selectedCount={selectedItemIds.size}
-          availableSprints={availableSprints}
+          availableSprints={visibleSprints}
           statuses={projectSettings.statuses || []}
           projects={allProjects}
           currentProjectId={allProjects.find((p) => p.slug === projectSlug)?.id}

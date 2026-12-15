@@ -34,11 +34,13 @@ export async function GET(req: NextRequest) {
     const status = searchParams.get('status') || undefined;
     const isActiveParam = searchParams.get('is_active');
     const isActive = isActiveParam !== null ? isActiveParam === 'true' : undefined;
+    const includeWorkspace = searchParams.get('include_workspace') === 'true';
 
     const { data, error } = await SprintRelationalService.listSprints(tenant.id, {
       projectId,
       status,
       isActive,
+      includeWorkspace,
     });
 
     if (error) {

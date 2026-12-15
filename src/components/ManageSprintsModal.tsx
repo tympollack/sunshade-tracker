@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Calendar,
   X,
@@ -12,12 +12,17 @@ import {
   Clock,
   AlertCircle,
   Save,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import { SprintDefinition, WorkItem } from '@/types/tracker';
 import {
   formatSprintDateRange,
   getSprintStatusBadge,
+  getEffectiveSprintStatus,
+  getSprintDateRangeValues,
   compareSprints,
+  itemBelongsToSprint,
 } from '@/lib/sprint-utils';
 
 interface ManageSprintsModalProps {
@@ -26,6 +31,8 @@ interface ManageSprintsModalProps {
   sprints: SprintDefinition[];
   onSaveSprints: (updatedSprints: SprintDefinition[]) => Promise<void>;
   items?: WorkItem[];
+  hideCompletedSprints?: boolean;
+  onToggleHideCompletedSprints?: () => void;
 }
 
 export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
@@ -34,12 +41,25 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
   sprints,
   onSaveSprints,
   items = [],
+  hideCompletedSprints: controlledHideCompleted,
+  onToggleHideCompletedSprints,
 }) => {
   const [localSprints, setLocalSprints] = useState<SprintDefinition[]>([]);
   const [isAdding, setIsAdding] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [internalHideCompleted, setInternalHideCompleted] = useState(true);
+  const [sessionKeepVisibleIds, setSessionKeepVisibleIds] = useState<Set<string>>(() => new Set());
+  const wasOpenRef = useRef(false);
+  const effectiveHideCompleted = controlledHideCompleted ?? internalHideCompleted;
+  const handleToggleHideCompleted = () => {
+    if (onToggleHideCompletedSprints) {
+      onToggleHideCompletedSprints();
+    } else {
+      setInternalHideCompleted((prev) => !prev);
+    }
+  };
 
   // Form state for add / edit
   const [formName, setFormName] = useState('');
@@ -49,11 +69,20 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
   const [formStatus, setFormStatus] = useState<'completed' | 'active' | 'planned' | 'unplanned'>('planned');
 
   useEffect(() => {
+    const justOpened = isOpen && !wasOpenRef.current;
+    wasOpenRef.current = isOpen;
+
     if (isOpen) {
       setLocalSprints([...sprints]);
       setIsAdding(false);
       setEditingId(null);
       setError(null);
+      if (justOpened) {
+        setSessionKeepVisibleIds(new Set());
+        if (controlledHideCompleted === undefined) {
+          setInternalHideCompleted(true);
+        }
+      }
     }
   }, [isOpen, sprints]);
 
@@ -94,8 +123,9 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
     setIsAdding(false);
     setEditingId(sprint.id);
     setFormName(sprint.name);
-    setFormStartDate(sprint.start_date || '');
-    setFormEndDate(sprint.end_date || '');
+    const { startDate, endDate } = getSprintDateRangeValues(sprint);
+    setFormStartDate(startDate ? String(startDate).slice(0, 10) : '');
+    setFormEndDate(endDate ? String(endDate).slice(0, 10) : '');
     setFormGoal(sprint.goal || '');
     setFormStatus(sprint.status);
   };
@@ -123,6 +153,8 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
               name: trimmedName,
               start_date: formStartDate || null,
               end_date: formEndDate || null,
+              started_at: formStartDate || null,
+              ends_at: formEndDate || null,
               goal: formGoal.trim() || null,
               status: formStatus,
               is_current: formStatus === 'active' ? true : s.is_current,
@@ -140,6 +172,8 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
         name: trimmedName,
         start_date: formStartDate || null,
         end_date: formEndDate || null,
+        started_at: formStartDate || null,
+        ends_at: formEndDate || null,
         goal: formGoal.trim() || null,
         status: formStatus,
         is_current: formStatus === 'active',
@@ -165,6 +199,7 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
   };
 
   const handleSetCompleted = (sprintId: string) => {
+    setSessionKeepVisibleIds((prev) => new Set(prev).add(sprintId));
     setLocalSprints((prev) =>
       prev.map((s) => (s.id === sprintId ? { ...s, status: 'completed', is_current: false } : s))
     );
@@ -174,7 +209,9 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
     const target = localSprints.find((s) => s.id === sprintId);
     if (!target) return;
 
-    const assignedCount = items.filter((it) => it.metadata?.sprint === target.name).length;
+    const assignedCount = items.filter((it) =>
+      itemBelongsToSprint(it, [target.name, target.id], target.id)
+    ).length;
     if (
       assignedCount > 0 &&
       !window.confirm(
@@ -202,6 +239,20 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
 
   // Sort sprints for display
   const sortedLocalSprints = [...localSprints].sort((a, b) => compareSprints(a, b));
+  const hiddenCompletedCount = sortedLocalSprints.filter(
+    (s) =>
+      getEffectiveSprintStatus(s) === 'completed' &&
+      s.id !== editingId &&
+      !sessionKeepVisibleIds.has(s.id)
+  ).length;
+  const displayedSprints = effectiveHideCompleted
+    ? sortedLocalSprints.filter(
+        (s) =>
+          getEffectiveSprintStatus(s) !== 'completed' ||
+          s.id === editingId ||
+          sessionKeepVisibleIds.has(s.id)
+      )
+    : sortedLocalSprints;
 
   return (
     <div
@@ -355,9 +406,37 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
           )}
 
           {/* Sprints List Header & Add Button */}
-          <div className="flex items-center justify-between">
-            <div className="text-xs font-medium text-slate-400">
-              Configured Sprints ({localSprints.length})
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-medium text-slate-400">
+                Configured Sprints ({localSprints.length})
+              </span>
+              {(hiddenCompletedCount > 0 ||
+                (!effectiveHideCompleted &&
+                  sortedLocalSprints.some((s) => getEffectiveSprintStatus(s) === 'completed'))) && (
+                <button
+                  type="button"
+                  onClick={handleToggleHideCompleted}
+                  data-testid="manage-sprints-hide-completed-toggle"
+                  className={`px-2 py-0.5 rounded-md border text-[11px] font-medium transition-colors flex items-center gap-1 cursor-pointer ${
+                    effectiveHideCompleted
+                      ? 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+                      : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                  }`}
+                >
+                  {effectiveHideCompleted ? (
+                    <>
+                      <EyeOff className="w-3 h-3" />
+                      <span>{hiddenCompletedCount} completed hidden</span>
+                    </>
+                  ) : (
+                    <>
+                      <Eye className="w-3 h-3" />
+                      <span>Showing completed</span>
+                    </>
+                  )}
+                </button>
+              )}
             </div>
             {!isAdding && !editingId && (
               <button
@@ -377,39 +456,52 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
             <div className="text-center py-8 text-xs text-slate-500 italic border border-dashed border-slate-800 rounded-xl">
               No sprints configured yet. Click "New Sprint" above to define your first iteration cycle.
             </div>
+          ) : displayedSprints.length === 0 ? (
+            <div
+              data-testid="manage-sprints-all-hidden"
+              className="text-center py-8 text-xs text-slate-400 border border-dashed border-slate-800 rounded-xl"
+            >
+              All {hiddenCompletedCount} completed sprint{hiddenCompletedCount === 1 ? '' : 's'} hidden. Click "{hiddenCompletedCount} completed hidden" above to view.
+            </div>
           ) : (
-            <div className="space-y-2.5 divide-y divide-slate-800/40">
-              {sortedLocalSprints.map((sprint) => {
-                const badge = getSprintStatusBadge(sprint.status);
-                const dateRangeStr = formatSprintDateRange(sprint.start_date, sprint.end_date);
-                const assignedCount = items.filter((it) => it.metadata?.sprint === sprint.name).length;
+            <div className="space-y-2.5">
+              {displayedSprints.map((sprint) => {
+                const effectiveStatus = getEffectiveSprintStatus(sprint);
+                const badge = getSprintStatusBadge(effectiveStatus);
+                const { startDate, endDate } = getSprintDateRangeValues(sprint);
+                const dateRangeStr = formatSprintDateRange(startDate, endDate);
+                const assignedCount = items.filter((it) =>
+                  itemBelongsToSprint(it, [sprint.name, sprint.id], sprint.id)
+                ).length;
 
                 return (
                   <div
                     key={sprint.id}
-                    className="pt-2.5 first:pt-0 flex flex-col md:flex-row md:items-center justify-between gap-3 p-3 rounded-xl bg-slate-950/40 border border-slate-800/80 hover:border-slate-700/80 transition-colors"
+                    className="flex flex-col md:flex-row md:items-center justify-between gap-3 p-3.5 rounded-xl bg-slate-950/40 border border-slate-800/80 hover:border-slate-700/80 transition-colors"
                   >
-                    <div className="space-y-1 min-w-0 flex-1">
-                      <div className="flex items-center space-x-2.5 flex-wrap">
-                        <span className="font-semibold text-sm text-white">{sprint.name}</span>
+                    <div className="space-y-1.5 min-w-0 flex-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="font-semibold text-sm text-white truncate max-w-full">
+                          {sprint.name}
+                        </span>
                         <span
-                          className={`text-[10px] px-2 py-0.5 rounded-full font-medium border ${badge.bg} ${badge.text} ${badge.border}`}
+                          className={`text-[10px] px-2 py-0.5 rounded-full font-medium border whitespace-nowrap shrink-0 ${badge.bg} ${badge.text} ${badge.border}`}
                         >
                           {badge.label}
                         </span>
                         {sprint.is_current && (
-                          <span className="text-[10px] px-2 py-0.5 rounded-full font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
+                          <span className="text-[10px] px-2 py-0.5 rounded-full font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 whitespace-nowrap shrink-0">
                             Current Focus
                           </span>
                         )}
-                        <span className="text-[10px] font-mono text-slate-400 px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800">
+                        <span className="text-[10px] font-mono text-slate-400 px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 whitespace-nowrap shrink-0">
                           {assignedCount} {assignedCount === 1 ? 'item' : 'items'}
                         </span>
                       </div>
 
                       {dateRangeStr && (
                         <div className="flex items-center space-x-1.5 text-xs text-slate-400">
-                          <Clock className="w-3 h-3 text-slate-500" />
+                          <Clock className="w-3 h-3 text-slate-500 shrink-0" />
                           <span>{dateRangeStr}</span>
                         </div>
                       )}
@@ -421,7 +513,7 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
                       )}
                     </div>
 
-                    <div className="flex items-center space-x-1.5 shrink-0 self-end md:self-center">
+                    <div className="flex items-center gap-1.5 shrink-0 self-end md:self-center whitespace-nowrap">
                       {sprint.status !== 'active' && (
                         <button
                           type="button"
