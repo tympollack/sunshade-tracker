@@ -123,6 +123,155 @@ export async function executeNonBlockingCompletionSideEffects(params: {
   }
 }
 
+export interface RetryMintAttestationResult {
+  success: boolean;
+  status: string;
+  code?: 'MINT_DEFERRED' | 'MINT_REFUSED' | 'MINT_FAILED';
+  error?: string;
+  reason?: string;
+  item: any;
+  attestation?: any;
+  warnings: MutationWarning[];
+}
+
+/**
+ * Manually retries Bounty Engine attestation for a previously completed work item
+ * (e.g. an item previously marked with `MINT_FAILED` / `MINT_DEFERRED` / `MINT_REFUSED`),
+ * updating `work_items.metadata` and `tracker.mint_attestation_outbox` idempotently.
+ */
+export async function retryWorkItemMintAttestation(params: {
+  supabaseClient: any;
+  tenantId: string;
+  item: any;
+  projectSettings?: ProjectSettings | Record<string, any> | null;
+  bountyEngineUrl?: string;
+  serviceToken?: string;
+  fetchFn?: typeof fetch;
+}): Promise<RetryMintAttestationResult> {
+  const { supabaseClient, tenantId, item, projectSettings, bountyEngineUrl, serviceToken, fetchFn } =
+    params;
+
+  if (!isItemCompletedInSettings(item?.status, projectSettings as ProjectSettings)) {
+    return {
+      success: false,
+      status: 'not_completed',
+      error: 'Work item must be in a completed status to retry mint attestation.',
+      item,
+      warnings: [],
+    };
+  }
+
+  try {
+    const mintResult: any = await attestAndMintEfficiencyYield(
+      supabaseClient,
+      {
+        ...item,
+        tenant_id: item.tenant_id ?? tenantId,
+        project_ledger_mode: (projectSettings as any)?.ledger_mode,
+      },
+      {
+        tenantId,
+        projectSettings: (projectSettings as Record<string, any>) || null,
+        bountyEngineUrl,
+        serviceToken,
+        fetchFn,
+      }
+    );
+
+    const status = String(mintResult?.status || '');
+    if (status === 'refused' || status === 'deferred' || status === 'failed') {
+      const classified = classifyMintFailure(mintResult);
+      const patchedItem = await persistMintMetadataBestEffort(
+        supabaseClient,
+        tenantId,
+        item,
+        {
+          mint_status: classified.mintStatus,
+          mint_error: classified.mintError,
+          mint_attempted_at: new Date().toISOString(),
+        }
+      );
+      const warning: MutationWarning = {
+        code: classified.warningCode,
+        message: `Token minting/attestation ${classified.mintStatus}: ${classified.mintError}`,
+        mint_status: classified.mintStatus,
+        details: {
+          work_item_id: item.id,
+          mint_status: classified.mintStatus,
+          mint_error: classified.mintError,
+        },
+      };
+      return {
+        success: false,
+        status: classified.mintStatus,
+        code: classified.warningCode,
+        error: classified.mintError,
+        item: patchedItem,
+        warnings: [warning],
+      };
+    }
+
+    if (status === 'skipped') {
+      return {
+        success: true,
+        status: 'skipped',
+        reason: mintResult?.reason,
+        item,
+        warnings: [],
+      };
+    }
+
+    const patchedItem = await persistMintMetadataBestEffort(
+      supabaseClient,
+      tenantId,
+      item,
+      {
+        mint_status: 'attested',
+        mint_attempted_at: new Date().toISOString(),
+      },
+      ['mint_error']
+    );
+    return {
+      success: true,
+      status: status || 'attested',
+      attestation: mintResult?.attestation,
+      ...(mintResult?.reason ? { reason: mintResult.reason } : {}),
+      item: patchedItem,
+      warnings: [],
+    };
+  } catch (err: any) {
+    const classified = classifyMintFailure(err);
+    const patchedItem = await persistMintMetadataBestEffort(
+      supabaseClient,
+      tenantId,
+      item,
+      {
+        mint_status: classified.mintStatus,
+        mint_error: classified.mintError,
+        mint_attempted_at: new Date().toISOString(),
+      }
+    );
+    const warning: MutationWarning = {
+      code: classified.warningCode,
+      message: `Token minting/attestation ${classified.mintStatus}: ${classified.mintError}`,
+      mint_status: classified.mintStatus,
+      details: {
+        work_item_id: item.id,
+        mint_status: classified.mintStatus,
+        mint_error: classified.mintError,
+      },
+    };
+    return {
+      success: false,
+      status: classified.mintStatus,
+      code: classified.warningCode,
+      error: classified.mintError,
+      item: patchedItem,
+      warnings: [warning],
+    };
+  }
+}
+
 /**
  * Checks server-owned database tables (`tracker.ai_usage_logs` and `public.efficiency_mint_attestations`)
  * for verified artifact provenance tied to a work item.
@@ -208,7 +357,7 @@ async function fetchLatestItemRowForMintMerge(
   return null;
 }
 
-async function persistMintMetadataBestEffort(
+export async function persistMintMetadataBestEffort(
   supabaseClient: any,
   tenantId: string,
   updatedItem: any,

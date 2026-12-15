@@ -29,6 +29,8 @@ import { normalizeAssignee } from '@/lib/assignee-utils';
 import { TransitionGuardWarningBanner } from '@/components/board/TransitionGuardFeedback';
 import { InlineMutationErrorBanner } from '@/components/board/MutationErrorFeedback';
 import { TransitionChecklist } from '@/components/work-items/TransitionChecklist';
+import { MintAttestationBanner } from '@/components/work-items/MintAttestationBanner';
+import { isItemCompletedInSettings } from '@/lib/sprint-utils';
 import { ParsedItemMutationError, toItemMutationError } from '@/lib/item-mutation-error';
 
 export const RESERVED_METADATA_KEYS = new Set([
@@ -44,6 +46,9 @@ export const RESERVED_METADATA_KEYS = new Set([
   'updated_at',
   'closed_at',
   'deleted_at',
+  'mint_status',
+  'mint_error',
+  'mint_attempted_at',
 ]);
 
 export const CORE_ITEM_KEYS = new Set([
@@ -345,6 +350,7 @@ export interface WorkItemInspectorDrawerProps {
   projectSlug?: string;
   projectSettings?: ProjectSettings | null;
   customMetadataFields?: CustomMetadataFieldDefinition[];
+  onMintRetried?: (updatedItem: WorkItem) => void;
 }
 
 export function WorkItemInspectorDrawer({
@@ -363,6 +369,7 @@ export function WorkItemInspectorDrawer({
   projectSlug,
   projectSettings,
   customMetadataFields,
+  onMintRetried,
 }: WorkItemInspectorDrawerProps) {
   const [copiedLink, setCopiedLink] = useState(false);
   const [title, setTitle] = useState(item?.title || '');
@@ -924,6 +931,37 @@ export function WorkItemInspectorDrawer({
             overrideTestId="inspector-capacity-override-btn"
           />
         )}
+
+        <MintAttestationBanner
+          item={item}
+          metadata={localMeta}
+          tenantSlug={tenantSlug}
+          isReadOnly={isReadOnly}
+          isCompleted={isItemCompletedInSettings(
+            status,
+            projectSettings ||
+              (availableStatuses.length > 0
+                ? ({ statuses: availableStatuses } as ProjectSettings)
+                : undefined)
+          )}
+          onMintRetried={(updatedItem) => {
+            if (updatedItem?.metadata) {
+              const nextMeta = { ...updatedItem.metadata };
+              setLocalMeta(nextMeta);
+              latestMetadataRef.current = nextMeta;
+              if (
+                hydratedDrawerDetailsRef.current &&
+                hydratedDrawerDetailsRef.current.id === updatedItem.id
+              ) {
+                hydratedDrawerDetailsRef.current.metadata = nextMeta;
+              }
+            }
+            if (currentDrawerItemIdRef.current === updatedItem.id) {
+              lastConfirmedItemRef.current = updatedItem;
+            }
+            onMintRetried?.(updatedItem);
+          }}
+        />
 
         {/* Transition Guard Blank Field Warnings */}
         <TransitionGuardWarningBanner

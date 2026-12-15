@@ -14,6 +14,8 @@ import { extractGitHubMetadata } from '@/lib/github-metadata';
 import { useModalScrollLock } from '@/hooks/useModalScrollLock';
 import { WorkItemComments } from '@/components/WorkItemComments';
 import { getCommentCount } from '@/app/actions/commentActions';
+import { MintAttestationBanner } from '@/components/work-items/MintAttestationBanner';
+import { isItemCompletedInSettings } from '@/lib/sprint-utils';
 
 export interface ProjectInfo {
   id: string;
@@ -48,6 +50,7 @@ export interface WorkItemModalProps {
   availableSprintDefs?: SprintDefinition[];
   hideCompletedSprints?: boolean;
   onToggleHideCompletedSprints?: () => void;
+  onMintRetried?: (updatedItem: WorkItem) => void;
 }
 
 export function WorkItemModal(props: WorkItemModalProps) {
@@ -249,8 +252,35 @@ export function WorkItemModal(props: WorkItemModalProps) {
               }}
             />
           ) : (
-            <ItemDetailsTab
-              item={item}
+            <div className="space-y-4">
+              <MintAttestationBanner
+                item={item}
+                metadata={form.metadata}
+                tenantSlug={tenantSlug}
+                isReadOnly={isReadOnly || form.isLocked}
+                isCompleted={isItemCompletedInSettings(form.status, form.effectiveProjectSettings)}
+                onMintRetried={(updatedItem) => {
+                  if (updatedItem?.metadata) {
+                    if (updatedItem.metadata.mint_status !== undefined) {
+                      form.handleUpdateMetaField('mint_status', updatedItem.metadata.mint_status);
+                    }
+                    if (updatedItem.metadata.mint_attempted_at !== undefined) {
+                      form.handleUpdateMetaField(
+                        'mint_attempted_at',
+                        updatedItem.metadata.mint_attempted_at
+                      );
+                    }
+                    if (!updatedItem.metadata.mint_error) {
+                      form.handleRemoveMetaField('mint_error');
+                    } else {
+                      form.handleUpdateMetaField('mint_error', updatedItem.metadata.mint_error);
+                    }
+                  }
+                  props.onMintRetried?.(updatedItem);
+                }}
+              />
+              <ItemDetailsTab
+                item={item}
               title={form.title}
               onTitleChange={form.setTitle}
               description={form.description}
@@ -304,6 +334,7 @@ export function WorkItemModal(props: WorkItemModalProps) {
               hideCompletedSprints={hideCompletedSprints}
               onToggleHideCompletedSprints={onToggleHideCompletedSprints}
             />
+            </div>
           )}
         </div>
 

@@ -403,6 +403,66 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   const [bulkToast, setBulkToast] = useState<string | null>(null);
   const [guardToast, setGuardToast] = useState<{ message: string; errors?: string[] } | null>(null);
   const [mutationWarningToast, setMutationWarningToast] = useState<MutationWarning[] | null>(null);
+  const [isRetryingMint, setIsRetryingMint] = useState(false);
+
+  const handleMintRetried = useCallback((updatedItem: WorkItem) => {
+    if (!updatedItem?.id) return;
+    setItems((prev) => prev.map((it) => (it.id === updatedItem.id ? { ...it, ...updatedItem } : it)));
+    setEditingItem((prev) => (prev && prev.id === updatedItem.id ? { ...prev, ...updatedItem } : prev));
+  }, []);
+
+  const handleRetryMint = useCallback(
+    async (workItemId: string) => {
+      if (!workItemId || isRetryingMint) return;
+      setIsRetryingMint(true);
+      try {
+        const res = await fetch(`/api/v1/items/${encodeURIComponent(workItemId)}/retry-mint`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(tenantSlug ? { 'x-tenant-slug': tenantSlug } : {}),
+          },
+        });
+        const data = await res.json().catch(() => null);
+        if (data?.item) {
+          handleMintRetried(data.item as WorkItem);
+        }
+        if (res.ok && data?.success !== false) {
+          setMutationWarningToast(null);
+          setBulkToast('Mint attestation confirmed via Bounty Engine.');
+          setTimeout(() => setBulkToast(null), 3000);
+        } else {
+          const warnings = parseMutationWarnings(data);
+          if (warnings.length > 0) {
+            setMutationWarningToast(warnings);
+          } else {
+            setMutationWarningToast([
+              {
+                code: (data?.code as any) || 'MINT_FAILED',
+                message:
+                  (typeof data?.error === 'string' && data.error) ||
+                  `Mint retry failed (HTTP ${res.status})`,
+                mint_status: 'failed',
+                details: { work_item_id: workItemId },
+              },
+            ]);
+          }
+        }
+      } catch (err: any) {
+        setMutationWarningToast([
+          {
+            code: 'MINT_DEFERRED',
+            message: err?.message || 'Network error while retrying mint attestation.',
+            mint_status: 'deferred',
+            details: { work_item_id: workItemId },
+          },
+        ]);
+      } finally {
+        setIsRetryingMint(false);
+      }
+    },
+    [handleMintRetried, isRetryingMint, tenantSlug]
+  );
   const {
     mutationErrorToast,
     setMutationErrorToast,
@@ -4442,6 +4502,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
               tenantSlug={tenantSlug}
               projectSlug={projectSlug}
               projectSettings={getItemProjectSettings(selectedDrawerItem)}
+              onMintRetried={handleMintRetried}
             />
           ) : selectedSprintForEdit ? (
             <SprintInspectorDrawer
@@ -4477,6 +4538,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
           tenantSlug={tenantSlug}
           projectSlug={projectSlug}
           projectSettings={getItemProjectSettings(selectedDrawerItem)}
+          onMintRetried={handleMintRetried}
         />
       )}
 
@@ -4569,6 +4631,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         onToggleHideCompletedSprints={handleToggleHideCompletedSprints}
         isSearchOpen={isSearchOpen}
         setIsSearchOpen={setIsSearchOpen}
+        onMintRetried={handleMintRetried}
       />
 
       {guardrailBarrierData && (
@@ -4669,6 +4732,8 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         <MutationWarningToast
           warnings={mutationWarningToast}
           onDismiss={() => setMutationWarningToast(null)}
+          onRetryMint={isReadOnly ? undefined : handleRetryMint}
+          isRetryingMint={isRetryingMint}
         />
       )}
 
