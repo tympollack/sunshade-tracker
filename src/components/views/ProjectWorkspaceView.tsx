@@ -287,6 +287,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
 
   // Multi-Selection State for Bulk Actions
   const [selectedItemIds, setSelectedItemIds] = useState<Set<string>>(new Set());
+  const [bulkToolbarHeight, setBulkToolbarHeight] = useState<number>(0);
   const lastSelectedIdRef = useRef<string | null>(null);
 
   const [hideCompletedSprints, setHideCompletedSprints] = useState<boolean>(() => {
@@ -4066,6 +4067,12 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   }
 
   const draggedItem = draggedItemId ? items.find((i) => i.id === draggedItemId) || null : null;
+  const isBulkSelectionBarActive = !isReadOnly && activeTab === 'sprint' && selectedItemIds.size > 0;
+  const bulkBarBottomOffsetPx = isDesktopOrTablet ? 24 : 72;
+  const bulkBarEffectiveHeightPx = Math.max(bulkToolbarHeight, isDesktopOrTablet ? 64 : 112);
+  const selectionBarClearancePx = isBulkSelectionBarActive
+    ? bulkBarEffectiveHeightPx + bulkBarBottomOffsetPx + 24
+    : 0;
 
   return (
     <div className="h-full w-full flex flex-col overflow-hidden bg-[#090d16] text-slate-100">
@@ -4517,6 +4524,14 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
                 />
               )}
               </ProjectViewErrorBoundary>
+              {isBulkSelectionBarActive && (
+                <div
+                  data-testid="selection-bar-scroll-clearance"
+                  aria-hidden="true"
+                  className="shrink-0 w-full pointer-events-none transition-[height] duration-150"
+                  style={{ height: `${selectionBarClearancePx}px` }}
+                />
+              )}
             </div>
           </div>
         }
@@ -4715,7 +4730,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       )}
 
       {/* Floating Multi-Item Bulk Actions Toolbar */}
-      {!isReadOnly && activeTab === 'sprint' && selectedItemIds.size > 0 && (
+      {isBulkSelectionBarActive && (
         <BulkActionsToolbar
           selectedCount={selectedItemIds.size}
           availableSprints={visibleSprints}
@@ -4730,6 +4745,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
           onDeleteSelected={handleBulkDelete}
           onClearSelection={handleDeselectAll}
           isApplying={isBulkApplying}
+          onHeightChange={setBulkToolbarHeight}
         />
       )}
 
@@ -4738,6 +4754,11 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         <div
           role="status"
           aria-live="polite"
+          style={
+            isBulkSelectionBarActive
+              ? { bottom: `${bulkBarEffectiveHeightPx + bulkBarBottomOffsetPx + 12}px` }
+              : undefined
+          }
           className="fixed bottom-20 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-lg bg-slate-900 text-slate-100 border border-slate-700 shadow-xl text-xs flex items-center space-x-2 animate-in fade-in slide-in-from-bottom-2 duration-200"
         >
           <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
