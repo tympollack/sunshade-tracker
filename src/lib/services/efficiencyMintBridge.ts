@@ -170,6 +170,20 @@ export class BountyAttestationError extends Error {
   }
 }
 
+export const OUTBOX_PENDING_LEASE_MS = 2 * 60 * 1000;
+
+function isLoopbackHost(hostname: string): boolean {
+  const normalized = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  return (
+    normalized === 'localhost' ||
+    normalized === '127.0.0.1' ||
+    normalized === '::1' ||
+    normalized === '0.0.0.0' ||
+    normalized.endsWith('.localhost') ||
+    normalized.endsWith('.local')
+  );
+}
+
 export function resolveBountyEngineBaseUrl(overrideUrl?: string): string {
   const raw = (
     overrideUrl ||
@@ -193,6 +207,13 @@ export function resolveBountyEngineBaseUrl(overrideUrl?: string): string {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new BountyAttestationError(
       `Unsupported Bounty Engine protocol "${parsed.protocol}"; expected http: or https:.`,
+      { status: 'failed' }
+    );
+  }
+
+  if (parsed.protocol === 'http:' && !isLoopbackHost(parsed.hostname)) {
+    throw new BountyAttestationError(
+      `Refusing insecure http: Bounty Engine URL "${parsed.origin}" for non-local host; https: is required.`,
       { status: 'failed' }
     );
   }
@@ -329,7 +350,9 @@ async function prepareMintOutboxAttempt(
   }
 
   const nextAttempts = (Number(existing?.attempts) || 0) + 1;
-  const nowIso = new Date().toISOString();
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const leaseUntilIso = new Date(now.getTime() + OUTBOX_PENDING_LEASE_MS).toISOString();
   const upsertCall = table.upsert(
     {
       work_item_id: payload.work_item_id,
@@ -339,7 +362,7 @@ async function prepareMintOutboxAttempt(
       status: 'pending',
       attempts: nextAttempts,
       last_error: null,
-      next_retry_at: null,
+      next_retry_at: leaseUntilIso,
       updated_at: nowIso,
     },
     { onConflict: 'work_item_id' }
@@ -447,6 +470,75 @@ async function finalizeMintOutboxFailure(
     );
   }
   return Array.isArray(res?.data) ? res.data[0] || null : res?.data || null;
+}
+
+async function parkMintOutboxSkipped(
+  supabaseClient: any,
+  workItemId: string,
+  reason: string
+): Promise<MintAttestationOutboxRecord | null> {
+  const trackerClient = getSchemaClient(supabaseClient, 'tracker');
+  const table = trackerClient?.from?.('mint_attestation_outbox');
+  if (!table || typeof table.update !== 'function') return null;
+
+  const nowIso = new Date().toISOString();
+  let updateQuery: any = table.update({
+    status: 'failed',
+    last_error: reason,
+    next_retry_at: null,
+    updated_at: nowIso,
+  });
+  if (typeof updateQuery?.eq === 'function') {
+    updateQuery = updateQuery.eq('work_item_id', workItemId);
+  }
+  if (typeof updateQuery?.select === 'function') {
+    updateQuery = updateQuery.select('*');
+  }
+  const res =
+    typeof updateQuery?.maybeSingle === 'function'
+      ? await updateQuery.maybeSingle()
+      : await updateQuery;
+
+  if (res?.error && !isMissingOutboxTableError(res.error)) {
+    console.warn(
+      '[efficiencyMintBridge] Failed to park skipped mint_attestation_outbox row:',
+      res.error.message
+    );
+  }
+  return Array.isArray(res?.data) ? res.data[0] || null : res?.data || null;
+}
+
+async function claimDueMintOutboxRow(
+  supabaseClient: any,
+  row: MintAttestationOutboxRecord
+): Promise<boolean> {
+  const trackerClient = getSchemaClient(supabaseClient, 'tracker');
+  const table = trackerClient?.from?.('mint_attestation_outbox');
+  if (!table || typeof table.update !== 'function') return true;
+
+  const now = new Date();
+  const leaseIso = new Date(now.getTime() + OUTBOX_PENDING_LEASE_MS).toISOString();
+  let q: any = table.update({
+    status: 'pending',
+    next_retry_at: leaseIso,
+    updated_at: now.toISOString(),
+  });
+  if (typeof q?.eq === 'function') q = q.eq('work_item_id', row.work_item_id);
+  if (typeof q?.eq === 'function' && row.status) q = q.eq('status', row.status);
+  if (typeof q?.eq === 'function' && typeof row.attempts === 'number') {
+    q = q.eq('attempts', row.attempts);
+  }
+  if (typeof q?.select === 'function') q = q.select('id, work_item_id');
+
+  const res = typeof q?.maybeSingle === 'function' ? await q.maybeSingle() : await q;
+  if (res?.error) {
+    if (isMissingOutboxTableError(res.error)) return true;
+    return false;
+  }
+  if (Array.isArray(res?.data)) {
+    return res.data.length > 0;
+  }
+  return Boolean(res?.data);
 }
 
 /**
@@ -567,6 +659,7 @@ export async function attestAndMintEfficiencyYield(
   const timeoutHandle = setTimeout(() => controller.abort(), timeoutMs);
 
   let response: Response;
+  let rawBodyText = '';
   try {
     response = await fetchImpl(`${baseUrl}/api/v1/bounties/attest`, {
       method: 'POST',
@@ -580,6 +673,12 @@ export async function attestAndMintEfficiencyYield(
       redirect: 'manual',
       signal: controller.signal,
     });
+    if (typeof response.text === 'function') {
+      rawBodyText = await response.text();
+    } else if (typeof response.json === 'function') {
+      const parsedFallback = await response.json();
+      rawBodyText = JSON.stringify(parsedFallback);
+    }
   } catch (err: any) {
     if (err?.name === 'AbortError' || controller.signal.aborted) {
       const timeoutMsg = `Bounty Engine attestation request timed out after ${timeoutMs}ms`;
@@ -613,7 +712,15 @@ export async function attestAndMintEfficiencyYield(
     clearTimeout(timeoutHandle);
   }
 
-  const data: any = await response.json().catch(() => null);
+  let data: any = null;
+  let jsonParseFailed = false;
+  if (rawBodyText.trim().length > 0) {
+    try {
+      data = JSON.parse(rawBodyText);
+    } catch {
+      jsonParseFailed = true;
+    }
+  }
 
   if (!response.ok) {
     const msg =
@@ -647,6 +754,24 @@ export async function attestAndMintEfficiencyYield(
     });
   }
 
+  if (jsonParseFailed || !data || typeof data !== 'object' || Array.isArray(data)) {
+    const unreadableMsg =
+      'Bounty Engine returned an empty or unreadable 2xx response without attestation confirmation';
+    if (outboxState.available) {
+      await finalizeMintOutboxFailure(
+        supabaseClient,
+        payload.work_item_id,
+        unreadableMsg,
+        outboxState.attempts
+      );
+    }
+    throw new BountyAttestationError(unreadableMsg, {
+      httpStatus: response.status,
+      status: 'deferred',
+      outboxId: outboxState.row?.id,
+    });
+  }
+
   const responseStatus = typeof data?.status === 'string' ? data.status : undefined;
   if (
     data?.success === false ||
@@ -675,6 +800,30 @@ export async function attestAndMintEfficiencyYield(
       payload,
       yieldResult,
     };
+  }
+
+  const isConfirmedAttestation =
+    responseStatus === 'attested' ||
+    responseStatus === 'already_attested' ||
+    (data.success === true && data.attestation != null);
+
+  if (!isConfirmedAttestation) {
+    const unrecognizedMsg = `Bounty Engine returned an unrecognized 2xx attestation response (status=${String(
+      responseStatus ?? 'missing'
+    )})`;
+    if (outboxState.available) {
+      await finalizeMintOutboxFailure(
+        supabaseClient,
+        payload.work_item_id,
+        unrecognizedMsg,
+        outboxState.attempts
+      );
+    }
+    throw new BountyAttestationError(unrecognizedMsg, {
+      httpStatus: response.status,
+      status: 'deferred',
+      outboxId: outboxState.row?.id,
+    });
   }
 
   const attestedOutbox = outboxState.available
@@ -727,7 +876,11 @@ export async function replayDueMintOutboxEntries(
   const nowIso = new Date().toISOString();
 
   let query: any = outboxTable.select('*');
-  if (typeof query?.eq === 'function') query = query.eq('status', 'failed');
+  if (typeof query?.in === 'function') {
+    query = query.in('status', ['pending', 'failed']);
+  } else if (typeof query?.eq === 'function') {
+    query = query.eq('status', 'failed');
+  }
   if (typeof query?.lte === 'function') query = query.lte('next_retry_at', nowIso);
   if (typeof query?.order === 'function') query = query.order('next_retry_at', { ascending: true });
   if (typeof query?.limit === 'function') query = query.limit(limit);
@@ -746,34 +899,55 @@ export async function replayDueMintOutboxEntries(
   let failed = 0;
 
   for (const row of rows) {
+    const claimed = await claimDueMintOutboxRow(supabaseClient, row);
+    if (!claimed) {
+      continue;
+    }
+
     const storedPayload = (row.payload || {}) as Partial<BountyAttestationPayload>;
     let itemToAttest: WorkItemWithProjectMode | null = null;
     let projectSettings: Record<string, any> | null = null;
 
     const workItemsTable = trackerClient?.from?.('work_items');
-    let isSoftDeleted = false;
     if (workItemsTable && typeof workItemsTable.select === 'function') {
       const itemQ: any = workItemsTable.select('*').eq('id', row.work_item_id);
       const itemRes =
         typeof itemQ?.maybeSingle === 'function' ? await itemQ.maybeSingle() : await itemQ;
-      if (!itemRes?.error && itemRes?.data) {
-        const loadedItem = Array.isArray(itemRes.data) ? itemRes.data[0] : itemRes.data;
-        if (loadedItem) {
-          if (loadedItem.deleted_at) {
-            isSoftDeleted = true;
-          } else {
-            itemToAttest = loadedItem;
-          }
-        }
+
+      if (itemRes?.error) {
+        const readErrMsg = `Failed to verify work item before replay: ${itemRes.error.message}`;
+        await finalizeMintOutboxFailure(
+          supabaseClient,
+          row.work_item_id,
+          readErrMsg,
+          (Number(row.attempts) || 0) + 1
+        );
+        failed++;
+        results.push({ work_item_id: row.work_item_id, status: 'failed', error: readErrMsg });
+        continue;
       }
-    }
 
-    if (isSoftDeleted) {
-      results.push({ work_item_id: row.work_item_id, status: 'skipped' });
-      continue;
-    }
-
-    if (!itemToAttest) {
+      const loadedItem = Array.isArray(itemRes?.data) ? itemRes.data[0] : itemRes?.data;
+      if (!loadedItem) {
+        await parkMintOutboxSkipped(
+          supabaseClient,
+          row.work_item_id,
+          'Skipped: work item no longer exists'
+        );
+        results.push({ work_item_id: row.work_item_id, status: 'skipped' });
+        continue;
+      }
+      if (loadedItem.deleted_at) {
+        await parkMintOutboxSkipped(
+          supabaseClient,
+          row.work_item_id,
+          'Skipped: work item was deleted'
+        );
+        results.push({ work_item_id: row.work_item_id, status: 'skipped' });
+        continue;
+      }
+      itemToAttest = loadedItem;
+    } else {
       itemToAttest = {
         id: row.work_item_id,
         tenant_id: row.tenant_id ?? storedPayload.tenant_id ?? undefined,
@@ -796,18 +970,45 @@ export async function replayDueMintOutboxEntries(
       };
     }
 
+    if (!itemToAttest) {
+      continue;
+    }
+
     const projectsTable = trackerClient?.from?.('projects');
     if (itemToAttest.project_id && projectsTable && typeof projectsTable.select === 'function') {
-      let projQ: any = projectsTable.select('id, settings').eq('id', itemToAttest.project_id);
-      if (typeof projQ?.is === 'function') projQ = projQ.is('deleted_at', null);
+      const projQ: any = projectsTable
+        .select('id, settings, deleted_at')
+        .eq('id', itemToAttest.project_id);
       const projRes =
         typeof projQ?.maybeSingle === 'function' ? await projQ.maybeSingle() : await projQ;
-      if (!projRes?.error && projRes?.data) {
-        const proj = Array.isArray(projRes.data) ? projRes.data[0] : projRes.data;
-        projectSettings = proj?.settings || null;
-        if (projectSettings?.ledger_mode && !itemToAttest.project_ledger_mode) {
-          itemToAttest.project_ledger_mode = projectSettings.ledger_mode;
-        }
+
+      if (projRes?.error) {
+        const projErrMsg = `Failed to verify project settings before replay: ${projRes.error.message}`;
+        await finalizeMintOutboxFailure(
+          supabaseClient,
+          row.work_item_id,
+          projErrMsg,
+          (Number(row.attempts) || 0) + 1
+        );
+        failed++;
+        results.push({ work_item_id: row.work_item_id, status: 'failed', error: projErrMsg });
+        continue;
+      }
+
+      const proj = Array.isArray(projRes?.data) ? projRes.data[0] : projRes?.data;
+      if (!proj || proj.deleted_at) {
+        await parkMintOutboxSkipped(
+          supabaseClient,
+          row.work_item_id,
+          'Skipped: project no longer exists or was deleted'
+        );
+        results.push({ work_item_id: row.work_item_id, status: 'skipped' });
+        continue;
+      }
+
+      projectSettings = proj.settings || null;
+      if (projectSettings?.ledger_mode) {
+        itemToAttest.project_ledger_mode = projectSettings.ledger_mode;
       }
     }
 
@@ -835,6 +1036,11 @@ export async function replayDueMintOutboxEntries(
           );
         }
       } else if (mintRes.status === 'skipped') {
+        await parkMintOutboxSkipped(
+          supabaseClient,
+          row.work_item_id,
+          mintRes.reason || 'Skipped: work item is not eligible for minting'
+        );
         results.push({ work_item_id: row.work_item_id, status: 'skipped' });
       } else {
         failed++;

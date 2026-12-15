@@ -446,12 +446,12 @@ export function WorkItemInspectorDrawer({
   useEffect(() => {
     if (item) {
       const isSameItem = currentDrawerItemIdRef.current === item.id;
+      const prevConfirmed = lastConfirmedItemRef.current;
       currentDrawerItemIdRef.current = item.id;
       if (!isSameItem || pendingSavesRef.current === 0) {
         lastConfirmedItemRef.current = item;
       }
 
-      setTitle(item.title || '');
       setStatus(item.status || '');
       setAssignee(normalizeAssignee(item.assignee) || '');
       const pts = item.metadata?.story_points ?? item.metadata?.points;
@@ -469,17 +469,28 @@ export function WorkItemInspectorDrawer({
       if (!isSameItem) {
         // Switching to a different item: clear cached hydration details and reset fields from new item
         hydratedDrawerDetailsRef.current = null;
+        setTitle(item.title || '');
         setDescription(item.description || '');
         const meta = item.metadata ? { ...item.metadata } : {};
         setLocalMeta(meta);
         latestMetadataRef.current = meta;
       } else {
-        // Same item updated inline (e.g. delta refresh, status, points or title changed):
-        // Preserve hydrated description and hidden metadata like agent_prompt
-        if (item.description !== undefined && item.description !== null) {
-          setDescription(item.description);
-        } else if (hydratedDrawerDetailsRef.current?.description) {
-          setDescription(hydratedDrawerDetailsRef.current.description);
+        // Same item updated inline (e.g. delta refresh, mint retry, status, points or title changed):
+        // Preserve unsaved local title/description drafts and hydrated hidden metadata like agent_prompt
+        const isTitleDirty = Boolean(prevConfirmed && title !== (prevConfirmed.title || ''));
+        if (!isTitleDirty) {
+          setTitle(item.title || '');
+        }
+
+        const baselineDesc =
+          prevConfirmed?.description ?? hydratedDrawerDetailsRef.current?.description ?? '';
+        const isDescDirty = Boolean(prevConfirmed && description !== baselineDesc);
+        if (!isDescDirty) {
+          if (item.description !== undefined && item.description !== null) {
+            setDescription(item.description);
+          } else if (hydratedDrawerDetailsRef.current?.description) {
+            setDescription(hydratedDrawerDetailsRef.current.description);
+          }
         }
 
         const incomingMeta = item.metadata ? { ...item.metadata } : {};

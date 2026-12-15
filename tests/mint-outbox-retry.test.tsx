@@ -6,11 +6,16 @@ import {
   attestAndMintEfficiencyYield,
   computeNextRetryAt,
   replayDueMintOutboxEntries,
+  resolveBountyEngineBaseUrl,
 } from '@/lib/services/efficiencyMintBridge';
-import { executeNonBlockingCompletionSideEffects } from '@/lib/service-refusal-server';
+import {
+  executeNonBlockingCompletionSideEffects,
+  retryWorkItemMintAttestation,
+} from '@/lib/service-refusal-server';
 import { POST as retryMintPOST } from '@/app/api/v1/items/[id]/retry-mint/route';
 import { POST as cronRetryPOST } from '@/app/api/cron/mint-outbox-retry/route';
 import { WorkItemInspectorDrawer } from '@/components/drawer/WorkItemInspectorDrawer';
+import { WorkItemModal } from '@/components/WorkItemModal';
 import { MutationWarningToast } from '@/components/board/MutationErrorFeedback';
 import * as authGuard from '@/lib/auth-guard';
 import { supabaseAdmin } from '@/lib/db';
@@ -51,26 +56,47 @@ function makeInMemorySupabase(initialState?: {
       return {
         select: vi.fn(() => {
           const filters: Array<(row: any) => boolean> = [];
+          let orderCol: string | null = null;
+          let orderAsc = true;
+          const runFilter = () => {
+            const matched = outbox.filter((r) => filters.every((f) => f(r)));
+            if (orderCol) {
+              const col = orderCol;
+              matched.sort((a, b) => {
+                const av = String(a[col] || '');
+                const bv = String(b[col] || '');
+                return orderAsc ? av.localeCompare(bv) : bv.localeCompare(av);
+              });
+            }
+            return matched;
+          };
           const chain: any = {
             eq: vi.fn((col: string, val: any) => {
               filters.push((r) => r[col] === val);
+              return chain;
+            }),
+            in: vi.fn((col: string, vals: any[]) => {
+              filters.push((r) => vals.includes(r[col]));
               return chain;
             }),
             lte: vi.fn((col: string, val: any) => {
               filters.push((r) => Boolean(r[col]) && String(r[col]) <= String(val));
               return chain;
             }),
-            order: vi.fn(() => chain),
+            order: vi.fn((col: string, opts?: { ascending?: boolean }) => {
+              orderCol = col;
+              orderAsc = opts?.ascending !== false;
+              return chain;
+            }),
             limit: vi.fn((n: number) => {
-              const matched = outbox.filter((r) => filters.every((f) => f(r))).slice(0, n);
+              const matched = runFilter().slice(0, n);
               return Promise.resolve({ data: matched, error: null });
             }),
             maybeSingle: vi.fn(() => {
-              const matched = outbox.find((r) => filters.every((f) => f(r))) || null;
+              const matched = runFilter()[0] || null;
               return Promise.resolve({ data: matched, error: null });
             }),
-            then: (resolve: any) =>
-              resolve({ data: outbox.filter((r) => filters.every((f) => f(r))), error: null }),
+            then: (resolve: any) => resolve({ data: runFilter(), error: null }),
           };
           return chain;
         }),
@@ -701,5 +727,476 @@ describe('TASK-TRK-MINT-OUTBOX-RETRY-QUEUE: Durable Outbox & Retry Attestation',
     const toastBtn = screen.getByTestId('toast-retry-mint-btn');
     fireEvent.click(toastBtn);
     expect(onRetryMint).toHaveBeenCalledWith('item-toast-1');
+  });
+
+  it('PR198-SEC_0001: rejects non-local http: Bounty Engine URLs while allowing https: and localhost http:', () => {
+    expect(() => resolveBountyEngineBaseUrl('http://bounty.sunshade.icu')).toThrow(
+      'Refusing insecure http: Bounty Engine URL'
+    );
+    expect(resolveBountyEngineBaseUrl('https://bounty.sunshade.icu/')).toBe(
+      'https://bounty.sunshade.icu'
+    );
+    expect(resolveBountyEngineBaseUrl('http://localhost:4100/')).toBe('http://localhost:4100');
+    expect(resolveBountyEngineBaseUrl('http://127.0.0.1:4100')).toBe('http://127.0.0.1:4100');
+  });
+
+  it('PR198-BUG_0001 & BUG_0005: rejects empty/unreadable/unrecognized 2xx responses and enforces timeout across body reads', async () => {
+    const projectSettings: ProjectSettings = {
+      schema_version: '1.0',
+      custom_fields: [],
+      statuses: [{ id: 'complete', label: 'Complete', color: '#22c55e', order: 4, is_completed: true }],
+      hierarchy: [{ type: 'task', label: 'Task', color: '#34d399', level: 1, allowed_parents: [] }],
+    };
+
+    const item: WorkItemWithProjectMode = {
+      id: 'item-bad-2xx',
+      tenant_id: 'tenant-1',
+      project_id: 'proj-1',
+      status: 'complete',
+      metadata: { commit_sha: 'commit-11223344' },
+    };
+
+    const { client, outbox } = makeInMemorySupabase({
+      workItems: [item],
+      projects: [{ id: 'proj-1', settings: projectSettings }],
+    });
+
+    // 1. HTML maintenance page returned with HTTP 200 -> must NOT be attested
+    const htmlFetch = vi.fn().mockResolvedValue(
+      new Response('<html>Maintenance</html>', {
+        status: 200,
+        headers: { 'Content-Type': 'text/html' },
+      })
+    );
+    await expect(
+      attestAndMintEfficiencyYield(client, item, { projectSettings, fetchFn: htmlFetch as any })
+    ).rejects.toThrow('empty or unreadable 2xx response');
+    expect(outbox[0].status).toBe('failed');
+    expect(outbox[0].next_retry_at).toBeTruthy();
+
+    // 2. Unrecognized JSON 200 without status:'attested' or attestation -> must NOT be attested
+    const weirdJsonFetch = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ ok: true }), { status: 200 })
+    );
+    await expect(
+      attestAndMintEfficiencyYield(client, item, { projectSettings, fetchFn: weirdJsonFetch as any })
+    ).rejects.toThrow('unrecognized 2xx attestation response');
+    expect(outbox[0].status).toBe('failed');
+
+    // 3. Headers arrive immediately, body stalls past timeoutMs -> abort fires and records failure
+    const stalledBodyFetch = vi.fn().mockImplementation((_url: string, init?: RequestInit) => {
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        text: () =>
+          new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              reject(Object.assign(new Error('Aborted body read'), { name: 'AbortError' }));
+            });
+          }),
+      } as unknown as Response);
+    });
+
+    await expect(
+      attestAndMintEfficiencyYield(client, item, {
+        projectSettings,
+        fetchFn: stalledBodyFetch as any,
+        timeoutMs: 25,
+      })
+    ).rejects.toThrow('timed out after 25ms');
+    expect(outbox[0].status).toBe('failed');
+    expect(outbox[0].attempts).toBe(3);
+
+    // 4. Subsequent confirmed 200 succeeds cleanly
+    const okFetch = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ status: 'attested', attestation: { id: 'att-ok' } }), {
+        status: 200,
+      })
+    );
+    const okRes = await attestAndMintEfficiencyYield(client, item, {
+      projectSettings,
+      fetchFn: okFetch as any,
+    });
+    expect(okRes.status).toBe('attested');
+    expect(outbox[0].status).toBe('attested');
+  });
+
+  it('PR198-BUG_0002 & BUG_0003 & BUG_0004: reclaims expired pending leases, parks skipped rows so newer items advance, and fails closed on DB read errors', async () => {
+    const projectSettings: ProjectSettings = {
+      schema_version: '1.0',
+      custom_fields: [],
+      statuses: [
+        { id: 'in_progress', label: 'In Progress', color: '#38bdf8', order: 2, is_completed: false },
+        { id: 'complete', label: 'Complete', color: '#22c55e', order: 4, is_completed: true },
+      ],
+      hierarchy: [{ type: 'task', label: 'Task', color: '#34d399', level: 1, allowed_parents: [] }],
+    };
+
+    const { client, outbox } = makeInMemorySupabase({
+      outbox: [
+        // Oldest due row: item was reopened -> should be parked (next_retry_at: null)
+        {
+          id: 'outbox-reopened',
+          work_item_id: 'item-reopened',
+          tenant_id: 'tenant-1',
+          project_id: 'proj-1',
+          payload: { work_item_id: 'item-reopened', tenant_id: 'tenant-1', project_id: 'proj-1' },
+          status: 'failed',
+          attempts: 1,
+          next_retry_at: '2026-12-15T00:00:00.000Z',
+        },
+        // Newer due row: interrupted pending attempt with expired lease -> should be reclaimed & attested
+        {
+          id: 'outbox-pending-expired',
+          work_item_id: 'item-pending-expired',
+          tenant_id: 'tenant-1',
+          project_id: 'proj-1',
+          payload: { work_item_id: 'item-pending-expired', tenant_id: 'tenant-1', project_id: 'proj-1' },
+          status: 'pending',
+          attempts: 1,
+          next_retry_at: '2026-12-15T00:01:00.000Z',
+        },
+      ],
+      workItems: [
+        {
+          id: 'item-reopened',
+          tenant_id: 'tenant-1',
+          project_id: 'proj-1',
+          status: 'in_progress',
+          metadata: { commit_sha: 'commit-aaa11111' },
+        },
+        {
+          id: 'item-pending-expired',
+          tenant_id: 'tenant-1',
+          project_id: 'proj-1',
+          status: 'complete',
+          metadata: { commit_sha: 'commit-bbb22222' },
+          updated_at: '2026-12-15T00:00:00.000Z',
+        },
+      ],
+      projects: [{ id: 'proj-1', settings: projectSettings }],
+    });
+
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ status: 'attested', attestation: { id: 'att-reclaimed' } }), {
+        status: 200,
+      })
+    );
+
+    // Pass 1 with limit: 1 processes and parks the skipped row (moving it out of due queue)
+    const pass1 = await replayDueMintOutboxEntries(client, {
+      limit: 1,
+      fetchFn: fetchMock as any,
+    });
+    expect(pass1.processed).toBe(1);
+    expect(pass1.results).toEqual([{ work_item_id: 'item-reopened', status: 'skipped' }]);
+    expect(outbox[0].next_retry_at).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Pass 2 with limit: 1 now advances to the expired pending row instead of getting stuck on item-reopened!
+    const pass2 = await replayDueMintOutboxEntries(client, {
+      limit: 1,
+      fetchFn: fetchMock as any,
+    });
+    expect(pass2.processed).toBe(1);
+    expect(pass2.attested).toBe(1);
+    expect(outbox[1].status).toBe('attested');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Fail closed when work_items query errors (must NOT fabricate completion or call gateway)
+    const errClient: any = {
+      schema: vi.fn(() => errClient),
+      from: vi.fn((table: string) => {
+        if (table === 'mint_attestation_outbox') {
+          return {
+            select: vi.fn(() => {
+              const c: any = {
+                in: vi.fn(() => c),
+                lte: vi.fn(() => c),
+                order: vi.fn(() => c),
+                limit: vi.fn().mockResolvedValue({
+                  data: [
+                    {
+                      id: 'outbox-db-err',
+                      work_item_id: 'item-db-err',
+                      tenant_id: 'tenant-1',
+                      project_id: 'proj-1',
+                      payload: { work_item_id: 'item-db-err' },
+                      status: 'failed',
+                      attempts: 1,
+                      next_retry_at: '2026-12-15T00:00:00.000Z',
+                    },
+                  ],
+                  error: null,
+                }),
+              };
+              return c;
+            }),
+            update: vi.fn(() => {
+              const u: any = {
+                eq: vi.fn(() => u),
+                select: vi.fn(() => ({
+                  maybeSingle: vi.fn().mockResolvedValue({
+                    data: { id: 'outbox-db-err', work_item_id: 'item-db-err' },
+                    error: null,
+                  }),
+                })),
+              };
+              return u;
+            }),
+          };
+        }
+        if (table === 'work_items') {
+          return {
+            select: vi.fn(() => ({
+              eq: vi.fn(() => ({
+                maybeSingle: vi.fn().mockResolvedValue({
+                  data: null,
+                  error: { message: 'connection reset by peer' },
+                }),
+              })),
+            })),
+          };
+        }
+        return {};
+      }),
+    };
+
+    const failClosedFetch = vi.fn();
+    const errRes = await replayDueMintOutboxEntries(errClient, {
+      fetchFn: failClosedFetch as any,
+    });
+    expect(failClosedFetch).not.toHaveBeenCalled();
+    expect(errRes.failed).toBe(1);
+    expect(errRes.results[0]).toMatchObject({
+      work_item_id: 'item-db-err',
+      status: 'failed',
+      error: expect.stringContaining('Failed to verify work item before replay'),
+    });
+  });
+
+  it('PR198-BUG_0008: surfaces MINT_SKIPPED instead of confirmed mint when item moved to personal_organizer', async () => {
+    const personalSettings: ProjectSettings = {
+      schema_version: '1.0',
+      custom_fields: [],
+      ledger_mode: 'personal_organizer',
+      statuses: [{ id: 'complete', label: 'Complete', color: '#22c55e', order: 4, is_completed: true }],
+      hierarchy: [{ type: 'task', label: 'Task', color: '#34d399', level: 1, allowed_parents: [] }],
+    };
+
+    const staleItem: WorkItem = {
+      id: 'item-personal-moved',
+      tenant_id: 'tenant-1',
+      project_id: 'proj-personal',
+      item_type: 'task',
+      status: 'complete',
+      title: 'Moved Personal Task',
+      order_index: 1000,
+      created_at: '2026-12-15T00:00:00.000Z',
+      updated_at: '2026-12-15T00:00:00.000Z',
+      metadata: {
+        mint_status: 'failed',
+        mint_error: 'Previous gateway error',
+      },
+    };
+
+    const mem = makeInMemorySupabase({
+      workItems: [staleItem],
+      projects: [{ id: 'proj-personal', settings: personalSettings }],
+    });
+
+    const serviceRes = await retryWorkItemMintAttestation({
+      supabaseClient: mem.client,
+      tenantId: 'tenant-1',
+      item: staleItem,
+      projectSettings: personalSettings,
+    });
+
+    expect(serviceRes.success).toBe(true);
+    expect(serviceRes.status).toBe('skipped');
+    expect(serviceRes.reason).toContain('Personal organizer items are strictly excluded');
+    expect(serviceRes.item.metadata.mint_status).toBe('skipped');
+    expect(serviceRes.item.metadata.mint_error).toBeUndefined();
+
+    // UI banner must render MINT_SKIPPED + reason (NOT MINT_ATTESTED)
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+      if (String(url).endsWith('/retry-mint') && init?.method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            success: true,
+            status: 'skipped',
+            reason: serviceRes.reason,
+            item: serviceRes.item,
+            warnings: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ item: staleItem }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    render(
+      <WorkItemInspectorDrawer
+        item={staleItem}
+        isOpen={true}
+        onClose={vi.fn()}
+        tenantSlug="acme"
+        projectSettings={personalSettings}
+      />
+    );
+
+    fireEvent.click(screen.getByTestId('retry-mint-btn'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('mint-attestation-status-badge').textContent).toBe('MINT_SKIPPED');
+    });
+    expect(screen.getByTestId('mint-attestation-skipped-reason').textContent).toContain(
+      'Personal organizer items are strictly excluded'
+    );
+    expect(screen.queryByTestId('retry-mint-btn')).toBeNull();
+  });
+
+  it('PR198-BUG_0006: preserves unsaved title, description, and metadata drafts in WorkItemModal during Retry Mint', async () => {
+    const projectSettings: ProjectSettings = {
+      schema_version: '1.0',
+      custom_fields: [{ key: 'notes', label: 'Notes', type: 'string' } as any],
+      statuses: [{ id: 'complete', label: 'Complete', color: '#22c55e', order: 4, is_completed: true }],
+      hierarchy: [{ type: 'task', label: 'Task', color: '#34d399', level: 1, allowed_parents: [] }],
+    };
+
+    const initialItem: WorkItem = {
+      id: 'item-modal-draft',
+      tenant_id: 'tenant-1',
+      project_id: 'proj-1',
+      external_ref_id: 'TASK-DRAFT-1',
+      item_type: 'task',
+      status: 'complete',
+      title: 'Original Saved Title',
+      description: 'Original Saved Description',
+      order_index: 1000,
+      created_at: '2026-12-15T00:00:00.000Z',
+      updated_at: '2026-12-15T00:00:00.000Z',
+      metadata: {
+        notes: 'Original note',
+        mint_status: 'failed',
+        mint_error: 'Previous failure',
+      },
+    };
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+      if (String(url).endsWith('/retry-mint') && init?.method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            success: true,
+            status: 'attested',
+            item: {
+              ...initialItem,
+              metadata: {
+                notes: 'Original note',
+                mint_status: 'attested',
+                mint_attempted_at: '2026-12-15T00:10:00.000Z',
+              },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ item: initialItem }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    function ModalHarness() {
+      const [items, setItems] = React.useState<WorkItem[]>([initialItem]);
+      const [editingItem, setEditingItem] = React.useState<WorkItem | null>(initialItem);
+      return (
+        <div>
+          <span data-testid="board-mint-status">{items[0].metadata?.mint_status}</span>
+          <WorkItemModal
+            item={editingItem}
+            isOpen={true}
+            onClose={() => setEditingItem(null)}
+            onSave={vi.fn()}
+            onDelete={vi.fn()}
+            projectSettings={projectSettings}
+            allItems={items}
+            tenantSlug="acme"
+            onMintRetried={(updated) => {
+              // Matches ProjectWorkspaceView.handleMintRetried: update items without replacing editingItem
+              setItems((prev) =>
+                prev.map((it) => (it.id === updated.id ? { ...it, ...updated } : it))
+              );
+            }}
+          />
+        </div>
+      );
+    }
+
+    render(<ModalHarness />);
+
+    const titleInput = screen.getByDisplayValue('Original Saved Title') as HTMLInputElement;
+    const descInput = screen.getByDisplayValue('Original Saved Description') as HTMLTextAreaElement;
+    const notesInput = screen.getByDisplayValue('Original note') as HTMLInputElement;
+
+    fireEvent.change(titleInput, { target: { value: 'Unsaved Edited Title' } });
+    fireEvent.change(descInput, { target: { value: 'Unsaved Edited Description' } });
+    fireEvent.change(notesInput, { target: { value: 'Unsaved Edited Note' } });
+
+    fireEvent.click(screen.getByTestId('retry-mint-btn'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('mint-attestation-status-badge').textContent).toBe('MINT_ATTESTED');
+    });
+    expect(screen.getByTestId('board-mint-status').textContent).toBe('attested');
+    expect(titleInput.value).toBe('Unsaved Edited Title');
+    expect(descInput.value).toBe('Unsaved Edited Description');
+    expect(notesInput.value).toBe('Unsaved Edited Note');
+  });
+
+  it('PR198-BUG_0007: retrying one bulk mint warning preserves warnings and Retry Mint buttons for other items', () => {
+    const warnings = [
+      {
+        code: 'MINT_FAILED' as const,
+        message: 'Item 1 mint failed',
+        mint_status: 'failed' as const,
+        details: { work_item_id: 'item-bulk-1' },
+      },
+      {
+        code: 'MINT_DEFERRED' as const,
+        message: 'Item 2 mint deferred',
+        mint_status: 'deferred' as const,
+        details: { work_item_id: 'item-bulk-2' },
+      },
+    ];
+
+    function ToastHarness() {
+      const [list, setList] = React.useState<typeof warnings | null>(warnings);
+      const handleRetry = (workItemId: string) => {
+        setList((prev) => {
+          const remaining = (prev || []).filter((w) => w.details?.work_item_id !== workItemId);
+          return remaining.length > 0 ? remaining : null;
+        });
+      };
+      return (
+        <MutationWarningToast
+          warnings={list}
+          onDismiss={() => setList(null)}
+          onRetryMint={handleRetry}
+        />
+      );
+    }
+
+    render(<ToastHarness />);
+    const buttons = screen.getAllByTestId('toast-retry-mint-btn');
+    expect(buttons).toHaveLength(2);
+
+    fireEvent.click(buttons[0]);
+    expect(screen.queryByText('Item 1 mint failed')).toBeNull();
+    expect(screen.getByText('Item 2 mint deferred')).toBeTruthy();
+    expect(screen.getAllByTestId('toast-retry-mint-btn')).toHaveLength(1);
   });
 });

@@ -212,11 +212,24 @@ export async function retryWorkItemMintAttestation(params: {
     }
 
     if (status === 'skipped') {
+      const hasStaleMintFailure = Boolean(item?.metadata?.mint_status || item?.metadata?.mint_error);
+      const patchedItem = hasStaleMintFailure
+        ? await persistMintMetadataBestEffort(
+            supabaseClient,
+            tenantId,
+            item,
+            {
+              mint_status: 'skipped',
+              mint_attempted_at: new Date().toISOString(),
+            },
+            ['mint_error']
+          )
+        : item;
       return {
         success: true,
         status: 'skipped',
-        reason: mintResult?.reason,
-        item,
+        reason: mintResult?.reason || 'Work item is not eligible for token minting.',
+        item: patchedItem,
         warnings: [],
       };
     }

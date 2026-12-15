@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
-import { AlertTriangle, CheckCircle2, RefreshCw } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Info, RefreshCw } from 'lucide-react';
 import type { WorkItem } from '@/types/tracker';
 
 const MINT_FAILURE_STATUSES = new Set(['failed', 'deferred', 'refused', 'pending']);
@@ -12,6 +12,7 @@ const STATUS_BADGE_MAP: Record<string, string> = {
   refused: 'MINT_REFUSED',
   pending: 'MINT_PENDING',
   attested: 'MINT_ATTESTED',
+  skipped: 'MINT_SKIPPED',
 };
 
 export interface MintAttestationBannerProps {
@@ -22,7 +23,13 @@ export interface MintAttestationBannerProps {
   isCompleted?: boolean;
   onRetryMint?: (
     item: WorkItem
-  ) => Promise<{ success: boolean; item?: WorkItem; error?: string; status?: string } | void>;
+  ) => Promise<{
+    success: boolean;
+    item?: WorkItem;
+    error?: string;
+    reason?: string;
+    status?: string;
+  } | void>;
   onMintRetried?: (updatedItem: WorkItem) => void;
 }
 
@@ -38,6 +45,7 @@ export function MintAttestationBanner({
   const [isRetrying, setIsRetrying] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const [retrySucceeded, setRetrySucceeded] = useState(false);
+  const [skippedReason, setSkippedReason] = useState<string | null>(null);
 
   const effectiveMeta = metadata ?? item.metadata ?? {};
   const rawMintStatus =
@@ -57,34 +65,43 @@ export function MintAttestationBanner({
     setIsRetrying(false);
     setLocalError(null);
     setRetrySucceeded(false);
+    setSkippedReason(null);
   }, [item.id]);
 
   useEffect(() => {
     if (MINT_FAILURE_STATUSES.has(rawMintStatus) || mintError) {
       setRetrySucceeded(false);
+      setSkippedReason(null);
     }
   }, [rawMintStatus, mintError]);
 
   const hasFailureOrPending = MINT_FAILURE_STATUSES.has(rawMintStatus) || Boolean(mintError);
-  if (!hasFailureOrPending && !retrySucceeded) {
+  if (!hasFailureOrPending && !retrySucceeded && !skippedReason) {
     return null;
   }
 
   const effectiveStatus = retrySucceeded
     ? 'attested'
+    : skippedReason
+    ? 'skipped'
     : rawMintStatus || (mintError ? 'failed' : 'pending');
   const badgeLabel = STATUS_BADGE_MAP[effectiveStatus] || 'MINT_FAILED';
   const isSuccessTone = effectiveStatus === 'attested';
+  const isSkippedTone = effectiveStatus === 'skipped';
   const isAmberTone = effectiveStatus === 'deferred' || effectiveStatus === 'pending';
 
   const containerTone = isSuccessTone
     ? 'bg-emerald-950/70 border-emerald-500/50 text-emerald-100'
+    : isSkippedTone
+    ? 'bg-slate-900/90 border-slate-600/70 text-slate-200'
     : isAmberTone
     ? 'bg-amber-950/70 border-amber-500/50 text-amber-100'
     : 'bg-rose-950/70 border-rose-500/50 text-rose-100';
 
   const badgeTone = isSuccessTone
     ? 'bg-emerald-900/90 border-emerald-500/50 text-emerald-200'
+    : isSkippedTone
+    ? 'bg-slate-800 border-slate-500/50 text-slate-200'
     : isAmberTone
     ? 'bg-amber-900/90 border-amber-500/50 text-amber-200'
     : 'bg-rose-900/90 border-rose-500/50 text-rose-200';
@@ -95,6 +112,7 @@ export function MintAttestationBanner({
     if (isRetrying || isReadOnly || !isCompleted) return;
     setIsRetrying(true);
     setLocalError(null);
+    setSkippedReason(null);
 
     try {
       if (onRetryMint) {
@@ -105,6 +123,11 @@ export function MintAttestationBanner({
         if (result && result.success === false) {
           setRetrySucceeded(false);
           setLocalError(result.error || 'Mint attestation retry failed.');
+        } else if (result && result.status === 'skipped') {
+          setRetrySucceeded(false);
+          setSkippedReason(
+            result.reason || 'Mint attestation skipped: work item is not eligible for minting.'
+          );
         } else {
           setRetrySucceeded(true);
         }
@@ -137,6 +160,15 @@ export function MintAttestationBanner({
         return;
       }
 
+      if (data?.status === 'skipped') {
+        setRetrySucceeded(false);
+        setSkippedReason(
+          (typeof data?.reason === 'string' && data.reason.trim()) ||
+            'Mint attestation skipped: work item is not eligible for minting.'
+        );
+        return;
+      }
+
       setRetrySucceeded(true);
     } catch (err: any) {
       setRetrySucceeded(false);
@@ -155,6 +187,8 @@ export function MintAttestationBanner({
     >
       {isSuccessTone ? (
         <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-400 mt-0.5" />
+      ) : isSkippedTone ? (
+        <Info className="w-4 h-4 shrink-0 text-slate-300 mt-0.5" />
       ) : (
         <AlertTriangle
           className={`w-4 h-4 shrink-0 mt-0.5 ${
@@ -175,11 +209,13 @@ export function MintAttestationBanner({
             <span className="font-semibold leading-snug">
               {isSuccessTone
                 ? 'Mint attestation confirmed via Bounty Engine.'
+                : isSkippedTone
+                ? 'Mint attestation skipped.'
                 : 'Bounty mint attestation requires attention.'}
             </span>
           </div>
 
-          {!isSuccessTone && !isReadOnly && isCompleted && (
+          {!isSuccessTone && !isSkippedTone && !isReadOnly && isCompleted && (
             <button
               type="button"
               onClick={handleRetryClick}
@@ -193,7 +229,13 @@ export function MintAttestationBanner({
           )}
         </div>
 
-        {!isSuccessTone && displayError && (
+        {isSkippedTone && skippedReason && (
+          <p data-testid="mint-attestation-skipped-reason" className="text-[11px] opacity-90 break-words">
+            {skippedReason}
+          </p>
+        )}
+
+        {!isSuccessTone && !isSkippedTone && displayError && (
           <p data-testid="mint-attestation-error" className="text-[11px] opacity-90 break-words">
             {displayError}
           </p>

@@ -405,10 +405,37 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   const [mutationWarningToast, setMutationWarningToast] = useState<MutationWarning[] | null>(null);
   const [isRetryingMint, setIsRetryingMint] = useState(false);
 
+  const updateMintWarningsForItem = useCallback(
+    (
+      prev: MutationWarning[] | null,
+      targetWorkItemId: string,
+      replacementWarnings: MutationWarning[]
+    ): MutationWarning[] | null => {
+      const remaining = (prev || []).filter(
+        (w) => w.details?.work_item_id !== targetWorkItemId
+      );
+      const next = [...remaining, ...replacementWarnings];
+      return next.length > 0 ? next : null;
+    },
+    []
+  );
+
   const handleMintRetried = useCallback((updatedItem: WorkItem) => {
     if (!updatedItem?.id) return;
-    setItems((prev) => prev.map((it) => (it.id === updatedItem.id ? { ...it, ...updatedItem } : it)));
-    setEditingItem((prev) => (prev && prev.id === updatedItem.id ? { ...prev, ...updatedItem } : prev));
+    // Update board/drawer items list without replacing editingItem so active modal drafts are preserved.
+    setItems((prev) =>
+      prev.map((it) => {
+        if (it.id !== updatedItem.id) return it;
+        const nextMeta: Record<string, any> = {
+          ...(it.metadata || {}),
+          ...(updatedItem.metadata || {}),
+        };
+        if (!updatedItem.metadata?.mint_error) {
+          delete nextMeta.mint_error;
+        }
+        return { ...it, ...updatedItem, metadata: nextMeta };
+      })
+    );
   }, []);
 
   const handleRetryMint = useCallback(
@@ -428,40 +455,51 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
           handleMintRetried(data.item as WorkItem);
         }
         if (res.ok && data?.success !== false) {
-          setMutationWarningToast(null);
-          setBulkToast('Mint attestation confirmed via Bounty Engine.');
+          setMutationWarningToast((prev) => updateMintWarningsForItem(prev, workItemId, []));
+          if (data?.status === 'skipped') {
+            setBulkToast(
+              (typeof data?.reason === 'string' && data.reason.trim()) ||
+                'Mint attestation skipped: work item is not eligible for minting.'
+            );
+          } else {
+            setBulkToast('Mint attestation confirmed via Bounty Engine.');
+          }
           setTimeout(() => setBulkToast(null), 3000);
         } else {
           const warnings = parseMutationWarnings(data);
-          if (warnings.length > 0) {
-            setMutationWarningToast(warnings);
-          } else {
-            setMutationWarningToast([
-              {
-                code: (data?.code as any) || 'MINT_FAILED',
-                message:
-                  (typeof data?.error === 'string' && data.error) ||
-                  `Mint retry failed (HTTP ${res.status})`,
-                mint_status: 'failed',
-                details: { work_item_id: workItemId },
-              },
-            ]);
-          }
+          const nextItemWarnings: MutationWarning[] =
+            warnings.length > 0
+              ? warnings
+              : [
+                  {
+                    code: (data?.code as any) || 'MINT_FAILED',
+                    message:
+                      (typeof data?.error === 'string' && data.error) ||
+                      `Mint retry failed (HTTP ${res.status})`,
+                    mint_status: 'failed',
+                    details: { work_item_id: workItemId },
+                  },
+                ];
+          setMutationWarningToast((prev) =>
+            updateMintWarningsForItem(prev, workItemId, nextItemWarnings)
+          );
         }
       } catch (err: any) {
-        setMutationWarningToast([
-          {
-            code: 'MINT_DEFERRED',
-            message: err?.message || 'Network error while retrying mint attestation.',
-            mint_status: 'deferred',
-            details: { work_item_id: workItemId },
-          },
-        ]);
+        setMutationWarningToast((prev) =>
+          updateMintWarningsForItem(prev, workItemId, [
+            {
+              code: 'MINT_DEFERRED',
+              message: err?.message || 'Network error while retrying mint attestation.',
+              mint_status: 'deferred',
+              details: { work_item_id: workItemId },
+            },
+          ])
+        );
       } finally {
         setIsRetryingMint(false);
       }
     },
-    [handleMintRetried, isRetryingMint, tenantSlug]
+    [handleMintRetried, isRetryingMint, tenantSlug, updateMintWarningsForItem]
   );
   const {
     mutationErrorToast,
