@@ -17,6 +17,7 @@ import { SprintDefinition, WorkItem } from '@/types/tracker';
 import {
   formatSprintDateRange,
   getSprintStatusBadge,
+  getEffectiveSprintStatus,
   compareSprints,
 } from '@/lib/sprint-utils';
 
@@ -94,8 +95,10 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
     setIsAdding(false);
     setEditingId(sprint.id);
     setFormName(sprint.name);
-    setFormStartDate(sprint.start_date || '');
-    setFormEndDate(sprint.end_date || '');
+    const start = sprint.start_date || (sprint.started_at ? String(sprint.started_at).slice(0, 10) : '');
+    const end = sprint.end_date || (sprint.ends_at ? String(sprint.ends_at).slice(0, 10) : '');
+    setFormStartDate(start);
+    setFormEndDate(end);
     setFormGoal(sprint.goal || '');
     setFormStatus(sprint.status);
   };
@@ -378,38 +381,44 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
               No sprints configured yet. Click "New Sprint" above to define your first iteration cycle.
             </div>
           ) : (
-            <div className="space-y-2.5 divide-y divide-slate-800/40">
+            <div className="space-y-2.5">
               {sortedLocalSprints.map((sprint) => {
-                const badge = getSprintStatusBadge(sprint.status);
-                const dateRangeStr = formatSprintDateRange(sprint.start_date, sprint.end_date);
+                const effectiveStatus = getEffectiveSprintStatus(sprint);
+                const badge = getSprintStatusBadge(effectiveStatus);
+                const dateRangeStr = formatSprintDateRange(
+                  sprint.start_date || sprint.started_at,
+                  sprint.end_date || sprint.ends_at
+                );
                 const assignedCount = items.filter((it) => it.metadata?.sprint === sprint.name).length;
 
                 return (
                   <div
                     key={sprint.id}
-                    className="pt-2.5 first:pt-0 flex flex-col md:flex-row md:items-center justify-between gap-3 p-3 rounded-xl bg-slate-950/40 border border-slate-800/80 hover:border-slate-700/80 transition-colors"
+                    className="flex flex-col md:flex-row md:items-center justify-between gap-3 p-3.5 rounded-xl bg-slate-950/40 border border-slate-800/80 hover:border-slate-700/80 transition-colors"
                   >
-                    <div className="space-y-1 min-w-0 flex-1">
-                      <div className="flex items-center space-x-2.5 flex-wrap">
-                        <span className="font-semibold text-sm text-white">{sprint.name}</span>
+                    <div className="space-y-1.5 min-w-0 flex-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="font-semibold text-sm text-white truncate max-w-full">
+                          {sprint.name}
+                        </span>
                         <span
-                          className={`text-[10px] px-2 py-0.5 rounded-full font-medium border ${badge.bg} ${badge.text} ${badge.border}`}
+                          className={`text-[10px] px-2 py-0.5 rounded-full font-medium border whitespace-nowrap shrink-0 ${badge.bg} ${badge.text} ${badge.border}`}
                         >
                           {badge.label}
                         </span>
                         {sprint.is_current && (
-                          <span className="text-[10px] px-2 py-0.5 rounded-full font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
+                          <span className="text-[10px] px-2 py-0.5 rounded-full font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 whitespace-nowrap shrink-0">
                             Current Focus
                           </span>
                         )}
-                        <span className="text-[10px] font-mono text-slate-400 px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800">
+                        <span className="text-[10px] font-mono text-slate-400 px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 whitespace-nowrap shrink-0">
                           {assignedCount} {assignedCount === 1 ? 'item' : 'items'}
                         </span>
                       </div>
 
                       {dateRangeStr && (
                         <div className="flex items-center space-x-1.5 text-xs text-slate-400">
-                          <Clock className="w-3 h-3 text-slate-500" />
+                          <Clock className="w-3 h-3 text-slate-500 shrink-0" />
                           <span>{dateRangeStr}</span>
                         </div>
                       )}
@@ -421,7 +430,7 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
                       )}
                     </div>
 
-                    <div className="flex items-center space-x-1.5 shrink-0 self-end md:self-center">
+                    <div className="flex items-center gap-1.5 shrink-0 self-end md:self-center whitespace-nowrap">
                       {sprint.status !== 'active' && (
                         <button
                           type="button"

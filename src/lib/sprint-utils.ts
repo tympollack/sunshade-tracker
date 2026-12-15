@@ -117,6 +117,20 @@ export const SPRINT_STATUS_WEIGHTS: Record<string, number> = {
 
 export const SPRINT_STATUS_SEQUENCE = ['completed', 'active', 'planned', 'unplanned'] as const;
 
+export function getEffectiveSprintStatus(
+  sprint?: Partial<SprintDefinition> | null
+): 'completed' | 'active' | 'planned' | 'unplanned' {
+  if (!sprint) return 'planned';
+  const normalized = String(sprint.status || '').toLowerCase().trim();
+  if (normalized === 'completed' || normalized === 'active' || normalized === 'planned' || normalized === 'unplanned') {
+    return normalized;
+  }
+  if (sprint.is_active || sprint.is_current) {
+    return 'active';
+  }
+  return 'planned';
+}
+
 export function getSprintStatusWeight(status?: string | null): number {
   if (!status) return 3; // Default to planned
   const normalized = String(status).toLowerCase().trim();
@@ -126,8 +140,8 @@ export function getSprintStatusWeight(status?: string | null): number {
 /**
  * Natural chronological comparison between two sprints.
  * 1. Primary sorting by canonical lifecycle status weight (Completed -> Active -> Planned -> Unplanned).
- * 2. Chronological order by start_date if both have dates.
- * 3. Sprints with start_date precede sprints without.
+ * 2. Chronological order by start_date / started_at (and end_date / ends_at as tiebreaker) if available.
+ * 3. Sprints with start dates precede sprints without.
  * 4. Fall back to natural alphanumeric comparison on sprint names.
  */
 export function compareSprints(
@@ -142,16 +156,20 @@ export function compareSprints(
   const defB = typeof b === 'object' ? b : sprintMap?.get(nameB);
 
   // 1. Primary sort by canonical lifecycle status weight
-  if (defA?.status || defB?.status) {
-    const weightA = getSprintStatusWeight(defA?.status);
-    const weightB = getSprintStatusWeight(defB?.status);
+  const hasStatusA = Boolean(defA?.status || defA?.is_active || defA?.is_current);
+  const hasStatusB = Boolean(defB?.status || defB?.is_active || defB?.is_current);
+  if (hasStatusA || hasStatusB) {
+    const weightA = getSprintStatusWeight(defA ? getEffectiveSprintStatus(defA) : undefined);
+    const weightB = getSprintStatusWeight(defB ? getEffectiveSprintStatus(defB) : undefined);
     if (weightA !== weightB) {
       return weightA - weightB;
     }
   }
 
-  const startA = defA?.start_date ? new Date(defA.start_date).getTime() : null;
-  const startB = defB?.start_date ? new Date(defB.start_date).getTime() : null;
+  const rawStartA = defA?.start_date || defA?.started_at;
+  const rawStartB = defB?.start_date || defB?.started_at;
+  const startA = rawStartA ? new Date(rawStartA).getTime() : null;
+  const startB = rawStartB ? new Date(rawStartB).getTime() : null;
 
   if (startA !== null && !isNaN(startA) && startB !== null && !isNaN(startB)) {
     if (startA !== startB) {
@@ -161,6 +179,17 @@ export function compareSprints(
     return -1;
   } else if (startB !== null && !isNaN(startB)) {
     return 1;
+  }
+
+  const rawEndA = defA?.end_date || defA?.ends_at;
+  const rawEndB = defB?.end_date || defB?.ends_at;
+  const endA = rawEndA ? new Date(rawEndA).getTime() : null;
+  const endB = rawEndB ? new Date(rawEndB).getTime() : null;
+
+  if (endA !== null && !isNaN(endA) && endB !== null && !isNaN(endB)) {
+    if (endA !== endB) {
+      return endA - endB;
+    }
   }
 
   // Natural alphanumeric comparison
@@ -177,11 +206,69 @@ export function sortSprintNames(
   const map = new Map<string, SprintDefinition>();
   if (sprints) {
     for (const s of sprints) {
-      map.set(s.name, s);
+      if (!s?.name) continue;
+      const existing = map.get(s.name);
+      if (!existing) {
+        map.set(s.name, s);
+      } else {
+        map.set(s.name, {
+          ...existing,
+          ...s,
+          start_date: s.start_date ?? existing.start_date,
+          end_date: s.end_date ?? existing.end_date,
+          started_at: s.started_at ?? existing.started_at,
+          ends_at: s.ends_at ?? existing.ends_at,
+          status: s.status || existing.status,
+          is_active: s.is_active ?? existing.is_active,
+          is_current: s.is_current ?? existing.is_current,
+        });
+      }
     }
   }
 
   return [...sprintNames].sort((a, b) => compareSprints(a, b, map));
+}
+
+/**
+ * Merges relational sprint definitions with project-settings sprint definitions
+ * (optionally scoped to a specific projectId) and sorts them chronologically.
+ */
+export function mergeAndSortSprintDefinitions(
+  settingsSprints: SprintDefinition[] = [],
+  relationalSprints: SprintDefinition[] = [],
+  projectId?: string | null
+): SprintDefinition[] {
+  const map = new Map<string, SprintDefinition>();
+
+  const addScoped = (s: SprintDefinition) => {
+    if (!s?.name) return;
+    if (projectId && s.project_id && s.project_id !== projectId) return;
+    const existing = map.get(s.name);
+    if (!existing) {
+      map.set(s.name, s);
+    } else {
+      map.set(s.name, {
+        ...existing,
+        ...s,
+        start_date: s.start_date ?? existing.start_date,
+        end_date: s.end_date ?? existing.end_date,
+        started_at: s.started_at ?? existing.started_at,
+        ends_at: s.ends_at ?? existing.ends_at,
+        status: s.status || existing.status,
+        is_active: s.is_active ?? existing.is_active,
+        is_current: s.is_current ?? existing.is_current,
+        metadata: {
+          ...(existing.metadata || {}),
+          ...(s.metadata || {}),
+        },
+      });
+    }
+  };
+
+  for (const s of settingsSprints) addScoped(s);
+  for (const s of relationalSprints) addScoped(s);
+
+  return Array.from(map.values()).sort((a, b) => compareSprints(a, b));
 }
 
 /**
@@ -233,43 +320,55 @@ export function formatSprintDateRange(
 }
 
 /**
- * Visual badge styling for sprint status ('active' | 'completed' | 'planned').
+ * Visual badge styling for sprint status ('active' | 'completed' | 'planned' | 'unplanned').
  */
 export function getSprintStatusBadge(status?: string | null): {
   label: string;
+  shortLabel: string;
   bg: string;
   text: string;
   border: string;
+  dotColor: string;
 } {
-  switch (status?.toLowerCase()) {
+  switch (status?.toLowerCase().trim()) {
     case 'active':
+    case 'active sprint':
       return {
         label: 'Active Sprint',
+        shortLabel: 'Active',
         bg: 'bg-emerald-500/20',
         text: 'text-emerald-300',
         border: 'border-emerald-500/30',
+        dotColor: 'bg-emerald-400',
       };
     case 'completed':
+    case 'completed sprint':
       return {
         label: 'Completed Sprint',
+        shortLabel: 'Completed',
         bg: 'bg-purple-500/20',
         text: 'text-purple-300',
         border: 'border-purple-500/30',
+        dotColor: 'bg-purple-400',
       };
     case 'unplanned':
       return {
         label: 'Unplanned',
+        shortLabel: 'Unplanned',
         bg: 'bg-slate-500/20',
         text: 'text-slate-300',
         border: 'border-slate-500/30',
+        dotColor: 'bg-slate-400',
       };
     case 'planned':
     default:
       return {
         label: 'Planned',
+        shortLabel: 'Planned',
         bg: 'bg-blue-500/20',
         text: 'text-blue-300',
         border: 'border-blue-500/30',
+        dotColor: 'bg-blue-400',
       };
   }
 }

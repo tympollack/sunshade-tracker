@@ -9,7 +9,8 @@ import {
   Plus,
   X,
 } from 'lucide-react';
-import { WorkItem, ProjectSettings, StatusDefinition, CustomFieldDefinition, normalizeCustomFields } from '@/types/tracker';
+import { WorkItem, ProjectSettings, StatusDefinition, CustomFieldDefinition, SprintDefinition, normalizeCustomFields } from '@/types/tracker';
+import { mergeAndSortSprintDefinitions } from '@/lib/sprint-utils';
 import { GitHubBadge } from '@/components/GitHubBadge';
 import { isGitHubMetadataKey } from '@/lib/github-metadata';
 import { normalizeAssignee } from '@/lib/assignee-utils';
@@ -71,6 +72,7 @@ export interface ItemDetailsTabProps {
   modalCommitHash?: string | null;
   modalRepo?: string | null;
   modalOwner?: string | null;
+  availableSprintDefs?: SprintDefinition[];
 }
 
 export function ItemDetailsTab({
@@ -126,6 +128,7 @@ export function ItemDetailsTab({
   modalCommitHash,
   modalRepo,
   modalOwner,
+  availableSprintDefs = [],
 }: ItemDetailsTabProps) {
   const [removedKeys, setRemovedKeys] = useState<Set<string>>(new Set());
 
@@ -362,28 +365,37 @@ export function ItemDetailsTab({
         </div>
 
         {/* Sprint */}
-        <div className="space-y-1.5">
-          <label className="text-xs font-medium text-slate-400 uppercase tracking-wider">
-            Sprint
-          </label>
-          <select
-            value={metadata.sprint || ''}
-            onChange={(e) => onUpdateMetaField('sprint', e.target.value)}
-            data-testid="item-sprint-select"
-            className="w-full px-3.5 py-2 text-xs bg-slate-950 border border-slate-800 rounded-xl text-white focus:outline-none focus:border-emerald-500 font-mono"
-          >
-            <option value="">No Sprint (Backlog / Unplanned)</option>
-            {(effectiveProjectSettings.sprint_settings?.sprints || []).map((s) => (
-              <option key={s.id || s.name} value={s.name}>
-                {s.name} ({s.status})
-              </option>
-            ))}
-            {metadata.sprint &&
-              !(effectiveProjectSettings.sprint_settings?.sprints || []).some((s) => s.name === metadata.sprint) && (
-                <option value={metadata.sprint}>{metadata.sprint} (Custom / Inactive)</option>
-              )}
-          </select>
-        </div>
+        {(() => {
+          const targetProjectId = selectedProjectId || item?.project_id || null;
+          const mergedSprints = mergeAndSortSprintDefinitions(
+            effectiveProjectSettings.sprint_settings?.sprints || [],
+            availableSprintDefs,
+            targetProjectId
+          );
+          return (
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-slate-400 uppercase tracking-wider">
+                Sprint
+              </label>
+              <select
+                value={metadata.sprint || ''}
+                onChange={(e) => onUpdateMetaField('sprint', e.target.value)}
+                data-testid="item-sprint-select"
+                className="w-full px-3.5 py-2 text-xs bg-slate-950 border border-slate-800 rounded-xl text-white focus:outline-none focus:border-emerald-500 font-mono"
+              >
+                <option value="">No Sprint (Backlog / Unplanned)</option>
+                {mergedSprints.map((s) => (
+                  <option key={s.id || s.name} value={s.name}>
+                    {s.name} ({s.status})
+                  </option>
+                ))}
+                {metadata.sprint && !mergedSprints.some((s) => s.name === metadata.sprint) && (
+                  <option value={metadata.sprint}>{metadata.sprint} (Custom / Inactive)</option>
+                )}
+              </select>
+            </div>
+          );
+        })()}
 
         {/* External Ref ID */}
         <div className="space-y-1.5">

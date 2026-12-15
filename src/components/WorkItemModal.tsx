@@ -296,6 +296,7 @@ export function WorkItemModal(props: WorkItemModalProps) {
               modalCommitHash={commitHash}
               modalRepo={repo}
               modalOwner={owner}
+              availableSprintDefs={availableSprintDefs}
             />
           )}
         </div>

@@ -3,7 +3,7 @@
 import { useState, useEffect, useMemo, useCallback } from 'react';
 import { WorkItem, SprintDefinition, ProjectSettings } from '@/types/tracker';
 import { buildTree, WorkItemNode } from '@/lib/tree';
-import { sortSprintNames, getItemWorkMetric } from '@/lib/sprint-utils';
+import { sortSprintNames, getItemWorkMetric, getEffectiveSprintStatus, getSprintStatusBadge } from '@/lib/sprint-utils';
 
 export type PivotMode = 'sprint' | 'project';
 
@@ -43,6 +43,15 @@ interface UsePivotTreeOptions {
   onPivotModeChange?: (mode: PivotMode) => void;
   activeScope?: TreeFilterScope;
   onActiveScopeChange?: (scope: TreeFilterScope) => void;
+}
+
+function resolveSprintBadgeInfo(sprintDef?: SprintDefinition): { status?: string; badge?: string } {
+  if (!sprintDef) return {};
+  const effectiveStatus = getEffectiveSprintStatus(sprintDef);
+  return {
+    status: effectiveStatus,
+    badge: getSprintStatusBadge(effectiveStatus).shortLabel,
+  };
 }
 
 function convertItemNodeToPivotNode(
@@ -186,7 +195,8 @@ export function usePivotTree({
       .filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
     const sprintNamesFromDefinitions = sprints.map((s) => s.name);
     const allDistinctSprints = sortSprintNames(
-      Array.from(new Set([...sprintNamesFromDefinitions, ...sprintNamesFromItems]))
+      Array.from(new Set([...sprintNamesFromDefinitions, ...sprintNamesFromItems])),
+      sprints
     );
 
     // Unassigned items (no sprint)
@@ -229,14 +239,7 @@ export function usePivotTree({
 
           // Resolve sprint badge / status
           const sprintDef = sprints.find((s) => s.name === sprintName);
-          let badge: string | undefined;
-          if (sprintDef?.is_active || sprintDef?.status === 'active') {
-            badge = 'Active';
-          } else if (sprintDef?.status === 'completed') {
-            badge = 'Completed';
-          } else if (sprintDef?.status === 'planned') {
-            badge = 'Planned';
-          }
+          const { status: sprintStatus, badge } = resolveSprintBadgeInfo(sprintDef);
 
           if (isSpecificProjectScoped && scopedProj) {
             // When already scoped to a specific project, omit redundant project folder in Cadence mode
@@ -262,6 +265,7 @@ export function usePivotTree({
               children: childItemNodes,
               childCount: pItems.length,
               rollupPoints: totalPoints,
+              status: sprintStatus,
               badge,
               depth: 0,
             };
@@ -316,6 +320,7 @@ export function usePivotTree({
             children: projectNodes,
             childCount: totalSprintItems,
             rollupPoints: totalSprintPoints,
+            status: sprintStatus,
             badge,
             depth: 0,
           };
@@ -353,14 +358,7 @@ export function usePivotTree({
             const sChildCount = sItems.length;
 
             const sprintDef = sprints.find((s) => s.name === sName);
-            let badge: string | undefined;
-            if (sprintDef?.is_active || sprintDef?.status === 'active') {
-              badge = 'Active';
-            } else if (sprintDef?.status === 'completed') {
-              badge = 'Completed';
-            } else if (sprintDef?.status === 'planned') {
-              badge = 'Planned';
-            }
+            const { status: sprintStatus, badge } = resolveSprintBadgeInfo(sprintDef);
 
             return {
               id: `${scopedProj.id}:sprint:${sName}`,
@@ -372,6 +370,7 @@ export function usePivotTree({
               children: childItemNodes,
               childCount: sChildCount,
               rollupPoints: sTotalPoints,
+              status: sprintStatus,
               badge,
               depth: 0,
             };
@@ -408,14 +407,7 @@ export function usePivotTree({
             const sChildCount = sItems.length;
 
             const sprintDef = sprints.find((s) => s.name === sName);
-            let badge: string | undefined;
-            if (sprintDef?.is_active || sprintDef?.status === 'active') {
-              badge = 'Active';
-            } else if (sprintDef?.status === 'completed') {
-              badge = 'Completed';
-            } else if (sprintDef?.status === 'planned') {
-              badge = 'Planned';
-            }
+            const { status: sprintStatus, badge } = resolveSprintBadgeInfo(sprintDef);
 
             return {
               id: `${projId}:sprint:${sName}`,
@@ -427,6 +419,7 @@ export function usePivotTree({
               children: childItemNodes,
               childCount: sChildCount,
               rollupPoints: sTotalPoints,
+              status: sprintStatus,
               badge,
               depth: 1,
             };

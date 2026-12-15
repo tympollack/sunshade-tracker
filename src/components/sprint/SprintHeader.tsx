@@ -16,6 +16,7 @@ import {
   calculateSprintLeafPoints,
   calculateSprintMacroPoints,
   getSprintStatusBadge,
+  getEffectiveSprintStatus,
   formatSprintDateRange,
   getCompletedStatusSet,
   isItemCompleted,
@@ -136,7 +137,10 @@ export const SprintHeader: React.FC<SprintHeaderProps> = ({
       ? 100
       : 0;
 
-  const badge = getSprintStatusBadge(sprintDef?.status);
+  const effectiveStatus = sprintDef ? getEffectiveSprintStatus(sprintDef) : 'planned';
+  const badge = getSprintStatusBadge(effectiveStatus);
+  const startDate = sprintDef?.start_date || sprintDef?.started_at;
+  const endDate = sprintDef?.end_date || sprintDef?.ends_at;
 
   // Derive points display string
   const unitSuffix = metricConfig.unit_label || 'pts';
@@ -153,7 +157,7 @@ export const SprintHeader: React.FC<SprintHeaderProps> = ({
         isProgressPopoverOpen ? '!z-30' : 'z-10'
       } ${className}`}
     >
-      <div className="flex items-center space-x-3 min-w-0">
+      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 min-w-0 flex-1">
         {onToggleCollapse && (
           <button
             type="button"
@@ -181,29 +185,29 @@ export const SprintHeader: React.FC<SprintHeaderProps> = ({
           />
         )}
 
-        <h4 className="font-semibold text-sm text-slate-200 tracking-wide truncate max-w-xs sm:max-w-md">
+        <h4 className="font-semibold text-sm text-slate-200 tracking-wide truncate max-w-xs sm:max-w-md min-w-0">
           {sprintName}
         </h4>
 
         {/* Status Badge */}
         <span
-          className={`text-[10px] px-2 py-0.5 rounded-full font-medium border capitalize ${badge.bg} ${badge.text} ${badge.border} shrink-0`}
+          className={`text-[10px] px-2 py-0.5 rounded-full font-medium border whitespace-nowrap ${badge.bg} ${badge.text} ${badge.border} shrink-0`}
         >
           {badge.label}
         </span>
 
         {/* Date Range Badge */}
-        {sprintDef && (sprintDef.start_date || sprintDef.end_date) && (
-          <span className="text-xs text-slate-400 flex items-center space-x-1 font-mono shrink-0 hidden sm:inline-flex">
-            <Clock className="w-3 h-3 text-slate-500" />
-            <span>{formatSprintDateRange(sprintDef.start_date, sprintDef.end_date)}</span>
+        {(startDate || endDate) && (
+          <span className="text-xs text-slate-400 flex items-center space-x-1 font-mono whitespace-nowrap shrink-0 hidden sm:inline-flex">
+            <Clock className="w-3 h-3 text-slate-500 shrink-0" />
+            <span>{formatSprintDateRange(startDate, endDate)}</span>
           </span>
         )}
 
         {/* Item count & points badge */}
         <span
           data-testid="header-metrics"
-          className="text-xs px-2.5 py-0.5 rounded-full bg-slate-900 border border-slate-800 text-slate-300 font-mono font-medium shrink-0 flex items-center space-x-1"
+          className="text-xs px-2.5 py-0.5 rounded-full bg-slate-900 border border-slate-800 text-slate-300 font-mono font-medium whitespace-nowrap shrink-0 flex items-center space-x-1"
         >
           <span>
             {items.length} {items.length === 1 ? 'item' : 'items'}

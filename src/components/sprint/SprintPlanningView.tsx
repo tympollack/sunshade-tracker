@@ -1,9 +1,10 @@
 'use client';
 
 import React from 'react';
-import { WorkItem, ProjectSettings, SprintDefinition } from '@/types/tracker';
+import { WorkItem, ProjectSettings } from '@/types/tracker';
 import { SprintHeader } from '@/components/sprint/SprintHeader';
 import { PointModeSwitcher } from '@/components/PointModeSwitcher';
+import { sortSprintNames } from '@/lib/sprint-utils';
 
 export interface SprintPlanningViewProps {
   items: WorkItem[];
@@ -41,10 +42,12 @@ export const SprintPlanningView: React.FC<SprintPlanningViewProps> = ({
   const [activeSprintPopover, setActiveSprintPopover] = React.useState<string | null>(null);
   const sprintDefs = projectSettings?.sprint_settings?.sprints || [];
 
-  const effectiveSprints =
+  const effectiveSprints = sortSprintNames(
     availableSprints.length > 0
       ? availableSprints
-      : sprintDefs.map((s) => s.name);
+      : sprintDefs.map((s) => s.name),
+    sprintDefs
+  );
 
   return (
     <div data-testid="sprint-planning-view" className={`space-y-6 ${className}`}>

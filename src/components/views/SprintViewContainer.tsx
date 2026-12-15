@@ -37,6 +37,7 @@ import { SchemaDeviation } from '@/lib/schema-deviation';
 import {
   formatSprintDateRange,
   getSprintStatusBadge,
+  getEffectiveSprintStatus,
   isItemImmutableDueToCompletedSprint,
   calculateSprintLeafPoints,
   calculateSprintMacroPoints,
@@ -709,11 +710,11 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
                   activeSprintPopover === sprintName ? '!z-30' : 'z-20'
                 } ${isCollapsed ? 'relative rounded-xl border-b-0' : 'sticky top-0 rounded-t-xl'}`}
               >
-                <div className="flex items-center space-x-3 flex-wrap gap-y-2">
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-2 min-w-0 flex-1">
                   <button
                     type="button"
                     onClick={() => handleToggleSprintCollapse(sprintName)}
-                    className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800/50 transition-colors cursor-pointer"
+                    className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800/50 transition-colors cursor-pointer shrink-0"
                     data-testid={`collapse-toggle-${sprintName}`}
                     aria-label={isCollapsed ? `Expand ${sprintName}` : `Collapse ${sprintName}`}
                   >
@@ -728,7 +729,7 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
                     <button
                       type="button"
                       onClick={() => handleSelectAllInPool(sprintItems)}
-                      className="p-1 text-slate-500 hover:text-white transition-colors cursor-pointer"
+                      className="p-1 text-slate-500 hover:text-white transition-colors cursor-pointer shrink-0"
                       title={allSprintSelected ? 'Deselect all in sprint' : 'Select all in sprint'}
                       aria-label={
                         allSprintSelected
@@ -749,42 +750,42 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
                     </button>
                   )}
 
-                  <span
-                    className={`w-2.5 h-2.5 rounded-full ${
-                      sprintDef?.status === 'completed'
-                        ? 'bg-purple-400'
-                        : sprintDef?.status === 'active' || isCurrent
-                        ? 'bg-emerald-400'
-                        : 'bg-slate-500'
-                    }`}
-                  />
-
-                  <h4 className="text-base font-semibold text-white">
-                    <span>{sprintName}</span>
-                  </h4>
-
                   {(() => {
-                    const canonicalStatus = sprintDef?.status || (isCurrent ? 'active' : 'planned');
+                    const canonicalStatus = sprintDef
+                      ? getEffectiveSprintStatus(sprintDef)
+                      : isCurrent
+                      ? 'active'
+                      : 'planned';
                     const badge = getSprintStatusBadge(canonicalStatus);
+                    const startDate = sprintDef?.start_date || sprintDef?.started_at;
+                    const endDate = sprintDef?.end_date || sprintDef?.ends_at;
                     return (
-                      <span
-                        data-testid={`sprint-status-badge-${sprintName}`}
-                        className={`text-[10px] px-2 py-0.5 rounded-full font-medium border capitalize ${badge.bg} ${badge.text} ${badge.border}`}
-                      >
-                        {canonicalStatus}
-                      </span>
+                      <>
+                        <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${badge.dotColor}`} />
+
+                        <h4 className="text-base font-semibold text-white truncate min-w-0 max-w-full">
+                          <span>{sprintName}</span>
+                        </h4>
+
+                        <span
+                          data-testid={`sprint-status-badge-${sprintName}`}
+                          className={`text-[10px] px-2 py-0.5 rounded-full font-medium border whitespace-nowrap shrink-0 ${badge.bg} ${badge.text} ${badge.border}`}
+                        >
+                          {badge.label}
+                        </span>
+
+                        {(startDate || endDate) && (
+                          <span className="text-xs text-slate-400 flex items-center space-x-1 font-mono whitespace-nowrap shrink-0">
+                            <Clock className="w-3 h-3 text-slate-500 shrink-0" />
+                            <span>{formatSprintDateRange(startDate, endDate)}</span>
+                          </span>
+                        )}
+                      </>
                     );
                   })()}
 
-                  {sprintDef && (sprintDef.start_date || sprintDef.end_date) && (
-                    <span className="text-xs text-slate-400 flex items-center space-x-1 font-mono">
-                      <Clock className="w-3 h-3 text-slate-500" />
-                      <span>{formatSprintDateRange(sprintDef.start_date, sprintDef.end_date)}</span>
-                    </span>
-                  )}
-
                   <span
-                    className="text-xs px-2.5 py-0.5 rounded-full bg-slate-900 border border-slate-800 text-slate-300 font-mono font-medium flex items-center space-x-1"
+                    className="text-xs px-2.5 py-0.5 rounded-full bg-slate-900 border border-slate-800 text-slate-300 font-mono font-medium flex items-center space-x-1 whitespace-nowrap shrink-0"
                     data-testid={`sprint-points-${sprintName}`}
                   >
                     <span>
@@ -799,7 +800,7 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
                   </span>
                 </div>
 
-                <div className="flex items-center">
+                <div className="flex items-center shrink-0">
                   {(() => {
                     const segs = isUsingFrozenSummary
                       ? [
@@ -1004,11 +1005,11 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
                   isBacklogCollapsed ? 'rounded-xl border-b-0' : 'sticky top-0 z-20 rounded-t-xl'
                 }`}
               >
-                <div className="flex items-center space-x-3">
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-2 min-w-0 flex-1">
                   <button
                     type="button"
                     onClick={() => toggleSprintCollapse('__backlog__')}
-                    className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800/50 transition-colors cursor-pointer"
+                    className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800/50 transition-colors cursor-pointer shrink-0"
                     data-testid="collapse-toggle-backlog"
                     aria-label={isBacklogCollapsed ? 'Expand Backlog' : 'Collapse Backlog'}
                   >
@@ -1023,7 +1024,7 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
                     <button
                       type="button"
                       onClick={() => handleSelectAllInPool(backlogItems)}
-                      className="p-1 text-slate-500 hover:text-white transition-colors cursor-pointer"
+                      className="p-1 text-slate-500 hover:text-white transition-colors cursor-pointer shrink-0"
                       title={allBacklogSelected ? 'Deselect all in backlog' : 'Select all in backlog'}
                       aria-label={allBacklogSelected ? 'Deselect all in backlog' : 'Select all in backlog'}
                       data-testid="select-all-backlog"
@@ -1040,12 +1041,12 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
                     </button>
                   )}
 
-                  <span className="w-2.5 h-2.5 rounded-full bg-slate-500" />
-                  <h4 className="text-base font-semibold text-white">
+                  <span className="w-2.5 h-2.5 rounded-full bg-slate-500 shrink-0" />
+                  <h4 className="text-base font-semibold text-white truncate min-w-0">
                     Unplanned Backlog
                   </h4>
                   <span
-                    className="text-xs px-2.5 py-0.5 rounded-full bg-slate-900 border border-slate-800 text-slate-300 font-mono font-medium"
+                    className="text-xs px-2.5 py-0.5 rounded-full bg-slate-900 border border-slate-800 text-slate-300 font-mono font-medium whitespace-nowrap shrink-0"
                     data-testid="backlog-points"
                   >
                     {backlogItems.length} {backlogItems.length === 1 ? 'item' : 'items'}
