@@ -1510,10 +1510,27 @@ export async function PATCH(req: NextRequest) {
         }
       );
 
-      // If caller passed direct sprint_id that cannot be resolved to any sprint and is not null
+      // If caller passed direct sprint_id (or changed metadata.sprint_id UUID) that cannot be resolved to any sprint in target project/workspace
       if (body.sprint_id !== undefined && body.sprint_id !== null && !resolvedMetadata?.sprint) {
         return NextResponse.json(
           { error: `Sprint '${body.sprint_id}' not found in project or workspace` },
+          { status: 404 }
+        );
+      }
+      const explicitTargetSprintUuid =
+        isUuid(body.sprint_id)
+          ? body.sprint_id
+          : isUuid(effectiveMetadataInput?.sprint_id) &&
+              effectiveMetadataInput.sprint_id !== existingItem.metadata?.sprint_id &&
+              effectiveMetadataInput.sprint_id !== existingItem.sprint_id
+          ? effectiveMetadataInput.sprint_id
+          : null;
+      if (
+        explicitTargetSprintUuid &&
+        !availableSprints.some((s: any) => s && s.id === explicitTargetSprintUuid)
+      ) {
+        return NextResponse.json(
+          { error: `Sprint '${explicitTargetSprintUuid}' not found in project or workspace` },
           { status: 404 }
         );
       }

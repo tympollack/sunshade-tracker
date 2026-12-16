@@ -7,6 +7,8 @@ import {
   CreateSprintInput,
   UpdateSprintInput,
   RelationalSprintRecord,
+  PortfolioSprintCandidate,
+  InheritSprintInput,
 } from '@/lib/services/sprintRelationalService';
 
 async function resolveUserTenant(tenantSlug: string, requireWriteRole: boolean = false) {
@@ -137,5 +139,54 @@ export async function deleteSprintAction(
     return { success: true };
   } catch (err: any) {
     return { success: false, error: err.message || 'Failed to delete sprint' };
+  }
+}
+
+export async function listPortfolioSprintsAction(
+  tenantSlug: string,
+  excludeProjectId?: string | null
+): Promise<{ success: boolean; data?: PortfolioSprintCandidate[]; error?: string }> {
+  try {
+    const { tenantId, error: authErr } = await resolveUserTenant(tenantSlug, false);
+    if (authErr || !tenantId) {
+      return { success: false, error: authErr || 'Unauthorized' };
+    }
+
+    const { data, error } = await SprintRelationalService.listPortfolioSprints(tenantId, {
+      excludeProjectId: excludeProjectId || undefined,
+    });
+    if (error) {
+      return { success: false, error };
+    }
+
+    return { success: true, data: data || [] };
+  } catch (err: any) {
+    return { success: false, error: err.message || 'Failed to list portfolio sprints' };
+  }
+}
+
+export async function inheritPortfolioSprintsAction(
+  tenantSlug: string,
+  projectId: string,
+  sprints: InheritSprintInput[]
+): Promise<{ success: boolean; data?: RelationalSprintRecord[]; error?: string }> {
+  try {
+    const { tenantId, error: authErr } = await resolveUserTenant(tenantSlug, true);
+    if (authErr || !tenantId) {
+      return { success: false, error: authErr || 'Unauthorized' };
+    }
+
+    const { data, error } = await SprintRelationalService.inheritSprintsToProject(
+      tenantId,
+      projectId,
+      sprints
+    );
+    if (error) {
+      return { success: false, error };
+    }
+
+    return { success: true, data: data || [] };
+  } catch (err: any) {
+    return { success: false, error: err.message || 'Failed to inherit portfolio sprints' };
   }
 }

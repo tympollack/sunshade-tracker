@@ -171,8 +171,11 @@ export interface MetricRules {
   [key: string]: any;
 }
 
+export type SprintCadencePreset = '1_week' | '2_weeks' | 'month' | 'quarter' | 'custom';
+
 export interface SprintSettings {
   default_sprint?: string;
+  default_sprint_cadence?: SprintCadencePreset;
   sprints?: SprintDefinition[];
   metric_rules?: MetricRules;
   metrics?: MetricRules;
@@ -465,6 +468,7 @@ export interface ProjectSettings {
   process_efficiency_factor?: number | null;
   row_columns?: RowColumnConfig[];
   wip_limit?: number;
+  default_sprint_cadence?: SprintCadencePreset;
   sprint_settings?: SprintSettings;
   sprint_metrics?: MetricRules;
   metric_rules?: MetricRules;

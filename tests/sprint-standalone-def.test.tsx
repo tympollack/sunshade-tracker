@@ -75,7 +75,10 @@ describe('ManageSprintsModal Component (TASK-TRK-SPRINT-STANDALONE-DEF)', () => 
     fireEvent.click(screen.getByRole('button', { name: /New Sprint/i }));
     expect(screen.getByText('Create New Sprint')).toBeDefined();
 
-    // Attempting to save empty form yields error
+    // Clear pre-filled sequential name suggestion and attempt to save empty form
+    fireEvent.change(screen.getByTestId('sprint-form-name-input'), {
+      target: { value: '' },
+    });
     fireEvent.click(screen.getByRole('button', { name: /Add Sprint/i }));
     expect(screen.getByText(/Sprint name is required/i)).toBeDefined();
 
