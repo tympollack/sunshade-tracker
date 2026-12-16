@@ -112,6 +112,10 @@ export const ProjectSettingsSchema = z
       .optional(),
     row_columns: z.array(RowColumnConfigSchema).nullable().optional(),
     wip_limit: z.number().int().min(1).nullable().optional(),
+    default_sprint_cadence: z
+      .enum(['1_week', '2_weeks', 'month', 'quarter', 'custom'])
+      .nullable()
+      .optional(),
     sprint_settings: z.record(z.any()).nullable().optional(),
     sprint_metrics: z.record(z.any()).nullable().optional(),
     metric_rules: z.record(z.any()).nullable().optional(),

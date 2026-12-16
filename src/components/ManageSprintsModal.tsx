@@ -14,8 +14,20 @@ import {
   Save,
   Eye,
   EyeOff,
+  Download,
+  Loader2,
 } from 'lucide-react';
-import { SprintDefinition, WorkItem } from '@/types/tracker';
+import { SprintCadencePreset, SprintDefinition, WorkItem } from '@/types/tracker';
+import {
+  SPRINT_CADENCE_OPTIONS,
+  calculateSprintEndDate,
+  getDefaultSprintStartDate,
+  suggestNextSprintName,
+} from '@/lib/utils/sprintDateUtils';
+import type {
+  PortfolioSprintCandidate,
+  InheritSprintInput,
+} from '@/lib/services/sprintRelationalService';
 import {
   formatSprintDateRange,
   getSprintStatusBadge,
@@ -33,6 +45,13 @@ interface ManageSprintsModalProps {
   items?: WorkItem[];
   hideCompletedSprints?: boolean;
   onToggleHideCompletedSprints?: () => void;
+  tenantSlug?: string;
+  projectId?: string | null;
+  isAllProjects?: boolean;
+  portfolioSprints?: PortfolioSprintCandidate[];
+  onSprintsInherited?: (inherited: SprintDefinition[]) => Promise<void> | void;
+  defaultSprintCadence?: SprintCadencePreset | null;
+  destinationSprintNames?: string[];
 }
 
 export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
@@ -43,15 +62,34 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
   items = [],
   hideCompletedSprints: controlledHideCompleted,
   onToggleHideCompletedSprints,
+  tenantSlug,
+  projectId,
+  isAllProjects = false,
+  portfolioSprints: externalPortfolioSprints,
+  onSprintsInherited,
+  defaultSprintCadence = null,
+  destinationSprintNames,
 }) => {
   const [localSprints, setLocalSprints] = useState<SprintDefinition[]>([]);
   const [isAdding, setIsAdding] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [inheritNotice, setInheritNotice] = useState<string | null>(null);
+  const [isImportOpen, setIsImportOpen] = useState(false);
+  const [isLoadingPortfolio, setIsLoadingPortfolio] = useState(false);
+  const [isInheriting, setIsInheriting] = useState(false);
+  const [portfolioCandidates, setPortfolioCandidates] = useState<PortfolioSprintCandidate[]>([]);
+  const [selectedImportNames, setSelectedImportNames] = useState<Set<string>>(() => new Set());
   const [internalHideCompleted, setInternalHideCompleted] = useState(true);
   const [sessionKeepVisibleIds, setSessionKeepVisibleIds] = useState<Set<string>>(() => new Set());
+  const [sessionAddedNames, setSessionAddedNames] = useState<Set<string>>(() => new Set());
+  const [sessionRemovedNames, setSessionRemovedNames] = useState<Set<string>>(() => new Set());
   const wasOpenRef = useRef(false);
+  const prevProjectIdRef = useRef<string | null | undefined>(projectId);
+  const justCommittedRef = useRef(false);
+  const lastSyncedSprintsRef = useRef<SprintDefinition[]>(sprints);
+  const canInheritFromPortfolio = !isAllProjects && Boolean(projectId || externalPortfolioSprints);
   const effectiveHideCompleted = controlledHideCompleted ?? internalHideCompleted;
   const handleToggleHideCompleted = () => {
     if (onToggleHideCompletedSprints) {
@@ -65,26 +103,89 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
   const [formName, setFormName] = useState('');
   const [formStartDate, setFormStartDate] = useState('');
   const [formEndDate, setFormEndDate] = useState('');
+  const [formCadence, setFormCadence] = useState<SprintCadencePreset>(
+    defaultSprintCadence || '2_weeks'
+  );
   const [formGoal, setFormGoal] = useState('');
   const [formStatus, setFormStatus] = useState<'completed' | 'active' | 'planned' | 'unplanned'>('planned');
 
   useEffect(() => {
     const justOpened = isOpen && !wasOpenRef.current;
-    wasOpenRef.current = isOpen;
+    const projectChanged = isOpen && prevProjectIdRef.current !== projectId;
+    const sprintsChanged = sprints !== lastSyncedSprintsRef.current;
+    const shouldSyncAfterCommit = isOpen && justCommittedRef.current && sprintsChanged;
 
-    if (isOpen) {
+    wasOpenRef.current = isOpen;
+    prevProjectIdRef.current = projectId;
+
+    if (!isOpen) {
+      justCommittedRef.current = false;
+      return;
+    }
+
+    if (justOpened || projectChanged || shouldSyncAfterCommit) {
+      lastSyncedSprintsRef.current = sprints;
+      justCommittedRef.current = false;
       setLocalSprints([...sprints]);
       setIsAdding(false);
       setEditingId(null);
       setError(null);
-      if (justOpened) {
+      if (justOpened || projectChanged) {
         setSessionKeepVisibleIds(new Set());
+        setSessionAddedNames(new Set());
+        setSessionRemovedNames(new Set());
+        setIsImportOpen(false);
+        setSelectedImportNames(new Set());
+        setInheritNotice(null);
         if (controlledHideCompleted === undefined) {
           setInternalHideCompleted(true);
         }
       }
     }
-  }, [isOpen, sprints]);
+    // Intentionally omit controlledHideCompleted from deps so toggling visibility does not reset unsaved edits.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, sprints, projectId]);
+
+  useEffect(() => {
+    if (!isOpen || !canInheritFromPortfolio) return;
+    if (externalPortfolioSprints) {
+      setPortfolioCandidates(externalPortfolioSprints);
+      return;
+    }
+    if (!tenantSlug || !projectId) return;
+
+    let cancelled = false;
+    setIsLoadingPortfolio(true);
+    const params = new URLSearchParams({
+      scope: 'portfolio',
+      exclude_project_id: projectId,
+    });
+    fetch(`/api/v1/sprints?${params.toString()}`, {
+      method: 'GET',
+      headers: { 'x-tenant-slug': tenantSlug },
+      credentials: 'include',
+    })
+      .then(async (res) => {
+        if (!res.ok) return null;
+        return res.json();
+      })
+      .then((payload) => {
+        if (cancelled || !payload) return;
+        if (Array.isArray(payload.sprints)) {
+          setPortfolioCandidates(payload.sprints);
+        }
+      })
+      .catch(() => {
+        // Non-fatal fallback
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoadingPortfolio(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, canInheritFromPortfolio, externalPortfolioSprints, tenantSlug, projectId]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -108,6 +209,7 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
     setFormName('');
     setFormStartDate('');
     setFormEndDate('');
+    setFormCadence(defaultSprintCadence || '2_weeks');
     setFormGoal('');
     setFormStatus('planned');
     setIsAdding(false);
@@ -115,7 +217,20 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
   };
 
   const handleStartAdd = () => {
-    resetForm();
+    const initialCadence: SprintCadencePreset = defaultSprintCadence || '2_weeks';
+    const defaultStart = getDefaultSprintStartDate(localSprints, initialCadence);
+    const defaultEnd =
+      initialCadence === 'custom' ? '' : calculateSprintEndDate(defaultStart, initialCadence);
+    const suggestedName = suggestNextSprintName(localSprints, defaultStart);
+
+    setError(null);
+    setEditingId(null);
+    setFormCadence(initialCadence);
+    setFormStartDate(defaultStart);
+    setFormEndDate(defaultEnd);
+    setFormName(suggestedName);
+    setFormGoal('');
+    setFormStatus('planned');
     setIsAdding(true);
   };
 
@@ -126,8 +241,39 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
     const { startDate, endDate } = getSprintDateRangeValues(sprint);
     setFormStartDate(startDate ? String(startDate).slice(0, 10) : '');
     setFormEndDate(endDate ? String(endDate).slice(0, 10) : '');
+    setFormCadence('custom');
     setFormGoal(sprint.goal || '');
     setFormStatus(sprint.status);
+  };
+
+  const handleSelectCadencePreset = (preset: SprintCadencePreset) => {
+    setFormCadence(preset);
+    if (preset === 'custom') return;
+
+    const effectiveStart =
+      formStartDate || getDefaultSprintStartDate(localSprints, preset);
+    if (!formStartDate) {
+      setFormStartDate(effectiveStart);
+    }
+    const nextEnd = calculateSprintEndDate(effectiveStart, preset);
+    if (nextEnd) {
+      setFormEndDate(nextEnd);
+    }
+  };
+
+  const handleFormStartDateChange = (nextStart: string) => {
+    setFormStartDate(nextStart);
+    if (formCadence !== 'custom' && nextStart) {
+      const nextEnd = calculateSprintEndDate(nextStart, formCadence);
+      if (nextEnd) {
+        setFormEndDate(nextEnd);
+      }
+    }
+  };
+
+  const handleFormEndDateChange = (nextEnd: string) => {
+    setFormEndDate(nextEnd);
+    setFormCadence('custom');
   };
 
   const handleSaveSprintForm = () => {
@@ -143,8 +289,11 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
     }
 
     setError(null);
+    justCommittedRef.current = false;
 
     if (editingId) {
+      const previousSprint = localSprints.find((s) => s.id === editingId);
+      const oldName = previousSprint?.name?.trim();
       setLocalSprints((prev) =>
         prev.map((s) => {
           if (s.id === editingId) {
@@ -166,6 +315,15 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
           return s;
         })
       );
+      if (oldName && oldName !== trimmedName) {
+        setSessionRemovedNames((prev) => new Set(prev).add(oldName));
+        setSessionAddedNames((prev) => {
+          const next = new Set(prev);
+          next.delete(oldName);
+          next.add(trimmedName);
+          return next;
+        });
+      }
     } else {
       const newSprint: SprintDefinition = {
         id: crypto.randomUUID ? crypto.randomUUID() : `sprint_${Date.now()}`,
@@ -183,12 +341,20 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
         const next = formStatus === 'active' ? prev.map((s) => ({ ...s, is_current: false })) : [...prev];
         return [...next, newSprint];
       });
+      setSessionAddedNames((prev) => new Set(prev).add(trimmedName));
+      setSessionRemovedNames((prev) => {
+        if (!prev.has(trimmedName)) return prev;
+        const next = new Set(prev);
+        next.delete(trimmedName);
+        return next;
+      });
     }
 
     resetForm();
   };
 
   const handleSetActive = (sprintId: string) => {
+    justCommittedRef.current = false;
     setLocalSprints((prev) =>
       prev.map((s) => ({
         ...s,
@@ -199,6 +365,7 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
   };
 
   const handleSetCompleted = (sprintId: string) => {
+    justCommittedRef.current = false;
     setSessionKeepVisibleIds((prev) => new Set(prev).add(sprintId));
     setLocalSprints((prev) =>
       prev.map((s) => (s.id === sprintId ? { ...s, status: 'completed', is_current: false } : s))
@@ -221,16 +388,169 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
       return;
     }
 
+    justCommittedRef.current = false;
+    const removedName = target.name.trim();
+    if (removedName) {
+      setSessionRemovedNames((prev) => new Set(prev).add(removedName));
+      setSessionAddedNames((prev) => {
+        if (!prev.has(removedName)) return prev;
+        const next = new Set(prev);
+        next.delete(removedName);
+        return next;
+      });
+    }
     setLocalSprints((prev) => prev.filter((s) => s.id !== sprintId));
+  };
+
+  const effectiveDestinationNames = (() => {
+    if (destinationSprintNames !== undefined) {
+      const next = new Set(
+        destinationSprintNames.map((n) => (typeof n === 'string' ? n.trim() : '')).filter(Boolean)
+      );
+      for (const removed of sessionRemovedNames) next.delete(removed);
+      for (const added of sessionAddedNames) next.add(added);
+      return next;
+    }
+    return new Set(localSprints.map((s) => s.name.trim()).filter(Boolean));
+  })();
+  const availablePortfolioSprints = portfolioCandidates.filter(
+    (ps) => ps?.name && !effectiveDestinationNames.has(ps.name.trim())
+  );
+
+  const handleToggleImportSelect = (sprintName: string) => {
+    setSelectedImportNames((prev) => {
+      const next = new Set(prev);
+      if (next.has(sprintName)) {
+        next.delete(sprintName);
+      } else {
+        next.add(sprintName);
+      }
+      return next;
+    });
+  };
+
+  const handleInheritSprints = async (candidates: PortfolioSprintCandidate[]) => {
+    if (candidates.length === 0 || isInheriting) return;
+    setIsInheriting(true);
+    setError(null);
+    setInheritNotice(null);
+
+    try {
+      const inputs: InheritSprintInput[] = candidates.map((c) => ({
+        name: c.name,
+        start_date: c.start_date || null,
+        end_date: c.end_date || null,
+        started_at: c.start_date || null,
+        ends_at: c.end_date || null,
+        status: c.status || 'planned',
+        goal: c.goal || null,
+      }));
+
+      justCommittedRef.current = false;
+      let inheritedDefs: SprintDefinition[];
+      if (tenantSlug && projectId) {
+        const resp = await fetch('/api/v1/sprints/inherit', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-tenant-slug': tenantSlug,
+          },
+          credentials: 'include',
+          body: JSON.stringify({
+            project_id: projectId,
+            sprints: inputs,
+          }),
+        });
+        const payload = await resp.json().catch(() => ({}));
+        if (!resp.ok || !Array.isArray(payload?.sprints)) {
+          throw new Error(payload?.error || 'Failed to inherit portfolio sprints');
+        }
+        inheritedDefs = payload.sprints.map((rec: any) => ({
+          id: rec.id,
+          project_id: rec.project_id,
+          name: rec.name,
+          start_date: rec.started_at ? String(rec.started_at).slice(0, 10) : null,
+          end_date: rec.ends_at ? String(rec.ends_at).slice(0, 10) : null,
+          started_at: rec.started_at ? String(rec.started_at).slice(0, 10) : null,
+          ends_at: rec.ends_at ? String(rec.ends_at).slice(0, 10) : null,
+          goal: rec.goal || null,
+          status: rec.status,
+          is_current: rec.status === 'active',
+          is_active: rec.is_active,
+        }));
+      } else {
+        inheritedDefs = candidates.map((c) => ({
+          id: crypto.randomUUID ? crypto.randomUUID() : `sprint_${Date.now()}_${c.name}`,
+          project_id: projectId || undefined,
+          name: c.name,
+          start_date: c.start_date || null,
+          end_date: c.end_date || null,
+          started_at: c.start_date || null,
+          ends_at: c.end_date || null,
+          goal: c.goal || null,
+          status: c.status || 'planned',
+          is_current: c.status === 'active',
+          is_active: c.status === 'active',
+        }));
+      }
+
+      // Idempotently merge inherited sprints into localSprints on (project_id, name)
+      setLocalSprints((prev) => {
+        const next = [...prev];
+        for (const def of inheritedDefs) {
+          const existingIdx = next.findIndex(
+            (s) => s.id === def.id || s.name.trim() === def.name.trim()
+          );
+          if (existingIdx >= 0) {
+            next[existingIdx] = { ...next[existingIdx], ...def };
+          } else {
+            next.push(def);
+          }
+        }
+        return next;
+      });
+
+      setSessionAddedNames((prev) => {
+        const next = new Set(prev);
+        for (const def of inheritedDefs) {
+          if (def.name?.trim()) next.add(def.name.trim());
+        }
+        return next;
+      });
+      setSessionRemovedNames((prev) => {
+        const next = new Set(prev);
+        for (const def of inheritedDefs) {
+          if (def.name?.trim()) next.delete(def.name.trim());
+        }
+        return next;
+      });
+
+      setSelectedImportNames((prev) => {
+        const next = new Set(prev);
+        for (const c of candidates) next.delete(c.name);
+        return next;
+      });
+
+      setInheritNotice(
+        `Inherited ${inheritedDefs.length} sprint${inheritedDefs.length === 1 ? '' : 's'} into project.`
+      );
+      await onSprintsInherited?.(inheritedDefs);
+    } catch (err: any) {
+      setError(err?.message || 'Failed to inherit portfolio sprints');
+    } finally {
+      setIsInheriting(false);
+    }
   };
 
   const handleCommitAll = async () => {
     setIsSaving(true);
     setError(null);
+    justCommittedRef.current = true;
     try {
       await onSaveSprints(localSprints);
       onClose();
     } catch (err: any) {
+      justCommittedRef.current = false;
       setError(err.message || 'Failed to save sprints to project settings');
     } finally {
       setIsSaving(false);
@@ -303,6 +623,27 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
             </div>
           )}
 
+          {inheritNotice && (
+            <div
+              role="status"
+              data-testid="inherit-sprint-success-notice"
+              className="p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs flex items-center justify-between gap-2"
+            >
+              <div className="flex items-center space-x-2">
+                <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-400" />
+                <span>{inheritNotice}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setInheritNotice(null)}
+                className="text-emerald-400 hover:text-white p-0.5"
+                aria-label="Dismiss notice"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {/* Add / Edit Form */}
           {(isAdding || editingId) && (
             <div className="p-4 rounded-xl bg-slate-950/80 border border-slate-700/80 space-y-4">
@@ -349,12 +690,44 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
                   </select>
                 </div>
 
+                <div className="space-y-1 md:col-span-2">
+                  <span className="block text-[11px] font-medium text-slate-300">
+                    Duration Cadence
+                  </span>
+                  <div
+                    role="group"
+                    aria-label="Sprint duration cadence presets"
+                    data-testid="sprint-cadence-presets"
+                    className="flex flex-wrap items-center gap-1.5"
+                  >
+                    {SPRINT_CADENCE_OPTIONS.map((opt) => {
+                      const isSelected = formCadence === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          aria-pressed={isSelected}
+                          onClick={() => handleSelectCadencePreset(opt.value)}
+                          data-testid={`sprint-cadence-preset-${opt.value}`}
+                          className={`min-h-[32px] px-2.5 py-1 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+                            isSelected
+                              ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
+                              : 'bg-slate-900 border-slate-700 text-slate-300 hover:text-white hover:border-slate-600'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
                 <div className="space-y-1">
                   <label className="text-[11px] font-medium text-slate-300">Start Date</label>
                   <input
                     type="date"
                     value={formStartDate}
-                    onChange={(e) => setFormStartDate(e.target.value)}
+                    onChange={(e) => handleFormStartDateChange(e.target.value)}
                     data-testid="sprint-form-start-date-input"
                     className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
                   />
@@ -365,7 +738,7 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
                   <input
                     type="date"
                     value={formEndDate}
-                    onChange={(e) => setFormEndDate(e.target.value)}
+                    onChange={(e) => handleFormEndDateChange(e.target.value)}
                     data-testid="sprint-form-end-date-input"
                     className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
                   />
@@ -439,17 +812,173 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
               )}
             </div>
             {!isAdding && !editingId && (
-              <button
-                type="button"
-                onClick={handleStartAdd}
-                data-testid="create-new-sprint-btn"
-                className="px-3 py-1.5 rounded-lg text-xs font-medium text-emerald-400 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 transition-colors flex items-center space-x-1.5"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>New Sprint</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                {canInheritFromPortfolio && (
+                  <button
+                    type="button"
+                    onClick={() => setIsImportOpen((prev) => !prev)}
+                    data-testid="import-portfolio-sprints-btn"
+                    className={`min-h-[32px] px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors flex items-center space-x-1.5 ${
+                      isImportOpen
+                        ? 'text-sky-300 bg-sky-500/20 border-sky-500/40'
+                        : 'text-sky-400 bg-sky-500/10 hover:bg-sky-500/20 border-sky-500/30'
+                    }`}
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>
+                      Import from Portfolio Sprints
+                      {availablePortfolioSprints.length > 0 ? ` (${availablePortfolioSprints.length})` : ''}
+                    </span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleStartAdd}
+                  data-testid="create-new-sprint-btn"
+                  className="min-h-[32px] px-3 py-1.5 rounded-lg text-xs font-medium text-emerald-400 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 transition-colors flex items-center space-x-1.5"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>New Sprint</span>
+                </button>
+              </div>
             )}
           </div>
+
+          {/* Import from Portfolio Sprints Panel */}
+          {canInheritFromPortfolio && isImportOpen && !isAdding && !editingId && (
+            <div
+              data-testid="portfolio-sprint-inheritance-panel"
+              className="p-4 rounded-xl bg-slate-950/80 border border-sky-500/30 space-y-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h4 className="text-xs font-semibold uppercase tracking-wider text-sky-300">
+                    Import from Portfolio Sprints
+                  </h4>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    Instantiate non-completed workspace sprints into this project in one click.
+                  </p>
+                </div>
+                {availablePortfolioSprints.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (selectedImportNames.size === availablePortfolioSprints.length) {
+                          setSelectedImportNames(new Set());
+                        } else {
+                          setSelectedImportNames(new Set(availablePortfolioSprints.map((s) => s.name)));
+                        }
+                      }}
+                      className="min-h-[32px] px-2.5 py-1 rounded-lg text-[11px] font-medium text-slate-300 hover:text-white bg-slate-900 border border-slate-700 transition-colors"
+                    >
+                      {selectedImportNames.size === availablePortfolioSprints.length
+                        ? 'Deselect All'
+                        : 'Select All'}
+                    </button>
+                    {selectedImportNames.size > 0 && (
+                      <button
+                        type="button"
+                        disabled={isInheriting}
+                        onClick={() =>
+                          handleInheritSprints(
+                            availablePortfolioSprints.filter((s) => selectedImportNames.has(s.name))
+                          )
+                        }
+                        data-testid="inherit-selected-sprints-btn"
+                        className="min-h-[32px] px-3 py-1 rounded-lg text-xs font-medium text-white bg-sky-600 hover:bg-sky-500 transition-colors flex items-center space-x-1.5 disabled:opacity-50"
+                      >
+                        {isInheriting ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Download className="w-3.5 h-3.5" />
+                        )}
+                        <span>Inherit Selected ({selectedImportNames.size})</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {isLoadingPortfolio ? (
+                <div className="py-4 text-xs text-slate-400 flex items-center justify-center gap-2">
+                  <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
+                  <span>Loading workspace sprints...</span>
+                </div>
+              ) : availablePortfolioSprints.length === 0 ? (
+                <div className="py-4 text-center text-xs text-slate-500 italic border border-dashed border-slate-800 rounded-lg">
+                  All active and planned portfolio sprints already exist in this project.
+                </div>
+              ) : (
+                <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                  {availablePortfolioSprints.map((ps) => {
+                    const badge = getSprintStatusBadge(ps.status);
+                    const dateRange = formatSprintDateRange(ps.start_date, ps.end_date);
+                    const isChecked = selectedImportNames.has(ps.name);
+
+                    return (
+                      <div
+                        key={ps.name}
+                        className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 p-3 rounded-lg bg-slate-900/70 border border-slate-800 hover:border-slate-700 transition-colors"
+                      >
+                        <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={() => handleToggleImportSelect(ps.name)}
+                            aria-label={`Select portfolio sprint ${ps.name}`}
+                            className="mt-1 h-4 w-4 rounded border-slate-600 bg-slate-950 text-sky-500 focus:ring-sky-500 cursor-pointer shrink-0"
+                          />
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="text-xs font-semibold text-white truncate">
+                                {ps.name}
+                              </span>
+                              <span
+                                className={`text-[10px] px-1.5 py-0.5 rounded-full font-medium border ${badge.bg} ${badge.text} ${badge.border}`}
+                              >
+                                {badge.shortLabel}
+                              </span>
+                              <span className="text-[10px] font-mono text-slate-400 px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800">
+                                {ps.is_workspace_template
+                                  ? 'Workspace'
+                                  : ps.source_projects.slice(0, 2).join(', ') +
+                                    (ps.source_projects.length > 2
+                                      ? ` +${ps.source_projects.length - 2}`
+                                      : '')}
+                              </span>
+                            </div>
+                            {dateRange && (
+                              <div className="text-[11px] text-slate-400 flex items-center gap-1">
+                                <Clock className="w-3 h-3 text-slate-500 shrink-0" />
+                                <span>{dateRange}</span>
+                              </div>
+                            )}
+                            {ps.goal && (
+                              <p className="text-[11px] text-slate-400 italic line-clamp-1">
+                                "{ps.goal}"
+                              </p>
+                            )}
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          disabled={isInheriting}
+                          onClick={() => handleInheritSprints([ps])}
+                          data-testid={`inherit-portfolio-sprint-${ps.name}`}
+                          className="min-h-[32px] px-2.5 py-1 rounded-lg text-xs font-medium text-sky-300 bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/30 transition-colors flex items-center space-x-1 shrink-0 self-end sm:self-center disabled:opacity-50"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>Inherit</span>
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Sprints List */}
           {sortedLocalSprints.length === 0 ? (

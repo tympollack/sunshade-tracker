@@ -1217,6 +1217,290 @@ export async function handleBulkUpdateItems(
     }
   }
 
+  // Checks whether a sprint name is defined in another project (or relational sprints table)
+  // within this tenant, so cross-project moves fail explicitly when a target project lacks the sprint.
+  const tenantOtherSprintNamesCache = new Map<string, boolean>();
+  async function isSprintDefinedInOtherTenantProject(
+    sprintName: string,
+    targetProjectId: string,
+    batchProjectIds: string[]
+  ): Promise<boolean> {
+    const cacheKey = `${targetProjectId}::${sprintName}`;
+    if (tenantOtherSprintNamesCache.has(cacheKey)) {
+      return tenantOtherSprintNamesCache.get(cacheKey)!;
+    }
+
+    // 1. Check all other projects represented in this bulk batch via existing cached helpers
+    for (const otherProjId of batchProjectIds) {
+      if (!otherProjId || otherProjId === targetProjectId) continue;
+      const otherSettings = await getProjectSettings(otherProjId);
+      const otherDbSprints = await getProjectSprints(otherProjId);
+      const otherDefs = [
+        ...otherDbSprints,
+        ...(otherSettings?.sprint_settings?.sprints || []),
+      ];
+      if (otherDefs.some((s: any) => s && (s.name === sprintName || s.id === sprintName))) {
+        tenantOtherSprintNamesCache.set(cacheKey, true);
+        return true;
+      }
+    }
+
+    // 2. Check relational sprints table across tenant
+    try {
+      const sprintsTable: any = supabaseAdmin.from('sprints');
+      if (typeof sprintsTable?.select === 'function') {
+        let q: any = sprintsTable.select('id, name, project_id');
+        if (typeof q?.eq === 'function') {
+          q = q.eq('tenant_id', tenantId);
+          if (typeof q?.eq === 'function') {
+            q = q.eq('name', sprintName);
+          }
+          const res = await q;
+          if (
+            Array.isArray(res?.data) &&
+            res.data.some((s: any) => s && s.name === sprintName && s.project_id && s.project_id !== targetProjectId)
+          ) {
+            tenantOtherSprintNamesCache.set(cacheKey, true);
+            return true;
+          }
+        }
+      }
+    } catch {
+      // Safe fallback for minimal test doubles
+    }
+
+    // 3. Check other non-deleted projects in tenant settings
+    try {
+      const projectsTable: any = supabaseAdmin.from('projects');
+      if (typeof projectsTable?.select === 'function') {
+        let pq: any = projectsTable.select('id, settings').eq('tenant_id', tenantId);
+        if (typeof pq?.is === 'function') {
+          pq = pq.is('deleted_at', null);
+        }
+        const res = await pq;
+        if (Array.isArray(res?.data)) {
+          const foundInOther = res.data.some((p: any) => {
+            if (!p || p.id === targetProjectId) return false;
+            const list = p.settings?.sprint_settings?.sprints;
+            return Array.isArray(list) && list.some((s: any) => s && (s.name === sprintName || s.id === sprintName));
+          });
+          if (foundInOther) {
+            tenantOtherSprintNamesCache.set(cacheKey, true);
+            return true;
+          }
+        }
+      }
+    } catch {
+      // Safe fallback for minimal test doubles
+    }
+
+    tenantOtherSprintNamesCache.set(cacheKey, false);
+    return false;
+  }
+
+  /**
+   * Validates and reconciles sprint assignment fields for an item in a bulk update batch,
+   * rejecting explicit foreign/missing UUIDs and cross-project moves where the target sprint
+   * does not exist in the item's project.
+   */
+  async function applyAndValidateSprintFields(params: {
+    existingItem: any;
+    projectSettings: ProjectSettings;
+    explicitSprintIdInput: string | null | undefined;
+    effectiveMetadataInput: Record<string, any>;
+    patchFields: Record<string, any>;
+    isGovernanceBypassed: boolean;
+    batchProjectIds: string[];
+  }): Promise<{ ok: true } | { ok: false; failure: any }> {
+    const {
+      existingItem,
+      projectSettings,
+      explicitSprintIdInput,
+      effectiveMetadataInput,
+      patchFields,
+      isGovernanceBypassed,
+      batchProjectIds,
+    } = params;
+
+    const projectSprints = await getProjectSprints(existingItem.project_id);
+    const sprints = [
+      ...projectSprints,
+      ...(projectSettings?.sprint_settings?.sprints || []),
+    ];
+
+    const explicitMetaSprintId = Object.prototype.hasOwnProperty.call(effectiveMetadataInput, 'sprint_id')
+      ? effectiveMetadataInput.sprint_id
+      : undefined;
+    const isMetaSprintIdChanged =
+      explicitMetaSprintId !== undefined &&
+      explicitMetaSprintId !== existingItem.metadata?.sprint_id &&
+      explicitMetaSprintId !== existingItem.sprint_id;
+
+    const explicitUuidCandidates = [
+      explicitSprintIdInput,
+      isMetaSprintIdChanged ? explicitMetaSprintId : undefined,
+    ].filter((val): val is string => isUuid(val));
+
+    for (const candidateUuid of explicitUuidCandidates) {
+      const matchedByUuid = sprints.find((s: any) => s && s.id === candidateUuid);
+      if (!matchedByUuid) {
+        return {
+          ok: false,
+          failure: {
+            success: false,
+            updated_count: 0,
+            items: [],
+            code: 'SPRINT_NOT_FOUND',
+            overridable: false,
+            details: { project_id: existingItem.project_id, sprint_id: candidateUuid },
+            error: `Target sprint '${candidateUuid}' not found in project '${existingItem.project_id}' or workspace.`,
+            status: 404,
+          },
+        };
+      }
+    }
+
+    const mergedMetadata = reconcileSprintMetadata(
+      existingItem.metadata,
+      effectiveMetadataInput,
+      projectSettings,
+      {
+        governanceBypass: isGovernanceBypassed,
+        availableSprints: projectSprints,
+      }
+    );
+
+    const requestedSprintName =
+      typeof effectiveMetadataInput.sprint === 'string'
+        ? effectiveMetadataInput.sprint.trim()
+        : '';
+    const isTargetingNamedSprint =
+      Boolean(requestedSprintName) && requestedSprintName !== '__none__';
+
+    const targetSprintName = mergedMetadata.sprint || mergedMetadata.sprint_id;
+    const targetSprintDef = targetSprintName
+      ? sprints.find(
+          (s: any) => s.name === targetSprintName || s.id === targetSprintName
+        )
+      : null;
+
+    if (isTargetingNamedSprint && !targetSprintDef) {
+      const definedElsewhere = await isSprintDefinedInOtherTenantProject(
+        requestedSprintName,
+        existingItem.project_id,
+        batchProjectIds
+      );
+      if (definedElsewhere) {
+        return {
+          ok: false,
+          failure: {
+            success: false,
+            updated_count: 0,
+            items: [],
+            code: 'SPRINT_NOT_FOUND_IN_PROJECT',
+            overridable: false,
+            details: { project_id: existingItem.project_id, sprint: requestedSprintName },
+            error: `Cannot move item "${existingItem.title || existingItem.id}" to "${requestedSprintName}": target sprint does not exist in project '${existingItem.project_id}'.`,
+            status: 422,
+          },
+        };
+      }
+    }
+
+    const { isIntake, activeSprint } = isMovingIntoActiveSprint(
+      existingItem.metadata,
+      mergedMetadata,
+      sprints
+    );
+
+    const isTargetSprintActive = targetSprintDef
+      ? Boolean(targetSprintDef.status === 'active' || targetSprintDef.is_active || targetSprintDef.is_current)
+      : false;
+
+    // Only mark added_mid_sprint when genuinely entering an active sprint
+    if (isIntake && activeSprint) {
+      if (isGovernanceBypassed) {
+        mergedMetadata.governance_bypass = true;
+        mergedMetadata.added_mid_sprint = true;
+      }
+    } else if (!mergedMetadata.sprint || mergedMetadata.sprint === '__none__' || !isTargetSprintActive) {
+      // Cleared, moved to backlog, or moved to a non-active (planned/completed) sprint: purge intake marker
+      delete mergedMetadata.added_mid_sprint;
+      if (!isGovernanceBypassed) {
+        delete mergedMetadata.governance_bypass;
+      }
+    } else if (!isGovernanceBypassed) {
+      delete mergedMetadata.governance_bypass;
+    }
+
+    patchFields.metadata = mergedMetadata;
+
+    // Synchronize relational sprint_id if present in metadata or moved to backlog
+    if (mergedMetadata.sprint_id !== undefined) {
+      patchFields.sprint_id = isUuid(mergedMetadata.sprint_id) ? mergedMetadata.sprint_id : null;
+    } else if (explicitSprintIdInput !== undefined) {
+      patchFields.sprint_id = isUuid(explicitSprintIdInput) ? explicitSprintIdInput : null;
+    } else if ('sprint' in effectiveMetadataInput || 'sprint_id' in effectiveMetadataInput) {
+      patchFields.sprint_id = null;
+    }
+
+    // Active sprint estimate immutability guard: check items already in an active sprint
+    const itemSprint = existingItem.metadata?.sprint || existingItem.metadata?.sprint_id;
+    if (itemSprint && !isGovernanceBypassed) {
+      const activeSprintDef = sprints.find(
+        (s: any) =>
+          (s.id === itemSprint || s.name === itemSprint) &&
+          (s.status === 'active' || s.is_active || s.is_current)
+      );
+      if (activeSprintDef) {
+        try {
+          validateEstimateImmutability(
+            existingItem,
+            mergedMetadata,
+            activeSprintDef,
+            projectSettings?.sprint_metrics || projectSettings?.metric_rules
+          );
+        } catch (err: any) {
+          return {
+            ok: false,
+            failure: {
+              success: false,
+              updated_count: 0,
+              items: [],
+              error: err.message || `Estimates are locked while sprint "${activeSprintDef.name}" is active.`,
+              status: err.status || 409,
+            },
+          };
+        }
+      }
+    }
+
+    // Active sprint immutability guard
+    if (isIntake && activeSprint && !isGovernanceBypassed) {
+      const hasPoints =
+        (existingItem.metadata?.story_points !== undefined && existingItem.metadata?.story_points !== null && Number(existingItem.metadata.story_points) > 0) ||
+        (existingItem.metadata?.points !== undefined && existingItem.metadata?.points !== null && Number(existingItem.metadata.points) > 0) ||
+        (mergedMetadata?.story_points !== undefined && mergedMetadata?.story_points !== null && Number(mergedMetadata.story_points) > 0);
+      const isAddedMidSprint = Boolean(
+        mergedMetadata?.added_mid_sprint || existingItem.metadata?.added_mid_sprint
+      );
+      if (hasPoints && !isAddedMidSprint) {
+        return {
+          ok: false,
+          failure: {
+            success: false,
+            updated_count: 0,
+            items: [],
+            error: `Cannot assign item "${existingItem.title || existingItem.id}" with estimated points to active sprint "${activeSprint.name}". Active sprint scope is locked.`,
+            status: 409,
+          },
+        };
+      }
+    }
+
+    return { ok: true };
+  }
+
   // Modality A: Uniform update on `ids` with `updates` object
   if (Array.isArray(payload.ids) && payload.ids.length > 0 && payload.updates && typeof payload.updates === 'object') {
     const { ids, updates } = payload;
@@ -1282,6 +1566,9 @@ export async function handleBulkUpdateItems(
 
     const now = new Date().toISOString();
     const plannedUpdates: Array<{ id: string; fields: Record<string, any> }> = [];
+    const batchProjectIds: string[] = Array.from(
+      new Set<string>(existingItems.map((e: any) => e.project_id).filter(Boolean))
+    );
 
     // Pre-validate all items before any writes are made
     for (const item of existingItems) {
@@ -1446,101 +1733,17 @@ export async function handleBulkUpdateItems(
           };
         }
 
-        const projectSprints = await getProjectSprints(item.project_id);
-        const mergedMetadata = reconcileSprintMetadata(item.metadata, effectiveMetadataInput, projectSettings, {
-          governanceBypass: isGovernanceBypassed,
-          availableSprints: projectSprints,
+        const sprintRes = await applyAndValidateSprintFields({
+          existingItem: item,
+          projectSettings,
+          explicitSprintIdInput: updates.sprint_id,
+          effectiveMetadataInput,
+          patchFields: itemUpdate,
+          isGovernanceBypassed,
+          batchProjectIds,
         });
-
-        const sprints = [
-          ...projectSprints,
-          ...(projectSettings?.sprint_settings?.sprints || []),
-        ];
-        const { isIntake, activeSprint } = isMovingIntoActiveSprint(item.metadata, mergedMetadata, sprints);
-
-        const targetSprintName = mergedMetadata.sprint || mergedMetadata.sprint_id;
-        const targetSprintDef = targetSprintName
-          ? sprints.find((s: any) =>
-              s.name === targetSprintName || s.id === targetSprintName
-            )
-          : null;
-        const isTargetSprintActive = targetSprintDef
-          ? Boolean(targetSprintDef.status === 'active' || targetSprintDef.is_active || targetSprintDef.is_current)
-          : false;
-
-        // Only mark added_mid_sprint when genuinely entering an active sprint
-        if (isIntake && activeSprint) {
-          if (isGovernanceBypassed) {
-            mergedMetadata.governance_bypass = true;
-            mergedMetadata.added_mid_sprint = true;
-          }
-        } else if (!mergedMetadata.sprint || mergedMetadata.sprint === '__none__' || !isTargetSprintActive) {
-          // Cleared, moved to backlog, or moved to a non-active (planned/completed) sprint: purge intake marker
-          delete mergedMetadata.added_mid_sprint;
-          if (!isGovernanceBypassed) {
-            delete mergedMetadata.governance_bypass;
-          }
-        } else if (!isGovernanceBypassed) {
-          delete mergedMetadata.governance_bypass;
-        }
-
-        itemUpdate.metadata = mergedMetadata;
-
-        // Synchronize relational sprint_id if present in metadata or moved to backlog
-        if (mergedMetadata.sprint_id !== undefined) {
-          itemUpdate.sprint_id = isUuid(mergedMetadata.sprint_id) ? mergedMetadata.sprint_id : null;
-        } else if (updates.sprint_id !== undefined) {
-          itemUpdate.sprint_id = isUuid(updates.sprint_id) ? updates.sprint_id : null;
-        } else if ('sprint' in effectiveMetadataInput || 'sprint_id' in effectiveMetadataInput) {
-          itemUpdate.sprint_id = null;
-        }
-
-        // Active sprint estimate immutability guard: check items already in an active sprint
-        const itemSprint = item.metadata?.sprint || item.metadata?.sprint_id;
-        if (itemSprint && !isGovernanceBypassed) {
-          const activeSprintDef = sprints.find(
-            (s: any) =>
-              (s.id === itemSprint || s.name === itemSprint) &&
-              (s.status === 'active' || s.is_active || s.is_current)
-          );
-          if (activeSprintDef) {
-            try {
-              validateEstimateImmutability(
-                item,
-                mergedMetadata,
-                activeSprintDef,
-                projectSettings?.sprint_metrics || projectSettings?.metric_rules
-              );
-            } catch (err: any) {
-              return {
-                success: false,
-                updated_count: 0,
-                items: [],
-                error: err.message || `Estimates are locked while sprint "${activeSprintDef.name}" is active.`,
-                status: err.status || 409,
-              };
-            }
-          }
-        }
-
-        // Active sprint immutability guard
-        if (isIntake && activeSprint && !isGovernanceBypassed) {
-          const hasPoints =
-            (item.metadata?.story_points !== undefined && item.metadata?.story_points !== null && Number(item.metadata.story_points) > 0) ||
-            (item.metadata?.points !== undefined && item.metadata?.points !== null && Number(item.metadata.points) > 0) ||
-            (mergedMetadata?.story_points !== undefined && mergedMetadata?.story_points !== null && Number(mergedMetadata.story_points) > 0);
-          const isAddedMidSprint = Boolean(
-            mergedMetadata?.added_mid_sprint || item.metadata?.added_mid_sprint
-          );
-          if (hasPoints && !isAddedMidSprint) {
-            return {
-              success: false,
-              updated_count: 0,
-              items: [],
-              error: `Cannot assign item "${item.title || item.id}" with estimated points to active sprint "${activeSprint.name}". Active sprint scope is locked.`,
-              status: 409,
-            };
-          }
+        if (!sprintRes.ok) {
+          return sprintRes.failure;
         }
       }
 
@@ -1920,6 +2123,9 @@ export async function handleBulkUpdateItems(
 
     const now = new Date().toISOString();
     const plannedUpdates: Array<{ id: string; fields: Record<string, any> }> = [];
+    const batchProjectIds: string[] = Array.from(
+      new Set<string>((existingBatch || []).map((e: any) => e.project_id).filter(Boolean))
+    );
 
     // Pre-validate all items before any writes are made against planned final state
     for (const it of itemList) {
@@ -2074,101 +2280,17 @@ export async function handleBulkUpdateItems(
           };
         }
 
-        const projectSprints = await getProjectSprints(existing.project_id);
-        const mergedMetadata = reconcileSprintMetadata(existing.metadata, effectiveMetadataInput, projectSettings, {
-          governanceBypass: isGovernanceBypassed,
-          availableSprints: projectSprints,
+        const sprintRes = await applyAndValidateSprintFields({
+          existingItem: existing,
+          projectSettings,
+          explicitSprintIdInput: it.sprint_id,
+          effectiveMetadataInput,
+          patchFields,
+          isGovernanceBypassed,
+          batchProjectIds,
         });
-
-        const sprints = [
-          ...projectSprints,
-          ...(projectSettings?.sprint_settings?.sprints || []),
-        ];
-        const { isIntake, activeSprint } = isMovingIntoActiveSprint(existing.metadata, mergedMetadata, sprints);
-
-        const targetSprintName = mergedMetadata.sprint || mergedMetadata.sprint_id;
-        const targetSprintDef = targetSprintName
-          ? sprints.find((s: any) =>
-              s.name === targetSprintName || s.id === targetSprintName
-            )
-          : null;
-        const isTargetSprintActive = targetSprintDef
-          ? Boolean(targetSprintDef.status === 'active' || targetSprintDef.is_active || targetSprintDef.is_current)
-          : false;
-
-        // Only mark added_mid_sprint when genuinely entering an active sprint
-        if (isIntake && activeSprint) {
-          if (isGovernanceBypassed) {
-            mergedMetadata.governance_bypass = true;
-            mergedMetadata.added_mid_sprint = true;
-          }
-        } else if (!mergedMetadata.sprint || mergedMetadata.sprint === '__none__' || !isTargetSprintActive) {
-          // Cleared, moved to backlog, or moved to a non-active (planned/completed) sprint: purge intake marker
-          delete mergedMetadata.added_mid_sprint;
-          if (!isGovernanceBypassed) {
-            delete mergedMetadata.governance_bypass;
-          }
-        } else if (!isGovernanceBypassed) {
-          delete mergedMetadata.governance_bypass;
-        }
-
-        patchFields.metadata = mergedMetadata;
-
-        // Synchronize relational sprint_id if present in metadata or moved to backlog
-        if (mergedMetadata.sprint_id !== undefined) {
-          patchFields.sprint_id = isUuid(mergedMetadata.sprint_id) ? mergedMetadata.sprint_id : null;
-        } else if (it.sprint_id !== undefined) {
-          patchFields.sprint_id = isUuid(it.sprint_id) ? it.sprint_id : null;
-        } else if ('sprint' in effectiveMetadataInput || 'sprint_id' in effectiveMetadataInput) {
-          patchFields.sprint_id = null;
-        }
-
-        // Active sprint estimate immutability guard: check items already in an active sprint
-        const itemSprint = existing.metadata?.sprint || existing.metadata?.sprint_id;
-        if (itemSprint && !isGovernanceBypassed) {
-          const activeSprintDef = sprints.find(
-            (s: any) =>
-              (s.id === itemSprint || s.name === itemSprint) &&
-              (s.status === 'active' || s.is_active || s.is_current)
-          );
-          if (activeSprintDef) {
-            try {
-              validateEstimateImmutability(
-                existing,
-                mergedMetadata,
-                activeSprintDef,
-                projectSettings?.sprint_metrics || projectSettings?.metric_rules
-              );
-            } catch (err: any) {
-              return {
-                success: false,
-                updated_count: 0,
-                items: [],
-                error: err.message || `Estimates are locked while sprint "${activeSprintDef.name}" is active.`,
-                status: err.status || 409,
-              };
-            }
-          }
-        }
-
-        // Active sprint immutability guard
-        if (isIntake && activeSprint && !isGovernanceBypassed) {
-          const hasPoints =
-            (existing.metadata?.story_points !== undefined && existing.metadata?.story_points !== null && Number(existing.metadata.story_points) > 0) ||
-            (existing.metadata?.points !== undefined && existing.metadata?.points !== null && Number(existing.metadata.points) > 0) ||
-            (mergedMetadata?.story_points !== undefined && mergedMetadata?.story_points !== null && Number(mergedMetadata.story_points) > 0);
-          const isAddedMidSprint = Boolean(
-            mergedMetadata?.added_mid_sprint || existing.metadata?.added_mid_sprint
-          );
-          if (hasPoints && !isAddedMidSprint) {
-            return {
-              success: false,
-              updated_count: 0,
-              items: [],
-              error: `Cannot assign item "${existing.title || existing.id}" with estimated points to active sprint "${activeSprint.name}". Active sprint scope is locked.`,
-              status: 409,
-            };
-          }
+        if (!sprintRes.ok) {
+          return sprintRes.failure;
         }
       }
 

@@ -324,15 +324,60 @@ export function ProjectModals(props: ProjectModalsProps) {
       />
 
       {/* Standalone Sprint Definitions Modal */}
-      <ManageSprintsModal
-        isOpen={!isReadOnly && isManageSprintsOpen}
-        onClose={() => setIsManageSprintsOpen(false)}
-        sprints={availableSprintDefs || projectSettings.sprint_settings?.sprints || []}
-        onSaveSprints={handleSaveSprints}
-        items={items}
-        hideCompletedSprints={hideCompletedSprints}
-        onToggleHideCompletedSprints={onToggleHideCompletedSprints}
-      />
+      {(() => {
+        const currentProjObj = !isAllProjects
+          ? allProjects.find((p) => p.slug === projectSlug)
+          : undefined;
+        const currentProjId = currentProjObj?.id || null;
+        const destinationSprintNames =
+          !isAllProjects && currentProjId
+            ? Array.from(
+                new Set(
+                  [
+                    ...(projectSettings.sprint_settings?.sprints || [])
+                      .filter((s: any) => s && (s.project_id === undefined || s.project_id === currentProjId))
+                      .map((s: any) => s?.name),
+                    ...(currentProjObj?.settings?.sprint_settings?.sprints || [])
+                      .filter((s: any) => s && (s.project_id === undefined || s.project_id === currentProjId))
+                      .map((s: any) => s?.name),
+                    ...(availableSprintDefs || [])
+                      .filter(
+                        (s: any) =>
+                          s?.project_id === currentProjId &&
+                          !String(s?.id || '').startsWith('legacy')
+                      )
+                      .map((s: any) => s?.name),
+                  ]
+                    .filter((n): n is string => typeof n === 'string' && n.trim().length > 0)
+                    .map((n) => n.trim())
+                )
+              )
+            : undefined;
+
+        return (
+          <ManageSprintsModal
+            isOpen={!isReadOnly && isManageSprintsOpen}
+            onClose={() => setIsManageSprintsOpen(false)}
+            sprints={availableSprintDefs || projectSettings.sprint_settings?.sprints || []}
+            onSaveSprints={handleSaveSprints}
+            items={items}
+            hideCompletedSprints={hideCompletedSprints}
+            onToggleHideCompletedSprints={onToggleHideCompletedSprints}
+            tenantSlug={tenantSlug}
+            projectId={currentProjId}
+            isAllProjects={isAllProjects}
+            destinationSprintNames={destinationSprintNames}
+            onSprintsInherited={async () => {
+              await fetchData();
+            }}
+            defaultSprintCadence={
+              projectSettings.default_sprint_cadence ||
+              projectSettings.sprint_settings?.default_sprint_cadence ||
+              null
+            }
+          />
+        );
+      })()}
 
       {/* Global Search Pop-Open Modal */}
       <GlobalSearchModal
