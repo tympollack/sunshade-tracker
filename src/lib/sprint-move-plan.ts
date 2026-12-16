@@ -32,10 +32,16 @@ export interface SprintMoveOverflowDetails {
   availableUnstartedItems: WorkItem[];
 }
 
+export interface MissingTargetSprintProject {
+  projectId: string | null;
+  projectName: string;
+}
+
 export interface SprintMoveValidationResult {
   ok: boolean;
   error?: string;
   overflow?: SprintMoveOverflowDetails;
+  missingTargetProjects?: MissingTargetSprintProject[];
 }
 
 /**
@@ -125,6 +131,8 @@ export function validateSprintMoveIntake(params: {
   ) => ResolvedSprintTarget;
   getProjectSettings: (item: { project_id?: string | null }) => ProjectSettings;
   now?: Date | string | number;
+  requireTargetSprint?: boolean;
+  getProjectName?: (projectId: string | null) => string;
 }): SprintMoveValidationResult {
   const {
     itemsToMove,
@@ -133,6 +141,8 @@ export function validateSprintMoveIntake(params: {
     resolveTargetSprint,
     getProjectSettings,
     now,
+    requireTargetSprint = false,
+    getProjectName,
   } = params;
 
   if (!targetSprintName || targetSprintName === '__none__' || itemsToMove.length === 0) {
@@ -145,6 +155,29 @@ export function validateSprintMoveIntake(params: {
     const arr = groups.get(key) || [];
     arr.push(item);
     groups.set(key, arr);
+  }
+
+  const mustExistInAllTargetProjects = requireTargetSprint || groups.size > 1;
+  if (mustExistInAllTargetProjects) {
+    const missingTargetProjects: MissingTargetSprintProject[] = [];
+    for (const [projKey] of groups.entries()) {
+      const projectId = projKey === '__default__' ? null : projKey;
+      const { targetSprintDef } = resolveTargetSprint(targetSprintName, projectId);
+      if (!targetSprintDef) {
+        missingTargetProjects.push({
+          projectId,
+          projectName: getProjectName ? getProjectName(projectId) : projectId || 'Unknown project',
+        });
+      }
+    }
+    if (missingTargetProjects.length > 0) {
+      const projectLabels = missingTargetProjects.map((p) => p.projectName).join(', ');
+      return {
+        ok: false,
+        error: `Cannot move items to "${targetSprintName}": target sprint is missing in ${projectLabels}. Create or inherit it in those project(s) first.`,
+        missingTargetProjects,
+      };
+    }
   }
 
   for (const [projKey, groupItems] of groups.entries()) {

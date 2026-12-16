@@ -1095,6 +1095,29 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     );
   }, [availableSprints, hideCompletedSprints, completedSprintNameSet, selectedDrawerItem?.metadata?.sprint]);
 
+  const isConfiguredWorkspaceSprint = useCallback(
+    (sprintName: string | null | undefined): boolean => {
+      if (!sprintName || sprintName === '__none__') return false;
+      if (dbSprints.some((s) => s.name === sprintName || s.id === sprintName)) return true;
+      if ((projectSettings.sprint_settings?.sprints || []).some((s) => s.name === sprintName || s.id === sprintName)) {
+        return true;
+      }
+      return allProjects.some((p) =>
+        (p.settings?.sprint_settings?.sprints || []).some((s) => s.name === sprintName || s.id === sprintName)
+      );
+    },
+    [dbSprints, projectSettings.sprint_settings?.sprints, allProjects]
+  );
+
+  const getProjectDisplayName = useCallback(
+    (projId: string | null): string => {
+      if (!projId) return 'Unknown project';
+      const found = allProjects.find((p) => p.id === projId || p.slug === projId);
+      return found?.name || found?.slug || projId;
+    },
+    [allProjects]
+  );
+
   // Unified sprint resolution helper: delegates to pure resolveTargetSprint from @/lib/sprint-resolver.
   // Scopes sprint definitions and UUIDs strictly to the target project, avoiding cross-project UUID borrowing.
   const resolveTargetSprintCallback = useCallback(
@@ -2017,12 +2040,18 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     const targetSprintName = isMovingToBacklog ? null : newSprint;
 
     if (targetSprintName) {
+      const targetProjectIdsForMove = new Set(mutableItems.map((it) => it.project_id).filter(Boolean));
       const validation = validateSprintMoveIntake({
         itemsToMove: mutableItems,
         allItems: items,
         targetSprintName,
         resolveTargetSprint: resolveTargetSprintCallback,
         getProjectSettings: getItemProjectSettings,
+        requireTargetSprint:
+          isAllProjects ||
+          targetProjectIdsForMove.size > 1 ||
+          isConfiguredWorkspaceSprint(targetSprintName),
+        getProjectName: getProjectDisplayName,
       });
 
       if (!validation.ok) {
@@ -2887,6 +2916,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
 
     const isMovingToBacklog = !targetSprint || targetSprint === '__none__';
     const targetSprintName = isMovingToBacklog ? null : targetSprint;
+    const targetProjectIds = new Set(mutableItems.map((it) => it.project_id).filter(Boolean));
 
     if (targetSprintName) {
       const validation = validateSprintMoveIntake({
@@ -2895,6 +2925,11 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         targetSprintName,
         resolveTargetSprint: resolveTargetSprintCallback,
         getProjectSettings: getItemProjectSettings,
+        requireTargetSprint:
+          isAllProjects ||
+          targetProjectIds.size > 1 ||
+          isConfiguredWorkspaceSprint(targetSprintName),
+        getProjectName: getProjectDisplayName,
       });
       if (!validation.ok) {
         if (validation.overflow) {
@@ -2909,7 +2944,6 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       }
     }
 
-    const targetProjectIds = new Set(mutableItems.map((it) => it.project_id).filter(Boolean));
     const isSingleProject = targetProjectIds.size === 1;
     const singleProjectId = isSingleProject ? Array.from(targetProjectIds)[0] : null;
 
@@ -3013,6 +3047,11 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       }
 
       const data = await res.json().catch(() => ({}));
+      if (data?.success === false || (typeof data?.updated_count === 'number' && data.updated_count === 0)) {
+        setBulkToast(`Failed to move sprint: ${data?.error || 'No items were updated.'}`);
+        setTimeout(() => setBulkToast(null), 4000);
+        return;
+      }
       const returnedItems: WorkItem[] = Array.isArray(data?.items) ? data.items : [];
       const returnedItemMap = new Map<string, WorkItem>(returnedItems.map((it: WorkItem) => [it.id, it]));
 
