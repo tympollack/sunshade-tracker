@@ -8,6 +8,17 @@ import type { ProjectSettings } from '@/types/tracker';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+function isMissingOutboxTableError(err: any): boolean {
+  if (!err) return false;
+  const code = String(err.code || '');
+  const msg = String(err.message || '');
+  return (
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    /relation .*mint_attestation_outbox.* does not exist|could not find the table/i.test(msg)
+  );
+}
+
 export async function POST(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
@@ -90,6 +101,56 @@ export async function POST(
   if (!isItemCompletedInSettings(item.status, projectSettings ?? undefined)) {
     return NextResponse.json(
       { error: 'Work item must be in a completed status to retry mint attestation.' },
+      { status: 409 }
+    );
+  }
+
+  // Verify the completion flow previously authorized a mint attempt for this work item
+  // via either a durable outbox record or the server-only mint_authorized completion stamp.
+  // Historical mint_status alone is never accepted as proof of authorization.
+  let outboxAuthorized = false;
+  const hasServerCompletionStamp = item.metadata?.mint_authorized === true;
+
+  const trackerClient =
+    typeof (supabaseAdmin as any).schema === 'function'
+      ? (supabaseAdmin as any).schema('tracker') || supabaseAdmin
+      : supabaseAdmin;
+  const outboxTable = trackerClient?.from?.('mint_attestation_outbox');
+
+  if (outboxTable && typeof outboxTable.select === 'function') {
+    let outboxQuery: any = outboxTable.select('id, status, work_item_id, tenant_id');
+    if (typeof outboxQuery?.eq === 'function') {
+      outboxQuery = outboxQuery.eq('work_item_id', item.id);
+    }
+    if (typeof outboxQuery?.eq === 'function') {
+      outboxQuery = outboxQuery.eq('tenant_id', authCtx.tenant.id);
+    }
+    const outboxRes =
+      typeof outboxQuery?.maybeSingle === 'function'
+        ? await outboxQuery.maybeSingle()
+        : typeof outboxQuery?.single === 'function'
+        ? await outboxQuery.single()
+        : await outboxQuery;
+
+    if (outboxRes?.error) {
+      if (!isMissingOutboxTableError(outboxRes.error)) {
+        return NextResponse.json(
+          { error: `Failed to verify mint attestation authorization: ${outboxRes.error.message}` },
+          { status: 500 }
+        );
+      }
+      // Compatibility fallback when tracker.mint_attestation_outbox is unavailable:
+      // still requires the server-only mint_authorized completion stamp (never mint_status alone).
+    } else {
+      const outboxRow = Array.isArray(outboxRes?.data) ? outboxRes.data[0] : outboxRes?.data;
+      outboxAuthorized = Boolean(outboxRow);
+    }
+  }
+
+  const hasAuthorizedMintAttempt = outboxAuthorized || hasServerCompletionStamp;
+  if (!hasAuthorizedMintAttempt) {
+    return NextResponse.json(
+      { error: 'Work item completion flow has not authorized a mint attestation attempt.' },
       { status: 409 }
     );
   }

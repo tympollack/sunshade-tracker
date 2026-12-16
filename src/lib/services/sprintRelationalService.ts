@@ -211,7 +211,13 @@ export class SprintRelationalService {
    */
   static async listSprints(
     tenantId: string,
-    options?: { projectId?: string; status?: string; isActive?: boolean; includeWorkspace?: boolean }
+    options?: {
+      projectId?: string;
+      status?: string;
+      isActive?: boolean;
+      includeWorkspace?: boolean;
+      allowBackfill?: boolean;
+    }
   ): Promise<{ data: RelationalSprintRecord[] | null; error: string | null }> {
     try {
       let query = supabaseAdmin
@@ -240,7 +246,15 @@ export class SprintRelationalService {
         return { data: null, error: error.message };
       }
 
-      if ((!data || data.length === 0) && options?.projectId) {
+      const hasProjectOwnedRows = Boolean(
+        options?.projectId &&
+          Array.isArray(data) &&
+          (options.includeWorkspace
+            ? data.some((row: any) => row.project_id === options.projectId)
+            : data.length > 0)
+      );
+
+      if (options?.allowBackfill !== false && options?.projectId && !hasProjectOwnedRows) {
         // Backfill legacy JSON project settings sprints into tracker.sprints table ONLY if
         // the project has zero relational sprints in the database (prevents filtered reads from duplicating sprints)
         try {
@@ -574,7 +588,7 @@ export class SprintRelationalService {
         // Query work items belonging to the source project where items currently live
         let itemsQuery = supabaseAdmin
           .from('work_items')
-          .select('id, metadata, project_id')
+          .select('id, metadata, project_id, sprint_id')
           .eq('tenant_id', tenantId)
           .is('deleted_at', null);
 
@@ -588,11 +602,15 @@ export class SprintRelationalService {
           console.error('Failed to fetch items for sprint sync:', itemsFetchErr);
           return { data: null, error: `Failed to fetch work items for sprint synchronization: ${itemsFetchErr.message}` };
         } else if (itemsToSync && itemsToSync.length > 0) {
-          const matching = itemsToSync.filter(
-            (i: any) =>
+          const matching = itemsToSync.filter((i: any) => {
+            if (!sourceProjectId && i.sprint_id && i.sprint_id !== sprintId) {
+              return false;
+            }
+            return (
               i.metadata?.sprint === oldName ||
               (isRenaming && i.metadata?.sprint === newName)
-          );
+            );
+          });
 
           for (const item of matching) {
             const origPayload: Record<string, any> = {

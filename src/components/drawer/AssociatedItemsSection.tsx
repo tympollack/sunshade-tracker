@@ -71,7 +71,7 @@ export interface AssociatedItemsSectionProps {
   canCreateChild?: boolean;
   tenantSlug?: string;
   onInspectItem?: (item: WorkItem) => void;
-  onUpdateChildStatus?: (childId: string, newStatus: string) => Promise<void> | void;
+  onUpdateChildStatus?: (childId: string, newStatus: string) => Promise<WorkItem | void> | void;
   onCreateChildTask?: (payload: QuickAddPayload) => Promise<WorkItem | void>;
   onRefresh?: () => Promise<void> | void;
   isExpanded?: boolean;
@@ -284,7 +284,14 @@ export function AssociatedItemsSection({
     setUpdatingChildId(child.id);
     setActionError(null);
     try {
-      await onUpdateChildStatus(child.id, nextStatus);
+      const updated = await onUpdateChildStatus(child.id, nextStatus);
+      setLocalCreatedChildren((prev) =>
+        prev.map((c) =>
+          c.id === child.id
+            ? { ...c, ...(updated && typeof updated === 'object' ? updated : { status: nextStatus }) }
+            : c
+        )
+      );
     } catch (err: any) {
       setActionError(err?.message || `Failed to update ${child.external_ref_id || child.title}`);
     } finally {

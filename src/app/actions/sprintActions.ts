@@ -36,7 +36,7 @@ async function resolveUserTenant(tenantSlug: string, requireWriteRole: boolean =
 
   // Check membership or ownership
   if (tenant.owner_id === user.id) {
-    return { user, tenantId: tenant.id, error: null };
+    return { user, tenantId: tenant.id, role: 'owner' as string | null, error: null };
   }
 
   const { data: member } = await supabaseAdmin
@@ -47,14 +47,14 @@ async function resolveUserTenant(tenantSlug: string, requireWriteRole: boolean =
     .maybeSingle();
 
   if (!member) {
-    return { user, tenantId: null, error: 'Forbidden: You do not have access to this workspace' };
+    return { user, tenantId: null, role: null as string | null, error: 'Forbidden: You do not have access to this workspace' };
   }
 
   if (requireWriteRole && member.role === 'viewer') {
-    return { user, tenantId: null, error: 'Forbidden: Viewer role cannot modify sprints' };
+    return { user, tenantId: null, role: member.role as string | null, error: 'Forbidden: Viewer role cannot modify sprints' };
   }
 
-  return { user, tenantId: tenant.id, error: null };
+  return { user, tenantId: tenant.id, role: member.role as string | null, error: null };
 }
 
 export async function listSprintsAction(
@@ -62,12 +62,15 @@ export async function listSprintsAction(
   options?: { projectId?: string; status?: string; isActive?: boolean }
 ): Promise<{ success: boolean; data?: RelationalSprintRecord[]; error?: string }> {
   try {
-    const { tenantId, error: authErr } = await resolveUserTenant(tenantSlug, false);
+    const { tenantId, role, error: authErr } = await resolveUserTenant(tenantSlug, false);
     if (authErr || !tenantId) {
       return { success: false, error: authErr || 'Unauthorized' };
     }
 
-    const { data, error } = await SprintRelationalService.listSprints(tenantId, options);
+    const { data, error } = await SprintRelationalService.listSprints(tenantId, {
+      ...options,
+      allowBackfill: role !== 'viewer',
+    });
     if (error) {
       return { success: false, error };
     }

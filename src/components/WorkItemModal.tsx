@@ -264,6 +264,12 @@ export function WorkItemModal(props: WorkItemModalProps) {
                     if (updatedItem.metadata.mint_status !== undefined) {
                       form.handleUpdateMetaField('mint_status', updatedItem.metadata.mint_status);
                     }
+                    if (updatedItem.metadata.mint_authorized !== undefined) {
+                      form.handleUpdateMetaField('mint_authorized', updatedItem.metadata.mint_authorized);
+                    }
+                    if (updatedItem.metadata.mint_authorized_at !== undefined) {
+                      form.handleUpdateMetaField('mint_authorized_at', updatedItem.metadata.mint_authorized_at);
+                    }
                     if (updatedItem.metadata.mint_attempted_at !== undefined) {
                       form.handleUpdateMetaField(
                         'mint_attempted_at',

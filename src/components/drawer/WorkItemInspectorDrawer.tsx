@@ -43,7 +43,12 @@ import { InlineMutationErrorBanner } from '@/components/board/MutationErrorFeedb
 import { TransitionChecklist } from '@/components/work-items/TransitionChecklist';
 import { MintAttestationBanner } from '@/components/work-items/MintAttestationBanner';
 import { isItemCompletedInSettings } from '@/lib/sprint-utils';
-import { ParsedItemMutationError, toItemMutationError } from '@/lib/item-mutation-error';
+import {
+  ItemMutationError,
+  ParsedItemMutationError,
+  parseItemMutationError,
+  toItemMutationError,
+} from '@/lib/item-mutation-error';
 import { useWorkspaceShellRhn, EXPANDED_RHN_THRESHOLD } from '@/components/layout/WorkspaceShell';
 import { AssociatedItemsSection } from '@/components/drawer/AssociatedItemsSection';
 import { WorkItemComments, MarkdownRenderer } from '@/components/WorkItemComments';
@@ -67,6 +72,8 @@ export const RESERVED_METADATA_KEYS = new Set([
   'mint_status',
   'mint_error',
   'mint_attempted_at',
+  'mint_authorized',
+  'mint_authorized_at',
 ]);
 
 export const CORE_ITEM_KEYS = new Set([
@@ -356,7 +363,8 @@ export interface WorkItemInspectorDrawerProps {
       override_guard?: boolean;
       override_capacity?: boolean;
     }
-  ) => Promise<void> | void;
+  ) => Promise<WorkItem | void> | void;
+  onHydratedAssociatedItems?: (items: WorkItem[]) => void;
   onExpandFull?: (item: WorkItem) => void;
   availableStatuses?: StatusDefinition[];
   availableSprints?: string[];
@@ -399,6 +407,7 @@ export function WorkItemInspectorDrawer({
   onSelectItem,
   onCreateChildTask,
   onRefresh,
+  onHydratedAssociatedItems,
   currentUser,
 }: WorkItemInspectorDrawerProps) {
   const shellRhn = useWorkspaceShellRhn();
@@ -670,11 +679,20 @@ export function WorkItemInspectorDrawer({
       .then((res) => (res?.ok ? res.json() : null))
       .then((data) => {
         if (isCancelled) return;
+        const hydratedBatch: WorkItem[] = [];
         if (Array.isArray(data?.children)) {
           setFetchedChildren(data.children);
+          hydratedBatch.push(...data.children);
         }
         if (data?.parent) {
           setFetchedParent(data.parent);
+          hydratedBatch.push(data.parent);
+        }
+        if (data?.item) {
+          hydratedBatch.push(data.item);
+        }
+        if (hydratedBatch.length > 0) {
+          onHydratedAssociatedItems?.(hydratedBatch);
         }
         if (!data?.item) return;
         const fullItem: WorkItem = data.item;
@@ -1115,9 +1133,49 @@ export function WorkItemInspectorDrawer({
     }, 0);
   };
 
-  const handleUpdateChildStatus = async (childId: string, nextStatus: string) => {
-    if (isReadOnly || !onUpdateItem) return;
-    await onUpdateItem(childId, { status: nextStatus });
+  const handleUpdateChildStatus = async (childId: string, nextStatus: string): Promise<WorkItem | void> => {
+    if (isReadOnly) return;
+    const inWorkspaceList = allItems.some((it) => it.id === childId);
+    let updatedItem: WorkItem | undefined;
+
+    if (onUpdateItem && (inWorkspaceList || onHydratedAssociatedItems || !tenantSlug)) {
+      const res = await onUpdateItem(childId, { status: nextStatus });
+      if (res && typeof res === 'object') {
+        updatedItem = res as WorkItem;
+      }
+    } else if (tenantSlug) {
+      const res = await fetch('/api/v1/items', {
+        method: 'PATCH',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-tenant-slug': tenantSlug,
+        },
+        body: JSON.stringify({ id: childId, status: nextStatus }),
+      });
+      if (!res.ok) {
+        const parsedErr = await parseItemMutationError(res, 'Failed to update child item status');
+        throw new ItemMutationError(parsedErr);
+      }
+      const data = await res.json().catch(() => null);
+      if (data?.item && typeof data.item === 'object') {
+        updatedItem = data.item as WorkItem;
+      }
+    } else {
+      return;
+    }
+
+    setFetchedChildren((prev) =>
+      prev.map((c) =>
+        c.id === childId
+          ? { ...c, ...(updatedItem || { status: nextStatus }) }
+          : c
+      )
+    );
+    if (updatedItem) {
+      onHydratedAssociatedItems?.([updatedItem]);
+    }
+    return updatedItem;
   };
 
   const formatTimestamp = (iso?: string | null) => {
