@@ -332,6 +332,12 @@ export function ProjectModals(props: ProjectModalsProps) {
         items={items}
         hideCompletedSprints={hideCompletedSprints}
         onToggleHideCompletedSprints={onToggleHideCompletedSprints}
+        tenantSlug={tenantSlug}
+        projectId={!isAllProjects ? (allProjects.find((p) => p.slug === projectSlug)?.id || null) : null}
+        isAllProjects={isAllProjects}
+        onSprintsInherited={async () => {
+          await fetchData();
+        }}
       />
 
       {/* Global Search Pop-Open Modal */}
