@@ -50,6 +50,7 @@ import { WorkspaceShell } from '@/components/layout/WorkspaceShell';
 import { normalizeProjectSettings, DEFAULT_PROJECT_SETTINGS } from '@/hooks/useProjectSettings';
 import { ProjectViewErrorBoundary } from '@/components/schema/ProjectViewErrorBoundary';
 import { LeftHandNavTree } from '@/components/navigation/LeftHandNavTree';
+import { getPrimaryViewShortcut } from '@/components/Navigation';
 import type { PivotMode, TreeFilterScope } from '@/hooks/usePivotTree';
 import { WorkItemInspectorDrawer } from '@/components/drawer/WorkItemInspectorDrawer';
 import { SprintInspectorDrawer } from '@/components/drawer/SprintInspectorDrawer';
@@ -247,6 +248,17 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   const [isLhnCollapsed, setIsLhnCollapsed] = useState(false);
   const [isKioskMode, setIsKioskMode] = useState(false);
 
+  const exitKioskMode = useCallback(() => {
+    setIsKioskMode(false);
+    if (typeof document !== 'undefined') {
+      try {
+        if (document.fullscreenElement && typeof document.exitFullscreen === 'function') {
+          document.exitFullscreen().catch(() => {});
+        }
+      } catch {}
+    }
+  }, []);
+
   const handleToggleKioskMode = useCallback(() => {
     setIsKioskMode((prev) => {
       const next = !prev;
@@ -266,6 +278,13 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       return next;
     });
   }, []);
+
+  // Exit kiosk mode and fullscreen whenever navigating away from Live Deck
+  useEffect(() => {
+    if (isKioskMode && activeTab !== 'live') {
+      exitKioskMode();
+    }
+  }, [isKioskMode, activeTab, exitKioskMode]);
 
   // Tree View Filtering & Sorting States
   const [treeSelectedStatuses, setTreeSelectedStatuses] = useState<string[] | null>(null);
@@ -287,6 +306,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
 
   // Multi-Selection State for Bulk Actions
   const [selectedItemIds, setSelectedItemIds] = useState<Set<string>>(new Set());
+  const [bulkToolbarHeight, setBulkToolbarHeight] = useState<number>(0);
   const lastSelectedIdRef = useRef<string | null>(null);
 
   const [hideCompletedSprints, setHideCompletedSprints] = useState<boolean>(() => {
@@ -3724,6 +3744,73 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     return () => window.removeEventListener('keydown', handleSearchKeyDown);
   }, []);
 
+  // Global Keyboard Shortcuts for Primary Screen Switcher ('1'..'4')
+  useEffect(() => {
+    const handleViewShortcutKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+      const targetTab = getPrimaryViewShortcut(e.key);
+      if (!targetTab) return;
+
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (activeEl) {
+        const tag = activeEl.tagName?.toUpperCase();
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || activeEl.isContentEditable) {
+          return;
+        }
+      }
+
+      if (
+        isQuickAddOpen ||
+        isSearchOpen ||
+        editingItem ||
+        isManageSprintsOpen ||
+        isReconciliationModalOpen ||
+        isArchiveModalOpen ||
+        !!deleteConfirmItem ||
+        !!cascadePromptState ||
+        !!cascadeCompletionState ||
+        isBulkDeleteModalOpen ||
+        isDiffModalOpen ||
+        !!guardrailBarrierData
+      ) {
+        return;
+      }
+
+      if (
+        typeof document !== 'undefined' &&
+        (document.querySelector('[role="dialog"][aria-modal="true"], [aria-modal="true"]') ||
+          activeEl?.closest('[role="dialog"], [aria-modal="true"]'))
+      ) {
+        return;
+      }
+
+      e.preventDefault();
+      if (isKioskMode && targetTab !== 'live') {
+        exitKioskMode();
+      }
+      handleTabChange(targetTab);
+    };
+
+    window.addEventListener('keydown', handleViewShortcutKeyDown);
+    return () => window.removeEventListener('keydown', handleViewShortcutKeyDown);
+  }, [
+    handleTabChange,
+    isKioskMode,
+    exitKioskMode,
+    isQuickAddOpen,
+    isSearchOpen,
+    editingItem,
+    isManageSprintsOpen,
+    isReconciliationModalOpen,
+    isArchiveModalOpen,
+    deleteConfirmItem,
+    cascadePromptState,
+    cascadeCompletionState,
+    isBulkDeleteModalOpen,
+    isDiffModalOpen,
+    guardrailBarrierData,
+  ]);
+
   const handleRunSparkIngest = async (preParsedPayload?: any) => {
     if (isReadOnly) return;
     setIsIngesting(true);
@@ -4066,6 +4153,12 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   }
 
   const draggedItem = draggedItemId ? items.find((i) => i.id === draggedItemId) || null : null;
+  const isBulkSelectionBarActive = !isReadOnly && activeTab === 'sprint' && selectedItemIds.size > 0;
+  const bulkBarBottomOffsetPx = isDesktopOrTablet ? 24 : 72;
+  const bulkBarEffectiveHeightPx = Math.max(bulkToolbarHeight, isDesktopOrTablet ? 64 : 112);
+  const selectionBarClearancePx = isBulkSelectionBarActive
+    ? bulkBarEffectiveHeightPx + bulkBarBottomOffsetPx + 24
+    : 0;
 
   return (
     <div className="h-full w-full flex flex-col overflow-hidden bg-[#090d16] text-slate-100">
@@ -4517,6 +4610,14 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
                 />
               )}
               </ProjectViewErrorBoundary>
+              {isBulkSelectionBarActive && (
+                <div
+                  data-testid="selection-bar-scroll-clearance"
+                  aria-hidden="true"
+                  className="shrink-0 w-full pointer-events-none transition-[height] duration-150"
+                  style={{ height: `${selectionBarClearancePx}px` }}
+                />
+              )}
             </div>
           </div>
         }
@@ -4715,7 +4816,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       )}
 
       {/* Floating Multi-Item Bulk Actions Toolbar */}
-      {!isReadOnly && activeTab === 'sprint' && selectedItemIds.size > 0 && (
+      {isBulkSelectionBarActive && (
         <BulkActionsToolbar
           selectedCount={selectedItemIds.size}
           availableSprints={visibleSprints}
@@ -4730,6 +4831,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
           onDeleteSelected={handleBulkDelete}
           onClearSelection={handleDeselectAll}
           isApplying={isBulkApplying}
+          onHeightChange={setBulkToolbarHeight}
         />
       )}
 
@@ -4738,6 +4840,11 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         <div
           role="status"
           aria-live="polite"
+          style={
+            isBulkSelectionBarActive
+              ? { bottom: `${bulkBarEffectiveHeightPx + bulkBarBottomOffsetPx + 12}px` }
+              : undefined
+          }
           className="fixed bottom-20 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-lg bg-slate-900 text-slate-100 border border-slate-700 shadow-xl text-xs flex items-center space-x-2 animate-in fade-in slide-in-from-bottom-2 duration-200"
         >
           <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />

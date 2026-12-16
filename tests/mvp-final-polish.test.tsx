@@ -186,6 +186,7 @@ describe('BUG-TRK-TOPNAV-HEIGHT-LOCK - Rigid 56px Header & View Tabs Scrollbar P
     const pageFiles = [
       path.resolve(__dirname, '../src/app/(dashboard)/[tenantSlug]/[projectSlug]/page.tsx'),
       path.resolve(__dirname, '../src/components/board/ProjectHeader.tsx'),
+      path.resolve(__dirname, '../src/components/navigation/ViewSwitcher.tsx'),
     ];
     const pageContent = pageFiles
       .filter(fs.existsSync)
@@ -193,8 +194,8 @@ describe('BUG-TRK-TOPNAV-HEIGHT-LOCK - Rigid 56px Header & View Tabs Scrollbar P
       .join('\n');
     // Header must lock height to 56px / h-14 with min/max bounds and overflow-hidden
     expect(pageContent).toContain('h-14 min-h-[56px] max-h-[56px] shrink-0 w-full flex items-center justify-between px-2 sm:px-4 overflow-hidden');
-    // Tab bar must have horizontal scroll wrapper with no-scrollbar
-    expect(pageContent).toContain('overflow-x-auto no-scrollbar shrink-0');
+    // Tab bar must allow bounded horizontal scroll inside flex header without overlapping right actions
+    expect(pageContent).toContain('overflow-x-auto no-scrollbar min-w-0');
   });
 
   it('configures scrollbar-gutter stable and no-scrollbar utilities in globals.css', () => {

@@ -166,17 +166,17 @@ export function NavToolsDropdown({
         type="button"
         onClick={toggleOpen}
         data-testid="nav-tools-dropdown-trigger"
-        className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-md font-medium text-xs transition-colors shrink-0 cursor-pointer ${
+        className={`flex items-center space-x-1.5 px-2.5 lg:px-3 py-1.5 rounded-xl font-medium text-xs border transition-colors shrink-0 cursor-pointer ${
           isToolActive
-            ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 shadow-sm'
+            ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 shadow-sm'
             : open
-            ? 'bg-slate-800 text-white'
-            : 'text-slate-400 hover:text-white'
+            ? 'bg-slate-800 text-white border-slate-700'
+            : 'bg-slate-900/95 border-slate-800/90 text-slate-400 hover:text-white hover:bg-slate-800/70'
         }`}
         title="Workspace Tools"
       >
         <Wrench className="w-3.5 h-3.5" />
-        <span className="hidden xl:inline">Tools</span>
+        <span className="hidden lg:inline">Tools</span>
         <ChevronDown
           className={`w-3 h-3 text-slate-400 transition-transform flex-shrink-0 ${open ? 'rotate-180' : ''}`}
         />

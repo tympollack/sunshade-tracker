@@ -3,19 +3,16 @@
 import React from 'react';
 import Link from 'next/link';
 import {
-  Kanban,
-  GitFork,
-  Calendar,
   Search,
   Plus,
   AlertTriangle,
   RefreshCw,
   Eye,
-  Radio,
   PanelLeft,
 } from 'lucide-react';
 import { SunShadeLogo } from '@/components/SunShadeLogo';
 import { NavToolsDropdown } from '@/components/NavToolsDropdown';
+import { ViewSwitcher } from '@/components/navigation/ViewSwitcher';
 import { NotificationBell } from '@/components/NotificationBell';
 import { UserMenu } from '@/components/UserMenu';
 import { SchemaDeviation } from '@/lib/schema-deviation';
@@ -104,45 +101,18 @@ export function ProjectHeader(props: ProjectHeaderProps) {
         <SunShadeLogo variant="horizontal" size="xs" href="/" className="mr-0.5 sm:mr-1 shrink-0" hideTextOnMobile hideTextBelowLg />
       </div>
 
-      {/* View tabs */}
-      <div className="hidden md:flex items-center gap-1 bg-slate-900 border border-slate-800 p-1 rounded-lg text-xs overflow-x-auto no-scrollbar shrink-0 my-auto self-center md:mx-2 lg:mx-3" data-testid="top-view-tabs">
-        {(['board', 'tree', 'sprint'] as const).map((tab) => {
-          const icons = {
-            board: <Kanban className="w-3.5 h-3.5" />,
-            tree: <GitFork className="w-3.5 h-3.5" />,
-            sprint: <Calendar className="w-3.5 h-3.5" />,
-          };
-          const labels = {
-            board: 'Kanban',
-            tree: 'Hierarchy Tree',
-            sprint: 'Sprint Planning',
-          };
-          return (
-            <button
-              key={tab}
-              onClick={() => onTabChange(tab)}
-              className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-md font-medium transition-colors shrink-0 ${
-                activeTab === tab
-                  ? 'bg-emerald-500 text-slate-950 shadow'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              {icons[tab]}
-              <span className="hidden xl:inline">{labels[tab]}</span>
-            </button>
-          );
-        })}
-        <button
-          onClick={() => onTabChange('live')}
-          className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-md font-medium transition-colors shrink-0 ${
-            activeTab === 'live'
-              ? 'bg-emerald-500 text-slate-950 shadow'
-              : 'text-slate-400 hover:text-white'
-          }`}
-        >
-          <Radio className="w-3.5 h-3.5" />
-          <span className="hidden xl:inline">Live Deck</span>
-        </button>
+      {/* Unified Primary Screen Switcher & Secondary Tools */}
+      <div
+        className="hidden md:flex items-center gap-1.5 my-auto self-center md:mx-2 lg:mx-3 min-w-0 flex-1 max-w-fit"
+        data-testid="desktop-view-nav"
+      >
+        <ViewSwitcher
+          activeTab={activeTab}
+          onTabChange={onTabChange}
+          variant="header"
+          showShortcuts={true}
+          testId="top-view-tabs"
+        />
         <NavToolsDropdown activeTab={activeTab} onSelectTab={(tab) => handleTabChange(tab)} />
       </div>
 
