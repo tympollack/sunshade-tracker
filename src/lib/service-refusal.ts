@@ -194,6 +194,12 @@ const PROTECTED_VERIFICATION_POLICY_KEYS = [
   'mint_status',
   'mint_error',
   'mint_attempted_at',
+  'mint_authorized',
+  'mint_authorized_at',
+] as const;
+const SERVER_ONLY_MINT_AUTHORIZATION_KEYS = [
+  'mint_authorized',
+  'mint_authorized_at',
 ] as const;
 const PROTECTED_LOCK_POLICY_KEYS = [
   'active_lease',
@@ -294,6 +300,21 @@ export function validateProtectedPolicyMetadataOnCreate(params: {
   incomingMetadata: Record<string, any> | null | undefined;
   isCallerAdmin: boolean;
 }): ServiceRefusalResult | null {
+  if (params.incomingMetadata && typeof params.incomingMetadata === 'object') {
+    for (const key of SERVER_ONLY_MINT_AUTHORIZATION_KEYS) {
+      if (key in params.incomingMetadata && params.incomingMetadata[key] !== undefined) {
+        return {
+          status: 403,
+          payload: buildServiceRefusal({
+            code: 'FORBIDDEN_POLICY_EDIT',
+            error: `Forbidden: "${key}" is server-managed by the completion flow and cannot be set on item creation.`,
+            overridable: false,
+            details: { protected_key: key },
+          }),
+        };
+      }
+    }
+  }
   return validateProtectedPolicyMetadataEdits({
     existingMetadata: {},
     incomingMetadata: params.incomingMetadata,

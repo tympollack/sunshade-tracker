@@ -211,7 +211,13 @@ export class SprintRelationalService {
    */
   static async listSprints(
     tenantId: string,
-    options?: { projectId?: string; status?: string; isActive?: boolean; includeWorkspace?: boolean }
+    options?: {
+      projectId?: string;
+      status?: string;
+      isActive?: boolean;
+      includeWorkspace?: boolean;
+      allowBackfill?: boolean;
+    }
   ): Promise<{ data: RelationalSprintRecord[] | null; error: string | null }> {
     try {
       let query = supabaseAdmin
@@ -248,7 +254,7 @@ export class SprintRelationalService {
             : data.length > 0)
       );
 
-      if (options?.projectId && !hasProjectOwnedRows) {
+      if (options?.allowBackfill !== false && options?.projectId && !hasProjectOwnedRows) {
         // Backfill legacy JSON project settings sprints into tracker.sprints table ONLY if
         // the project has zero relational sprints in the database (prevents filtered reads from duplicating sprints)
         try {

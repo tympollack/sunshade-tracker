@@ -54,13 +54,16 @@ export async function executeNonBlockingCompletionSideEffects(params: {
       { tenantId, projectSettings: (projectSettings as Record<string, any>) || null }
     );
 
+    const nowIso = new Date().toISOString();
     const status = String(mintResult?.status || '');
     if (status === 'refused' || status === 'deferred' || status === 'failed') {
       const classified = classifyMintFailure(mintResult);
       const mintFields = {
+        mint_authorized: true,
+        mint_authorized_at: nowIso,
         mint_status: classified.mintStatus,
         mint_error: classified.mintError,
-        mint_attempted_at: new Date().toISOString(),
+        mint_attempted_at: nowIso,
       };
       const patchedItem = await persistMintMetadataBestEffort(
         supabaseClient,
@@ -87,8 +90,10 @@ export async function executeNonBlockingCompletionSideEffects(params: {
         tenantId,
         updatedItem,
         {
+          mint_authorized: true,
+          mint_authorized_at: nowIso,
           mint_status: 'attested',
-          mint_attempted_at: new Date().toISOString(),
+          mint_attempted_at: nowIso,
         },
         ['mint_error']
       );
@@ -97,11 +102,14 @@ export async function executeNonBlockingCompletionSideEffects(params: {
 
     return { item: updatedItem, warnings };
   } catch (err: any) {
+    const nowIso = new Date().toISOString();
     const classified = classifyMintFailure(err);
     const mintFields = {
+      mint_authorized: true,
+      mint_authorized_at: nowIso,
       mint_status: classified.mintStatus,
       mint_error: classified.mintError,
-      mint_attempted_at: new Date().toISOString(),
+      mint_attempted_at: nowIso,
     };
     const patchedItem = await persistMintMetadataBestEffort(
       supabaseClient,
@@ -374,7 +382,7 @@ export async function persistMintMetadataBestEffort(
   supabaseClient: any,
   tenantId: string,
   updatedItem: any,
-  mintFields: Record<string, string>,
+  mintFields: Record<string, any>,
   clearKeys: string[] = []
 ): Promise<any> {
   const trackerClient =

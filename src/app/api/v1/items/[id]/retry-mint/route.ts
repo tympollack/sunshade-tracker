@@ -7,13 +7,6 @@ import { isItemCompletedInSettings } from '@/lib/sprint-utils';
 import type { ProjectSettings } from '@/types/tracker';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const AUTHORIZED_MINT_STATUSES = new Set([
-  'failed',
-  'deferred',
-  'refused',
-  'pending',
-  'attested',
-]);
 
 function isMissingOutboxTableError(err: any): boolean {
   if (!err) return false;
@@ -113,13 +106,10 @@ export async function POST(
   }
 
   // Verify the completion flow previously authorized a mint attempt for this work item
-  // (prevents retrying items created directly as complete without passing completion checks).
-  const rawMintStatus =
-    typeof item.metadata?.mint_status === 'string'
-      ? item.metadata.mint_status.trim().toLowerCase()
-      : '';
+  // via either a durable outbox record or the server-only mint_authorized completion stamp.
+  // Historical mint_status alone is never accepted as proof of authorization.
   let outboxAuthorized = false;
-  let outboxFallbackNeeded = false;
+  const hasServerCompletionStamp = item.metadata?.mint_authorized === true;
 
   const trackerClient =
     typeof (supabaseAdmin as any).schema === 'function'
@@ -143,26 +133,21 @@ export async function POST(
         : await outboxQuery;
 
     if (outboxRes?.error) {
-      if (isMissingOutboxTableError(outboxRes.error)) {
-        // Compatibility fallback: when tracker.mint_attestation_outbox is not yet deployed,
-        // verify server-protected mint_status metadata instead.
-        outboxFallbackNeeded = true;
-      } else {
+      if (!isMissingOutboxTableError(outboxRes.error)) {
         return NextResponse.json(
           { error: `Failed to verify mint attestation authorization: ${outboxRes.error.message}` },
           { status: 500 }
         );
       }
+      // Compatibility fallback when tracker.mint_attestation_outbox is unavailable:
+      // still requires the server-only mint_authorized completion stamp (never mint_status alone).
     } else {
       const outboxRow = Array.isArray(outboxRes?.data) ? outboxRes.data[0] : outboxRes?.data;
       outboxAuthorized = Boolean(outboxRow);
     }
-  } else {
-    // Compatibility fallback for minimal test clients without mint_attestation_outbox mock
-    outboxFallbackNeeded = true;
   }
 
-  const hasAuthorizedMintAttempt = outboxAuthorized || (outboxFallbackNeeded && AUTHORIZED_MINT_STATUSES.has(rawMintStatus));
+  const hasAuthorizedMintAttempt = outboxAuthorized || hasServerCompletionStamp;
   if (!hasAuthorizedMintAttempt) {
     return NextResponse.json(
       { error: 'Work item completion flow has not authorized a mint attestation attempt.' },

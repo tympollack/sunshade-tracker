@@ -465,7 +465,9 @@ export function collectProjectEditableSprintDefs(params: {
   }
 
   for (const it of items) {
-    const sName = it.metadata?.sprint;
+    const rawSprint = it.metadata?.sprint;
+    const sName =
+      rawSprint !== undefined && rawSprint !== null ? String(rawSprint).trim() : '';
     if (
       sName &&
       !map.has(sName) &&

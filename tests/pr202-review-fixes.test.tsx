@@ -8,6 +8,8 @@ import {
   isDbSprintInProjectScope,
 } from '@/lib/sprint-utils';
 import { SprintRelationalService } from '@/lib/services/sprintRelationalService';
+import { GET as getSprintsRoute } from '@/app/api/v1/sprints/route';
+import { executeNonBlockingCompletionSideEffects } from '@/lib/service-refusal-server';
 import { executeWorkspaceFieldMutation } from '@/lib/workspace-mutation-retry';
 import { WorkItemInspectorDrawer } from '@/components/drawer/WorkItemInspectorDrawer';
 import { POST as retryMintPOST } from '@/app/api/v1/items/[id]/retry-mint/route';
@@ -592,6 +594,273 @@ describe('PR #202 Devin Review Fixes', () => {
       const json = await res.json();
       expect(json.error).toContain('completion flow');
       expect(fetchSpy).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('PR #203 Devin Review Fixes', () => {
+    it('PR203-BUG_0001: handles numeric sprint metadata in collectProjectEditableSprintDefs without crashing', () => {
+      const editable = collectProjectEditableSprintDefs({
+        dbSprints: [],
+        settingsSprints: [],
+        items: [
+          {
+            id: 'item-num-sprint',
+            tenant_id: 't-1',
+            project_id: 'proj-a',
+            title: 'Numeric sprint item',
+            item_type: 'task',
+            status: 'not_started',
+            order_index: 1000,
+            metadata: { sprint: 8 as any },
+            created_at: '',
+            updated_at: '',
+          },
+        ],
+        isAllProjects: false,
+        currentProjectId: 'proj-a',
+      });
+
+      expect(editable.some((s) => s.name === '8')).toBe(true);
+    });
+
+    it('PR203-BUG_0002: persists mint_authorized when outbox insert fails during completion, allows retry to recreate outbox row, and rejects historical mint_status alone', async () => {
+      const prevUrl = process.env.BOUNTY_ENGINE_URL;
+      const prevKey = process.env.BOUNTY_ENGINE_API_KEY;
+      process.env.BOUNTY_ENGINE_URL = 'https://bounty.sunshade.icu';
+      process.env.BOUNTY_ENGINE_API_KEY = 'bounty-svc-secret';
+
+      try {
+        // 1. Client-supplied mint_authorized on create is rejected even for admins
+        const adminCreateRefusal = validateProtectedPolicyMetadataOnCreate({
+          incomingMetadata: { mint_authorized: true },
+          isCallerAdmin: true,
+        });
+        expect(adminCreateRefusal?.status).toBe(403);
+
+        // 2. Completion persists mint_authorized: true even if outbox upsert fails before gateway call
+        const itemId = '88888888-8888-4888-8888-888888888888';
+        const workItems: any[] = [
+          {
+            id: itemId,
+            tenant_id: 'tenant-1',
+            project_id: 'proj-1',
+            status: 'complete',
+            metadata: { commit_sha: 'commit-deadbeef' },
+            updated_at: '2026-12-15T00:00:00.000Z',
+          },
+        ];
+        const projectSettings: ProjectSettings = {
+          schema_version: '1.0',
+          custom_fields: [],
+          statuses: [{ id: 'complete', label: 'Complete', color: '#22c55e', order: 4, is_completed: true }],
+          hierarchy: [{ type: 'task', label: 'Task', color: '#34d399', level: 1, allowed_parents: [] }],
+        };
+
+        let outboxAvailable = false;
+        const outboxRows: any[] = [];
+        const dbMock: any = {
+          schema: vi.fn(() => dbMock),
+          from: vi.fn((table: string) => {
+            if (table === 'mint_attestation_outbox') {
+              return {
+                select: vi.fn(() => ({
+                  eq: vi.fn(() => ({
+                    eq: vi.fn(() => ({
+                      maybeSingle: vi.fn().mockResolvedValue({
+                        data: outboxRows[0] || null,
+                        error: null,
+                      }),
+                    })),
+                    maybeSingle: vi.fn().mockResolvedValue({
+                      data: outboxRows[0] || null,
+                      error: null,
+                    }),
+                  })),
+                })),
+                upsert: vi.fn((row: any) => {
+                  if (!outboxAvailable) {
+                    return {
+                      select: vi.fn(() => ({
+                        maybeSingle: vi.fn().mockResolvedValue({
+                          data: null,
+                          error: { message: 'temporary outbox write outage' },
+                        }),
+                      })),
+                    };
+                  }
+                  const saved = { id: 'outbox-recreated', ...row };
+                  outboxRows[0] = saved;
+                  return {
+                    select: vi.fn(() => ({
+                      maybeSingle: vi.fn().mockResolvedValue({ data: saved, error: null }),
+                    })),
+                  };
+                }),
+                update: vi.fn((patch: any) => ({
+                  eq: vi.fn(() => ({
+                    select: vi.fn(() => ({
+                      maybeSingle: vi.fn().mockImplementation(async () => {
+                        if (outboxRows[0]) outboxRows[0] = { ...outboxRows[0], ...patch };
+                        return { data: outboxRows[0] || null, error: null };
+                      }),
+                    })),
+                  })),
+                })),
+              };
+            }
+            if (table === 'work_items') {
+              return {
+                select: vi.fn(() => {
+                  const filters: Array<(r: any) => boolean> = [];
+                  const chain: any = {
+                    eq: vi.fn((c: string, v: any) => {
+                      filters.push((r) => r[c] === v);
+                      return chain;
+                    }),
+                    or: vi.fn(() => chain),
+                    is: vi.fn(() => chain),
+                    maybeSingle: vi.fn().mockImplementation(async () => ({
+                      data: workItems.find((r) => filters.every((f) => f(r))) || null,
+                      error: null,
+                    })),
+                  };
+                  return chain;
+                }),
+                update: vi.fn((patch: any) => ({
+                  eq: vi.fn(() => ({
+                    eq: vi.fn(() => ({
+                      eq: vi.fn(() => ({
+                        is: vi.fn(() => ({
+                          select: vi.fn(() => ({
+                            maybeSingle: vi.fn().mockImplementation(async () => {
+                              workItems[0] = { ...workItems[0], ...patch };
+                              return { data: workItems[0], error: null };
+                            }),
+                          })),
+                        })),
+                      })),
+                    })),
+                  })),
+                })),
+              };
+            }
+            if (table === 'projects') {
+              return {
+                select: vi.fn(() => ({
+                  eq: vi.fn(() => ({
+                    eq: vi.fn(() => ({
+                      is: vi.fn(() => ({
+                        maybeSingle: vi.fn().mockResolvedValue({
+                          data: { id: 'proj-1', settings: projectSettings },
+                          error: null,
+                        }),
+                      })),
+                    })),
+                  })),
+                })),
+              };
+            }
+            return {};
+          }),
+        };
+
+        const sideEffectRes = await executeNonBlockingCompletionSideEffects({
+          supabaseClient: dbMock,
+          tenantId: 'tenant-1',
+          priorItem: { ...workItems[0], status: 'in_progress' },
+          updatedItem: workItems[0],
+          projectSettings,
+        });
+        expect(sideEffectRes.item.metadata.mint_status).toBe('failed');
+        expect(sideEffectRes.item.metadata.mint_authorized).toBe(true);
+        expect(outboxRows).toHaveLength(0);
+
+        // 3. Outbox recovers -> retry-mint succeeds using mint_authorized and recreates outbox row
+        outboxAvailable = true;
+        (supabaseAdmin as any).schema = dbMock.schema;
+        vi.mocked(supabaseAdmin.from).mockImplementation(dbMock.from);
+        vi.mocked(authGuard.authenticate).mockResolvedValue({
+          errorResponse: null,
+          context: { tenant: { id: 'tenant-1', slug: 'acme' }, userId: 'member-1', role: 'member' } as any,
+        });
+
+        vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+          new Response(JSON.stringify({ status: 'attested', attestation: { id: 'att-recovered' } }), {
+            status: 200,
+          })
+        );
+
+        const retryRes = await retryMintPOST(
+          new NextRequest(`http://localhost:3000/api/v1/items/${itemId}/retry-mint`, { method: 'POST' }),
+          { params: Promise.resolve({ id: itemId }) }
+        );
+        expect(retryRes.status).toBe(200);
+        expect(outboxRows).toHaveLength(1);
+        expect(outboxRows[0].status).toBe('attested');
+
+        // 4. Historical mint_status alone (without outbox row and without mint_authorized) is rejected with 409
+        outboxRows.length = 0;
+        workItems[0].metadata = { commit_sha: 'commit-deadbeef', mint_status: 'failed' };
+        const forgedRes = await retryMintPOST(
+          new NextRequest(`http://localhost:3000/api/v1/items/${itemId}/retry-mint`, { method: 'POST' }),
+          { params: Promise.resolve({ id: itemId }) }
+        );
+        expect(forgedRes.status).toBe(409);
+      } finally {
+        if (prevUrl === undefined) delete process.env.BOUNTY_ENGINE_URL;
+        else process.env.BOUNTY_ENGINE_URL = prevUrl;
+        if (prevKey === undefined) delete process.env.BOUNTY_ENGINE_API_KEY;
+        else process.env.BOUNTY_ENGINE_API_KEY = prevKey;
+      }
+    });
+
+    it('PR203-SEC_0001: viewer GET /api/v1/sprints does not trigger relational sprint backfill inserts', async () => {
+      vi.mocked(authGuard.authenticate).mockResolvedValue({
+        errorResponse: null,
+        context: { tenant: { id: 'tenant-1', slug: 'acme' }, userId: 'viewer-1', role: 'viewer' } as any,
+      });
+
+      const mockUpsert = vi.fn();
+      const mockInsert = vi.fn();
+      const workspaceTemplate = {
+        id: 'ws-template-viewer',
+        tenant_id: 'tenant-1',
+        project_id: null,
+        name: 'Workspace Sprint',
+        status: 'planned',
+      };
+
+      (supabaseAdmin.from as any).mockImplementation((table: string) => {
+        if (table === 'sprints') {
+          return {
+            select: vi.fn().mockReturnValue({
+              eq: vi.fn().mockReturnValue({
+                or: vi.fn().mockReturnValue({
+                  order: vi.fn().mockResolvedValue({
+                    data: [workspaceTemplate],
+                    error: null,
+                  }),
+                }),
+              }),
+            }),
+            upsert: mockUpsert,
+            insert: mockInsert,
+          };
+        }
+        return {};
+      });
+
+      const res = await getSprintsRoute(
+        new NextRequest(
+          'http://localhost:3000/api/v1/sprints?project_id=proj-a&include_workspace=true'
+        )
+      );
+
+      expect(res.status).toBe(200);
+      const json = await res.json();
+      expect(json.sprints).toHaveLength(1);
+      expect(mockUpsert).not.toHaveBeenCalled();
+      expect(mockInsert).not.toHaveBeenCalled();
     });
   });
 });

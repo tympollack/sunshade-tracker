@@ -72,6 +72,8 @@ export const RESERVED_METADATA_KEYS = new Set([
   'mint_status',
   'mint_error',
   'mint_attempted_at',
+  'mint_authorized',
+  'mint_authorized_at',
 ]);
 
 export const CORE_ITEM_KEYS = new Set([

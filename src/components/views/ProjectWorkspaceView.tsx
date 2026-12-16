@@ -2603,7 +2603,10 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     }
   };
 
-  const handleSaveSprints = async (sprints: SprintDefinition[]) => {
+  const handleSaveSprints = async (
+    sprints: SprintDefinition[],
+    options?: { alreadySyncedSprintIds?: Set<string> }
+  ) => {
     if (isReadOnly) return;
     const currentProj = allProjects.find((p) => p.slug === projectSlug);
     const scopedProjectId = !isAllProjects ? (currentProj?.id ?? currentProjectId) : undefined;
@@ -2642,9 +2645,11 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         throw new Error(errJson.error || `Failed to save sprint settings (${res.status})`);
       } else {
         // Synchronize with tracker.sprints table strictly within target project scope
+        const alreadySynced = options?.alreadySyncedSprintIds;
         const toDelete = dbSprints.filter(
           (dbS) =>
             isDbSprintInProjectScope(dbS, scopedProjectId) &&
+            !alreadySynced?.has(dbS.id) &&
             !sanitizedSprints.some((s) => s.id === dbS.id || s.name === dbS.name)
         );
         for (const sDel of toDelete) {
@@ -2656,6 +2661,9 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
 
         // 2. Synchronize active and modified sprints
         for (const s of sanitizedSprints) {
+          if (s.id && alreadySynced?.has(s.id)) {
+            continue;
+          }
           const resolvedStartedAt =
             s.start_date !== undefined ? (s.start_date || null) : (s.started_at || null);
           const resolvedEndsAt =
@@ -2760,24 +2768,30 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       }
 
       let resolvedSprintId = sprintData.id;
+      const existingScopedDb = !isNew
+        ? findProjectScopedDbSprint(
+            dbSprints,
+            { id: sprintData.id || '', name: sprintData.name },
+            scopedProjectId
+          )
+        : undefined;
 
-      if (isNew) {
-        const createRes = await createSprintAction(tenantSlug, {
+      if (existingScopedDb) {
+        const updateRes = await updateSprintAction(tenantSlug, existingScopedDb.id, {
           name: sprintData.name,
           goal: sprintData.goal,
-          project_id: scopedProjectId,
           status: sprintData.status,
           is_active: sprintData.is_active,
           started_at: sprintData.started_at,
           ends_at: sprintData.ends_at,
           committed_points: sprintData.committed_points,
         });
-        if (!createRes.success || !createRes.data) {
-          throw new Error(createRes.error || 'Failed to create sprint');
+        if (!updateRes.success) {
+          throw new Error(updateRes.error || 'Failed to update sprint');
         }
-        resolvedSprintId = createRes.data.id;
-      } else {
-        const updateRes = await updateSprintAction(tenantSlug, sprintData.id as string, {
+        resolvedSprintId = existingScopedDb.id;
+      } else if (!isNew && sprintData.id && UUID_REGEX.test(sprintData.id)) {
+        const updateRes = await updateSprintAction(tenantSlug, sprintData.id, {
           name: sprintData.name,
           goal: sprintData.goal,
           status: sprintData.status,
@@ -2809,6 +2823,22 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
             throw new Error(updateRes.error || 'Failed to update sprint');
           }
         }
+      } else {
+        // New sprint or confirmed settings-only sprint with non-UUID identifier: create directly
+        const createRes = await createSprintAction(tenantSlug, {
+          name: sprintData.name,
+          goal: sprintData.goal,
+          project_id: scopedProjectId,
+          status: sprintData.status,
+          is_active: sprintData.is_active,
+          started_at: sprintData.started_at,
+          ends_at: sprintData.ends_at,
+          committed_points: sprintData.committed_points,
+        });
+        if (!createRes.success || !createRes.data) {
+          throw new Error(createRes.error || 'Failed to create sprint in relational storage');
+        }
+        resolvedSprintId = createRes.data.id;
       }
 
       const existing = [...(projectSettings.sprint_settings?.sprints || [])];
@@ -2840,7 +2870,11 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         existing.push(updatedSprintDef);
       }
 
-      await handleSaveSprints(existing);
+      const syncedIds =
+        resolvedSprintId && resolvedSprintId !== 'new'
+          ? new Set([resolvedSprintId])
+          : undefined;
+      await handleSaveSprints(existing, syncedIds ? { alreadySyncedSprintIds: syncedIds } : undefined);
       await fetchData();
     } catch (err: any) {
       console.error('Failed to save sprint:', err);

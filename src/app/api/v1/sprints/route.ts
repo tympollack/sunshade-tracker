@@ -55,6 +55,7 @@ export async function GET(req: NextRequest) {
       status,
       isActive,
       includeWorkspace,
+      allowBackfill: auth.context.role !== 'viewer',
     });
 
     if (error) {
