@@ -6,6 +6,10 @@ import {
   suggestNextSprintName,
   getConfiguredSprintCadence,
 } from '@/lib/utils/sprintDateUtils';
+import {
+  calculateElapsedRatio,
+  validateSprintIntakePure,
+} from '@/lib/services/sprintGuardrailService';
 import { lintProjectSettings } from '@/lib/project-settings-schema';
 import { SprintDefinition } from '@/types/tracker';
 
@@ -142,6 +146,40 @@ describe('FEAT-TRK-SMART-SPRINT-CADENCE-DATES: sprintDateUtils', () => {
         default_sprint_cadence: 'yearly',
       });
       expect(invalidRes.valid).toBe(false);
+    });
+  });
+
+  describe('BUG_0008: Inclusive date-only sprint elapsed ratio consistency', () => {
+    it('treats date-only ends_at as inclusive calendar day so a 1-week sprint has full 7-day runway', () => {
+      const start = '2027-01-04';
+      const end = calculateSprintEndDate(start, '1_week'); // 2027-01-10
+      expect(end).toBe('2027-01-10');
+
+      // Day 4 of 7 (Jan 8 00:00Z): 4/7 (~0.5714) <= 60% runway
+      const ratio = calculateElapsedRatio(start, end, '2027-01-08T00:00:00Z');
+      expect(ratio).toBeCloseTo(4 / 7, 4);
+      expect(ratio).toBeLessThanOrEqual(0.6);
+
+      const intake = validateSprintIntakePure({
+        sprint: {
+          id: 'sp-1w',
+          name: '1-Week Sprint',
+          status: 'active',
+          is_active: true,
+          started_at: start,
+          ends_at: end,
+          committed_points: 50,
+        },
+        currentSprintItems: [],
+        incomingItem: {
+          id: 'story-1',
+          item_type: 'story',
+          title: 'Day 4 Feature',
+          metadata: { story_points: 5 },
+        },
+        options: { now: '2027-01-08T00:00:00Z' },
+      });
+      expect(intake.valid).toBe(true);
     });
   });
 });

@@ -24,10 +24,6 @@ import {
   getDefaultSprintStartDate,
   suggestNextSprintName,
 } from '@/lib/utils/sprintDateUtils';
-import {
-  listPortfolioSprintsAction,
-  inheritPortfolioSprintsAction,
-} from '@/app/actions/sprintActions';
 import type {
   PortfolioSprintCandidate,
   InheritSprintInput,
@@ -55,6 +51,7 @@ interface ManageSprintsModalProps {
   portfolioSprints?: PortfolioSprintCandidate[];
   onSprintsInherited?: (inherited: SprintDefinition[]) => Promise<void> | void;
   defaultSprintCadence?: SprintCadencePreset | null;
+  destinationSprintNames?: string[];
 }
 
 export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
@@ -71,6 +68,7 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
   portfolioSprints: externalPortfolioSprints,
   onSprintsInherited,
   defaultSprintCadence = null,
+  destinationSprintNames,
 }) => {
   const [localSprints, setLocalSprints] = useState<SprintDefinition[]>([]);
   const [isAdding, setIsAdding] = useState(false);
@@ -85,7 +83,12 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
   const [selectedImportNames, setSelectedImportNames] = useState<Set<string>>(() => new Set());
   const [internalHideCompleted, setInternalHideCompleted] = useState(true);
   const [sessionKeepVisibleIds, setSessionKeepVisibleIds] = useState<Set<string>>(() => new Set());
+  const [sessionAddedNames, setSessionAddedNames] = useState<Set<string>>(() => new Set());
+  const [sessionRemovedNames, setSessionRemovedNames] = useState<Set<string>>(() => new Set());
   const wasOpenRef = useRef(false);
+  const prevProjectIdRef = useRef<string | null | undefined>(projectId);
+  const justCommittedRef = useRef(false);
+  const lastSyncedSprintsRef = useRef<SprintDefinition[]>(sprints);
   const canInheritFromPortfolio = !isAllProjects && Boolean(projectId || externalPortfolioSprints);
   const effectiveHideCompleted = controlledHideCompleted ?? internalHideCompleted;
   const handleToggleHideCompleted = () => {
@@ -108,15 +111,29 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
 
   useEffect(() => {
     const justOpened = isOpen && !wasOpenRef.current;
-    wasOpenRef.current = isOpen;
+    const projectChanged = isOpen && prevProjectIdRef.current !== projectId;
+    const sprintsChanged = sprints !== lastSyncedSprintsRef.current;
+    const shouldSyncAfterCommit = isOpen && justCommittedRef.current && sprintsChanged;
 
-    if (isOpen) {
+    wasOpenRef.current = isOpen;
+    prevProjectIdRef.current = projectId;
+
+    if (!isOpen) {
+      justCommittedRef.current = false;
+      return;
+    }
+
+    if (justOpened || projectChanged || shouldSyncAfterCommit) {
+      lastSyncedSprintsRef.current = sprints;
+      justCommittedRef.current = false;
       setLocalSprints([...sprints]);
       setIsAdding(false);
       setEditingId(null);
       setError(null);
-      if (justOpened) {
+      if (justOpened || projectChanged) {
         setSessionKeepVisibleIds(new Set());
+        setSessionAddedNames(new Set());
+        setSessionRemovedNames(new Set());
         setIsImportOpen(false);
         setSelectedImportNames(new Set());
         setInheritNotice(null);
@@ -127,7 +144,7 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
     }
     // Intentionally omit controlledHideCompleted from deps so toggling visibility does not reset unsaved edits.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, sprints]);
+  }, [isOpen, sprints, projectId]);
 
   useEffect(() => {
     if (!isOpen || !canInheritFromPortfolio) return;
@@ -139,11 +156,23 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
 
     let cancelled = false;
     setIsLoadingPortfolio(true);
-    listPortfolioSprintsAction(tenantSlug, projectId)
-      .then((res) => {
-        if (cancelled) return;
-        if (res.success && Array.isArray(res.data)) {
-          setPortfolioCandidates(res.data);
+    const params = new URLSearchParams({
+      scope: 'portfolio',
+      exclude_project_id: projectId,
+    });
+    fetch(`/api/v1/sprints?${params.toString()}`, {
+      method: 'GET',
+      headers: { 'x-tenant-slug': tenantSlug },
+      credentials: 'include',
+    })
+      .then(async (res) => {
+        if (!res.ok) return null;
+        return res.json();
+      })
+      .then((payload) => {
+        if (cancelled || !payload) return;
+        if (Array.isArray(payload.sprints)) {
+          setPortfolioCandidates(payload.sprints);
         }
       })
       .catch(() => {
@@ -260,8 +289,11 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
     }
 
     setError(null);
+    justCommittedRef.current = false;
 
     if (editingId) {
+      const previousSprint = localSprints.find((s) => s.id === editingId);
+      const oldName = previousSprint?.name?.trim();
       setLocalSprints((prev) =>
         prev.map((s) => {
           if (s.id === editingId) {
@@ -283,6 +315,15 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
           return s;
         })
       );
+      if (oldName && oldName !== trimmedName) {
+        setSessionRemovedNames((prev) => new Set(prev).add(oldName));
+        setSessionAddedNames((prev) => {
+          const next = new Set(prev);
+          next.delete(oldName);
+          next.add(trimmedName);
+          return next;
+        });
+      }
     } else {
       const newSprint: SprintDefinition = {
         id: crypto.randomUUID ? crypto.randomUUID() : `sprint_${Date.now()}`,
@@ -300,12 +341,20 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
         const next = formStatus === 'active' ? prev.map((s) => ({ ...s, is_current: false })) : [...prev];
         return [...next, newSprint];
       });
+      setSessionAddedNames((prev) => new Set(prev).add(trimmedName));
+      setSessionRemovedNames((prev) => {
+        if (!prev.has(trimmedName)) return prev;
+        const next = new Set(prev);
+        next.delete(trimmedName);
+        return next;
+      });
     }
 
     resetForm();
   };
 
   const handleSetActive = (sprintId: string) => {
+    justCommittedRef.current = false;
     setLocalSprints((prev) =>
       prev.map((s) => ({
         ...s,
@@ -316,6 +365,7 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
   };
 
   const handleSetCompleted = (sprintId: string) => {
+    justCommittedRef.current = false;
     setSessionKeepVisibleIds((prev) => new Set(prev).add(sprintId));
     setLocalSprints((prev) =>
       prev.map((s) => (s.id === sprintId ? { ...s, status: 'completed', is_current: false } : s))
@@ -338,12 +388,33 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
       return;
     }
 
+    justCommittedRef.current = false;
+    const removedName = target.name.trim();
+    if (removedName) {
+      setSessionRemovedNames((prev) => new Set(prev).add(removedName));
+      setSessionAddedNames((prev) => {
+        if (!prev.has(removedName)) return prev;
+        const next = new Set(prev);
+        next.delete(removedName);
+        return next;
+      });
+    }
     setLocalSprints((prev) => prev.filter((s) => s.id !== sprintId));
   };
 
-  const localSprintNameSet = new Set(localSprints.map((s) => s.name.trim()));
+  const effectiveDestinationNames = (() => {
+    if (destinationSprintNames !== undefined) {
+      const next = new Set(
+        destinationSprintNames.map((n) => (typeof n === 'string' ? n.trim() : '')).filter(Boolean)
+      );
+      for (const removed of sessionRemovedNames) next.delete(removed);
+      for (const added of sessionAddedNames) next.add(added);
+      return next;
+    }
+    return new Set(localSprints.map((s) => s.name.trim()).filter(Boolean));
+  })();
   const availablePortfolioSprints = portfolioCandidates.filter(
-    (ps) => ps?.name && !localSprintNameSet.has(ps.name.trim())
+    (ps) => ps?.name && !effectiveDestinationNames.has(ps.name.trim())
   );
 
   const handleToggleImportSelect = (sprintName: string) => {
@@ -375,13 +446,26 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
         goal: c.goal || null,
       }));
 
+      justCommittedRef.current = false;
       let inheritedDefs: SprintDefinition[];
       if (tenantSlug && projectId) {
-        const res = await inheritPortfolioSprintsAction(tenantSlug, projectId, inputs);
-        if (!res.success || !res.data) {
-          throw new Error(res.error || 'Failed to inherit portfolio sprints');
+        const resp = await fetch('/api/v1/sprints/inherit', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-tenant-slug': tenantSlug,
+          },
+          credentials: 'include',
+          body: JSON.stringify({
+            project_id: projectId,
+            sprints: inputs,
+          }),
+        });
+        const payload = await resp.json().catch(() => ({}));
+        if (!resp.ok || !Array.isArray(payload?.sprints)) {
+          throw new Error(payload?.error || 'Failed to inherit portfolio sprints');
         }
-        inheritedDefs = res.data.map((rec) => ({
+        inheritedDefs = payload.sprints.map((rec: any) => ({
           id: rec.id,
           project_id: rec.project_id,
           name: rec.name,
@@ -426,6 +510,21 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
         return next;
       });
 
+      setSessionAddedNames((prev) => {
+        const next = new Set(prev);
+        for (const def of inheritedDefs) {
+          if (def.name?.trim()) next.add(def.name.trim());
+        }
+        return next;
+      });
+      setSessionRemovedNames((prev) => {
+        const next = new Set(prev);
+        for (const def of inheritedDefs) {
+          if (def.name?.trim()) next.delete(def.name.trim());
+        }
+        return next;
+      });
+
       setSelectedImportNames((prev) => {
         const next = new Set(prev);
         for (const c of candidates) next.delete(c.name);
@@ -446,10 +545,12 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
   const handleCommitAll = async () => {
     setIsSaving(true);
     setError(null);
+    justCommittedRef.current = true;
     try {
       await onSaveSprints(localSprints);
       onClose();
     } catch (err: any) {
+      justCommittedRef.current = false;
       setError(err.message || 'Failed to save sprints to project settings');
     } finally {
       setIsSaving(false);

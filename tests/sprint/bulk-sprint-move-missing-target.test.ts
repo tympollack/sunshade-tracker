@@ -451,4 +451,72 @@ describe('BUG-TRK-BULK-SPRINT-MOVE-SILENT-FAIL: Cross-Project Bulk Sprint Move T
       expect(updateSpy).not.toHaveBeenCalled();
     });
   });
+
+  describe('BUG_0007: Same-project legacy item-only sprint allowance in All Projects view', () => {
+    it('allows single-project moves to an unconfigured legacy sprint existing in that project while blocking cross-project legacy moves', () => {
+      const itemA = makeItem({
+        id: 'item-a',
+        project_id: projA,
+        metadata: { sprint: 'Legacy Sprint' },
+      });
+      const itemA2 = makeItem({
+        id: 'item-a2',
+        project_id: projA,
+        metadata: {},
+      });
+      const itemB = makeItem({
+        id: 'item-b',
+        project_id: projB,
+        metadata: {},
+      });
+      const allItems = [itemA, itemA2, itemB];
+
+      // Moving itemA2 within projA to projA's legacy string 'Legacy Sprint' (not in settings/tracker.sprints)
+      const isLegacySameProject = true;
+      const singleProjValidation = validateSprintMoveIntake({
+        itemsToMove: [itemA2],
+        allItems,
+        targetSprintName: 'Legacy Sprint',
+        resolveTargetSprint: (name, projectId) =>
+          resolveTargetSprint({
+            targetSprintName: name,
+            targetProjectId: projectId,
+            dbSprints: [],
+            projectSettings: settingsBEmpty,
+            allProjects: [
+              { id: projA, settings: settingsBEmpty },
+              { id: projB, settings: settingsBEmpty },
+            ],
+            isAllProjects: true,
+          }),
+        getProjectSettings: () => settingsBEmpty,
+        requireTargetSprint: !isLegacySameProject,
+      });
+      expect(singleProjValidation.ok).toBe(true);
+
+      // Moving itemB to 'Legacy Sprint' (which only exists in projA, not projB) still enforces target existence
+      const crossProjValidation = validateSprintMoveIntake({
+        itemsToMove: [itemB],
+        allItems,
+        targetSprintName: 'Legacy Sprint',
+        resolveTargetSprint: (name, projectId) =>
+          resolveTargetSprint({
+            targetSprintName: name,
+            targetProjectId: projectId,
+            dbSprints: [],
+            projectSettings: settingsBEmpty,
+            allProjects: [
+              { id: projA, settings: settingsBEmpty },
+              { id: projB, settings: settingsBEmpty },
+            ],
+            isAllProjects: true,
+          }),
+        getProjectSettings: () => settingsBEmpty,
+        requireTargetSprint: true,
+        getProjectName: (id) => (id === projB ? 'Project Beta' : String(id)),
+      });
+      expect(crossProjValidation.ok).toBe(false);
+      expect(crossProjValidation.error).toContain('Project Beta');
+    });
+  });
 });

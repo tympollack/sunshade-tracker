@@ -31,6 +31,20 @@ export async function GET(req: NextRequest) {
       } catch {}
     }
 
+    const scope = searchParams.get('scope');
+    if (scope === 'portfolio') {
+      const excludeProjectId = searchParams.get('exclude_project_id') || projectId || undefined;
+      const { data, error } = await SprintRelationalService.listPortfolioSprints(tenant.id, {
+        excludeProjectId,
+      });
+
+      if (error) {
+        return NextResponse.json({ error }, { status: 400 });
+      }
+
+      return NextResponse.json({ sprints: data });
+    }
+
     const status = searchParams.get('status') || undefined;
     const isActiveParam = searchParams.get('is_active');
     const isActive = isActiveParam !== null ? isActiveParam === 'true' : undefined;

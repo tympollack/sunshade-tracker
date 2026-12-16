@@ -767,26 +767,29 @@ export class SprintRelationalService {
       }
 
       let projectsList: any[] = [];
-      try {
-        let projQuery: any = supabaseAdmin
-          .from('projects')
-          .select('id, name, slug, settings')
-          .eq('tenant_id', tenantId);
-        if (typeof projQuery.is === 'function') {
-          projQuery = projQuery.is('deleted_at', null);
-        }
-        const { data: projs } = await projQuery;
-        if (Array.isArray(projs)) {
-          projectsList = projs;
-        }
-      } catch {
-        projectsList = [];
+      let projectsLoaded = false;
+      let projQuery: any = supabaseAdmin
+        .from('projects')
+        .select('id, name, slug, settings, deleted_at')
+        .eq('tenant_id', tenantId);
+      if (typeof projQuery.is === 'function') {
+        projQuery = projQuery.is('deleted_at', null);
+      }
+      const { data: projs, error: projErr } = await projQuery;
+      if (projErr) {
+        return { data: null, error: projErr.message };
+      }
+      if (Array.isArray(projs)) {
+        projectsLoaded = true;
+        projectsList = projs.filter((p: any) => p && !p.deleted_at);
       }
 
+      const activeProjectIds = new Set<string>();
       const projectNameById = new Map<string, string>();
       const existingNamesInTarget = new Set<string>();
       for (const proj of projectsList) {
         if (!proj?.id) continue;
+        activeProjectIds.add(proj.id);
         projectNameById.set(proj.id, proj.name || proj.slug || proj.id);
         if (options?.excludeProjectId && proj.id === options.excludeProjectId) {
           const settingsSprints = proj.settings?.sprint_settings?.sprints;
@@ -833,7 +836,19 @@ export class SprintRelationalService {
       const normalizeDate = (val: any): string | null => {
         if (!val || typeof val !== 'string') return null;
         const trimmed = val.trim();
-        return trimmed ? trimmed.slice(0, 10) : null;
+        if (!/^\d{4}-\d{2}-\d{2}/.test(trimmed)) return null;
+        const dateOnly = trimmed.slice(0, 10);
+        const [y, m, d] = dateOnly.split('-').map(Number);
+        const dt = new Date(Date.UTC(y, m - 1, d));
+        if (
+          isNaN(dt.getTime()) ||
+          dt.getUTCFullYear() !== y ||
+          dt.getUTCMonth() !== m - 1 ||
+          dt.getUTCDate() !== d
+        ) {
+          return null;
+        }
+        return dateOnly;
       };
 
       const scoreCandidate = (rec: any): number => {
@@ -848,6 +863,10 @@ export class SprintRelationalService {
 
       for (const rec of allRecords) {
         if (!rec?.name || typeof rec.name !== 'string') continue;
+        if (rec.deleted_at) continue;
+        if (rec.project_id && projectsLoaded && !activeProjectIds.has(rec.project_id)) {
+          continue;
+        }
         const trimmedName = rec.name.trim();
         if (!trimmedName) continue;
 
@@ -894,14 +913,21 @@ export class SprintRelationalService {
           const incomingScore = scoreCandidate(rec);
           const prevScore = (existing as any)._score ?? 0;
           if (incomingScore > prevScore) {
+            const prevStartDate = existing.start_date;
+            const prevEndDate = existing.end_date;
+            const prevGoal = existing.goal;
             existing.id = String(rec.id || existing.id);
             existing.status = normalizedStatus;
             existing.project_id = rec.project_id || null;
+            existing.start_date = startDate ?? prevStartDate;
+            existing.end_date = endDate ?? prevEndDate;
+            existing.goal = goal ?? prevGoal;
             (existing as any)._score = incomingScore;
+          } else {
+            if (!existing.start_date && startDate) existing.start_date = startDate;
+            if (!existing.end_date && endDate) existing.end_date = endDate;
+            if (!existing.goal && goal) existing.goal = goal;
           }
-          if (!existing.start_date && startDate) existing.start_date = startDate;
-          if (!existing.end_date && endDate) existing.end_date = endDate;
-          if (!existing.goal && goal) existing.goal = goal;
         }
       }
 
@@ -947,12 +973,67 @@ export class SprintRelationalService {
         return { data: null, error: 'Target project not found in this workspace' };
       }
 
-      // Deduplicate incoming sprints by trimmed name
-      const uniqueInputs = new Map<string, InheritSprintInput>();
+      // Deduplicate & strictly pre-validate all incoming sprints before any write
+      const uniqueInputs = new Map<
+        string,
+        {
+          name: string;
+          status: 'planned' | 'active' | 'completed' | 'unplanned';
+          isActive: boolean;
+          startedAt: string | null;
+          endsAt: string | null;
+          goal: string | null;
+        }
+      >();
       for (const s of sprintsToInherit) {
         const trimmedName = typeof s?.name === 'string' ? s.name.trim() : '';
         if (!trimmedName) continue;
-        uniqueInputs.set(trimmedName, { ...s, name: trimmedName });
+
+        const rawStatus =
+          s.status !== undefined && s.status !== null
+            ? String(s.status).toLowerCase().trim()
+            : 'planned';
+        const rawStart = s.started_at ?? s.start_date ?? null;
+        const rawEnd = s.ends_at ?? s.end_date ?? null;
+        const startedAt =
+          typeof rawStart === 'string' && rawStart.trim() === '' ? null : rawStart;
+        const endsAt =
+          typeof rawEnd === 'string' && rawEnd.trim() === '' ? null : rawEnd;
+        const goal =
+          s.goal !== undefined && s.goal !== null && String(s.goal).trim() !== ''
+            ? String(s.goal).trim()
+            : null;
+
+        const validationErr = validateSprintInput(
+          {
+            name: trimmedName,
+            project_id: projectId,
+            status: rawStatus as any,
+            started_at: startedAt,
+            ends_at: endsAt,
+            goal,
+          },
+          false
+        );
+        if (validationErr) {
+          return { data: null, error: `Invalid sprint "${trimmedName}": ${validationErr}` };
+        }
+        if (startedAt && endsAt && Date.parse(startedAt) > Date.parse(endsAt)) {
+          return {
+            data: null,
+            error: `Invalid sprint "${trimmedName}": start date cannot be after end date`,
+          };
+        }
+
+        const status = rawStatus as 'planned' | 'active' | 'completed' | 'unplanned';
+        uniqueInputs.set(trimmedName, {
+          name: trimmedName,
+          status,
+          isActive: status === 'active',
+          startedAt,
+          endsAt,
+          goal,
+        });
       }
       if (uniqueInputs.size === 0) {
         return { data: null, error: 'Selected sprints must have valid names' };
@@ -977,18 +1058,42 @@ export class SprintRelationalService {
       }
 
       const syncedRecords: RelationalSprintRecord[] = [];
+      const rollbackOps: Array<
+        | { kind: 'insert'; id: string }
+        | { kind: 'update'; id: string; previous: RelationalSprintRecord }
+      > = [];
 
-      for (const [trimmedName, input] of uniqueInputs.entries()) {
-        const rawStatus = String(input.status || 'planned').toLowerCase().trim();
-        const status: 'planned' | 'active' | 'completed' | 'unplanned' =
-          ALLOWED_SPRINT_STATUSES.has(rawStatus)
-            ? (rawStatus as 'planned' | 'active' | 'completed' | 'unplanned')
-            : 'planned';
-        const isActive = status === 'active';
-        const startedAt = input.started_at ?? input.start_date ?? null;
-        const endsAt = input.ends_at ?? input.end_date ?? null;
-        const goal = input.goal !== undefined ? (input.goal || null) : null;
+      const rollbackWrites = async () => {
+        for (let i = rollbackOps.length - 1; i >= 0; i -= 1) {
+          const op = rollbackOps[i];
+          try {
+            if (op.kind === 'insert') {
+              await supabaseAdmin
+                .from('sprints')
+                .delete()
+                .eq('tenant_id', tenantId)
+                .eq('id', op.id);
+            } else {
+              await supabaseAdmin
+                .from('sprints')
+                .update({
+                  goal: op.previous.goal ?? null,
+                  status: op.previous.status,
+                  is_active: op.previous.is_active,
+                  started_at: op.previous.started_at ?? null,
+                  ends_at: op.previous.ends_at ?? null,
+                })
+                .eq('tenant_id', tenantId)
+                .eq('id', op.id);
+            }
+          } catch {
+            // Continue best-effort rollback across remaining operations
+          }
+        }
+      };
 
+      for (const [trimmedName, normalized] of uniqueInputs.entries()) {
+        const { status, isActive, startedAt, endsAt, goal } = normalized;
         const existingRow = existingByName.get(trimmedName);
         if (existingRow) {
           const { data: updated, error: updErr } = await supabaseAdmin
@@ -1005,9 +1110,11 @@ export class SprintRelationalService {
             .select()
             .single();
 
-          if (updErr) {
-            return { data: null, error: updErr.message };
+          if (updErr || !updated) {
+            await rollbackWrites();
+            return { data: null, error: updErr?.message || 'Failed to update inherited sprint' };
           }
+          rollbackOps.push({ kind: 'update', id: existingRow.id, previous: existingRow });
           syncedRecords.push(updated as RelationalSprintRecord);
         } else {
           const { data: inserted, error: insErr } = await supabaseAdmin
@@ -1027,18 +1134,40 @@ export class SprintRelationalService {
             .select()
             .single();
 
-          if (insErr) {
-            return { data: null, error: insErr.message };
+          if (insErr || !inserted) {
+            await rollbackWrites();
+            return { data: null, error: insErr?.message || 'Failed to insert inherited sprint' };
           }
+          rollbackOps.push({ kind: 'insert', id: (inserted as RelationalSprintRecord).id });
           syncedRecords.push(inserted as RelationalSprintRecord);
         }
       }
 
-      // Mirror inherited sprints into project.settings.sprint_settings.sprints idempotently
-      try {
-        const currentSettings = (proj.settings && typeof proj.settings === 'object') ? proj.settings : {};
+      // Mirror inherited sprints into project.settings.sprint_settings.sprints using a fresh read + optimistic CAS
+      const maxCasAttempts = 3;
+      let settingsPersisted = false;
+      for (let attempt = 0; attempt < maxCasAttempts; attempt += 1) {
+        let latestQuery: any = supabaseAdmin
+          .from('projects')
+          .select('id, settings, updated_at')
+          .eq('id', projectId)
+          .eq('tenant_id', tenantId);
+        if (typeof latestQuery.is === 'function') {
+          latestQuery = latestQuery.is('deleted_at', null);
+        }
+        const { data: latestProj, error: latestErr } = await latestQuery.maybeSingle();
+        if (latestErr || !latestProj) {
+          await rollbackWrites();
+          return {
+            data: null,
+            error: latestErr?.message || 'Target project not found while updating settings',
+          };
+        }
+
+        const currentSettings =
+          latestProj.settings && typeof latestProj.settings === 'object' ? latestProj.settings : {};
         const currentSprintSettings =
-          (currentSettings.sprint_settings && typeof currentSettings.sprint_settings === 'object')
+          currentSettings.sprint_settings && typeof currentSettings.sprint_settings === 'object'
             ? currentSettings.sprint_settings
             : {};
         const existingSettingsSprints: any[] = Array.isArray(currentSprintSettings.sprints)
@@ -1083,13 +1212,46 @@ export class SprintRelationalService {
           },
         };
 
-        await supabaseAdmin
+        const updChain: any = supabaseAdmin
           .from('projects')
-          .update({ settings: nextSettings })
+          .update({ settings: nextSettings, updated_at: new Date().toISOString() })
           .eq('id', projectId)
           .eq('tenant_id', tenantId);
-      } catch {
-        // Non-fatal if settings update fails in minimal test doubles; relational sprints are authoritative
+
+        if (
+          latestProj.updated_at &&
+          typeof updChain.eq === 'function' &&
+          typeof updChain.select === 'function'
+        ) {
+          const { data: casRows, error: casErr } = await updChain
+            .eq('updated_at', latestProj.updated_at)
+            .select('id');
+          if (casErr) {
+            await rollbackWrites();
+            return { data: null, error: casErr.message };
+          }
+          if (Array.isArray(casRows) && casRows.length === 0) {
+            continue;
+          }
+          settingsPersisted = true;
+          break;
+        } else {
+          const updRes = await updChain;
+          if (updRes?.error) {
+            await rollbackWrites();
+            return { data: null, error: updRes.error.message };
+          }
+          settingsPersisted = true;
+          break;
+        }
+      }
+
+      if (!settingsPersisted) {
+        await rollbackWrites();
+        return {
+          data: null,
+          error: 'Concurrent modification while saving project settings; please retry',
+        };
       }
 
       return { data: syncedRecords, error: null };

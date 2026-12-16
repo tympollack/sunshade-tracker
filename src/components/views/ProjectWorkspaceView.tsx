@@ -1109,6 +1109,21 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     [dbSprints, projectSettings.sprint_settings?.sprints, allProjects]
   );
 
+  const isExistingLegacySprintInProject = useCallback(
+    (sprintName: string, targetProjectId: string | null | undefined): boolean => {
+      if (!sprintName || !targetProjectId) return false;
+      const trimmed = sprintName.trim();
+      if (!trimmed) return false;
+      return items.some(
+        (it) =>
+          it.project_id === targetProjectId &&
+          typeof it.metadata?.sprint === 'string' &&
+          it.metadata.sprint.trim() === trimmed
+      );
+    },
+    [items]
+  );
+
   const getProjectDisplayName = useCallback(
     (projId: string | null): string => {
       if (!projId) return 'Unknown project';
@@ -2041,6 +2056,12 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
 
     if (targetSprintName) {
       const targetProjectIdsForMove = new Set(mutableItems.map((it) => it.project_id).filter(Boolean));
+      const singleProjectIdForMove =
+        targetProjectIdsForMove.size === 1 ? Array.from(targetProjectIdsForMove)[0] : null;
+      const isLegacySameProject =
+        Boolean(singleProjectIdForMove) &&
+        !isConfiguredWorkspaceSprint(targetSprintName) &&
+        isExistingLegacySprintInProject(targetSprintName, singleProjectIdForMove);
       const validation = validateSprintMoveIntake({
         itemsToMove: mutableItems,
         allItems: items,
@@ -2048,7 +2069,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         resolveTargetSprint: resolveTargetSprintCallback,
         getProjectSettings: getItemProjectSettings,
         requireTargetSprint:
-          isAllProjects ||
+          (isAllProjects && !isLegacySameProject) ||
           targetProjectIdsForMove.size > 1 ||
           isConfiguredWorkspaceSprint(targetSprintName),
         getProjectName: getProjectDisplayName,
@@ -2919,6 +2940,12 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     const targetProjectIds = new Set(mutableItems.map((it) => it.project_id).filter(Boolean));
 
     if (targetSprintName) {
+      const singleProjectIdForMove =
+        targetProjectIds.size === 1 ? Array.from(targetProjectIds)[0] : null;
+      const isLegacySameProject =
+        Boolean(singleProjectIdForMove) &&
+        !isConfiguredWorkspaceSprint(targetSprintName) &&
+        isExistingLegacySprintInProject(targetSprintName, singleProjectIdForMove);
       const validation = validateSprintMoveIntake({
         itemsToMove: mutableItems,
         allItems: items,
@@ -2926,7 +2953,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         resolveTargetSprint: resolveTargetSprintCallback,
         getProjectSettings: getItemProjectSettings,
         requireTargetSprint:
-          isAllProjects ||
+          (isAllProjects && !isLegacySameProject) ||
           targetProjectIds.size > 1 ||
           isConfiguredWorkspaceSprint(targetSprintName),
         getProjectName: getProjectDisplayName,

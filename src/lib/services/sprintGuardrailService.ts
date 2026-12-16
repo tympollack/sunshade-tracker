@@ -196,6 +196,27 @@ export function isSprintActive(sprint?: Partial<SprintScopeData> | null): boolea
   return st === 'active' || st === 'in_progress';
 }
 
+function parseSprintEndBoundaryMs(endsAt: string | number | Date): number {
+  if (typeof endsAt === 'string') {
+    const trimmed = endsAt.trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+      const [y, m, d] = trimmed.split('-').map(Number);
+      const check = new Date(Date.UTC(y, m - 1, d));
+      if (
+        isNaN(check.getTime()) ||
+        check.getUTCFullYear() !== y ||
+        check.getUTCMonth() !== m - 1 ||
+        check.getUTCDate() !== d
+      ) {
+        return NaN;
+      }
+      // Date-only sprint end dates are inclusive calendar days ending at midnight the next UTC day.
+      return Date.UTC(y, m - 1, d + 1);
+    }
+  }
+  return new Date(endsAt).getTime();
+}
+
 /**
  * Calculates elapsed sprint ratio: (now - started_at) / (ends_at - started_at).
  * Returns a number between 0.0 and 1.0 (or greater if past ends_at).
@@ -208,7 +229,7 @@ export function calculateElapsedRatio(
   if (!startedAt || !endsAt) return 0.0;
 
   const startMs = new Date(startedAt).getTime();
-  const endMs = new Date(endsAt).getTime();
+  const endMs = parseSprintEndBoundaryMs(endsAt);
   const nowMs = nowTime ? new Date(nowTime).getTime() : Date.now();
 
   if (isNaN(startMs) || isNaN(endMs) || isNaN(nowMs)) return 0.0;
