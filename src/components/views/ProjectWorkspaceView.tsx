@@ -28,6 +28,9 @@ import { useTabUrlSync } from '@/components/rev_trk_02';
 import { detectSchemaDeviations, SchemaDeviation } from '@/lib/schema-deviation';
 import {
   collectAvailableSprintNames,
+  collectProjectEditableSprintDefs,
+  findProjectScopedDbSprint,
+  isDbSprintInProjectScope,
   isItemImmutableDueToCompletedSprint,
   calculateSprintLeafPoints,
   getItemWorkMetric,
@@ -219,6 +222,15 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     initialItemRef: requestedItem,
     tenantSlug,
   });
+
+  const inspectorItemsRef = useRef<Map<string, WorkItem>>(new Map());
+  const handleHydratedAssociatedItems = useCallback((hydrated: WorkItem[]) => {
+    for (const it of hydrated) {
+      if (it?.id) {
+        inspectorItemsRef.current.set(it.id, it);
+      }
+    }
+  }, []);
 
   const [selectedSprintForEdit, setSelectedSprintForEdit] = useState<Partial<SprintDefinition> | null>(null);
   const [treeSelectedProjectId, setTreeSelectedProjectId] = useState<string | null>(null);
@@ -1000,11 +1012,25 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
           ...(s.metadata || {}),
           ...(existing?.metadata?.summary ? { summary: existing.metadata.summary } : {}),
         };
-        const preservedId = (existing?.id && UUID_REGEX.test(existing.id))
-          ? existing.id
-          : (s.id && UUID_REGEX.test(s.id))
-          ? s.id
-          : existing?.id || s.id;
+        const existingInCurrentScope =
+          Boolean(existing?.id) &&
+          (isAllProjects || !currentProjectId || existing?.project_id === currentProjectId);
+        const settingsHasOwnValidId =
+          Boolean(s.id) &&
+          UUID_REGEX.test(s.id) &&
+          (isAllProjects ||
+            !currentProjectId ||
+            !dbSprints.some((dbS) => dbS.id === s.id && !isDbSprintInProjectScope(dbS, currentProjectId)));
+        const preservedId =
+          existingInCurrentScope && existing?.id && UUID_REGEX.test(existing.id)
+            ? existing.id
+            : settingsHasOwnValidId
+            ? s.id
+            : existingInCurrentScope
+            ? existing?.id || s.id
+            : s.id && !dbSprints.some((dbS) => dbS.id === s.id && !isDbSprintInProjectScope(dbS, currentProjectId))
+            ? s.id
+            : s.name;
         map.set(
           s.name,
           existing
@@ -1012,6 +1038,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
                 ...existing,
                 ...s,
                 id: preservedId,
+                project_id: existingInCurrentScope ? existing.project_id : s.project_id || currentProjectId || undefined,
                 start_date: s.start_date !== undefined ? s.start_date : existing.start_date,
                 end_date: s.end_date !== undefined ? s.end_date : existing.end_date,
                 started_at: s.started_at !== undefined ? s.started_at : existing.started_at,
@@ -1036,6 +1063,17 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     });
 
     return Array.from(map.values());
+  }, [dbSprints, projectSettings.sprint_settings?.sprints, items, isAllProjects, currentProjectId]);
+
+  // Project-owned editable sprint list (excludes workspace-wide templates from single-project management)
+  const editableSprintDefs = useMemo<SprintDefinition[]>(() => {
+    return collectProjectEditableSprintDefs({
+      dbSprints,
+      settingsSprints: projectSettings.sprint_settings?.sprints || [],
+      items,
+      isAllProjects,
+      currentProjectId,
+    });
   }, [dbSprints, projectSettings.sprint_settings?.sprints, items, isAllProjects, currentProjectId]);
 
   // Preserve project-scoped sprint definitions before name deduplication so All Projects
@@ -2517,11 +2555,29 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
 
   const handleSaveSprints = async (sprints: SprintDefinition[]) => {
     if (isReadOnly) return;
+    const currentProj = allProjects.find((p) => p.slug === projectSlug);
+    const scopedProjectId = !isAllProjects ? (currentProj?.id ?? currentProjectId) : undefined;
+
+    // Strip out-of-scope relational IDs (e.g. workspace-wide templates) so project writes never mutate shared sprints
+    const sanitizedSprints = sprints.map((s) => {
+      const outOfScopeMatch = s.id
+        ? dbSprints.find((dbS) => dbS.id === s.id && !isDbSprintInProjectScope(dbS, scopedProjectId))
+        : undefined;
+      if (outOfScopeMatch) {
+        return {
+          ...s,
+          id: s.name,
+          project_id: scopedProjectId,
+        };
+      }
+      return s;
+    });
+
     const newSettings: ProjectSettings = normalizeProjectSettings({
       ...projectSettings,
       sprint_settings: {
         ...projectSettings.sprint_settings,
-        sprints,
+        sprints: sanitizedSprints,
       },
     });
     setProjectSettings(newSettings);
@@ -2535,15 +2591,11 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         const errJson = await res.json().catch(() => ({}));
         throw new Error(errJson.error || `Failed to save sprint settings (${res.status})`);
       } else {
-        // Synchronize with tracker.sprints table
-        const currentProj = allProjects.find((p) => p.slug === projectSlug);
-        const scopedProjectId = currentProj?.id;
-
-        // 1. Delete sprints removed from the sprint list
+        // Synchronize with tracker.sprints table strictly within target project scope
         const toDelete = dbSprints.filter(
           (dbS) =>
-            (scopedProjectId ? dbS.project_id === scopedProjectId : !dbS.project_id) &&
-            !sprints.some((s) => s.id === dbS.id || s.name === dbS.name)
+            isDbSprintInProjectScope(dbS, scopedProjectId) &&
+            !sanitizedSprints.some((s) => s.id === dbS.id || s.name === dbS.name)
         );
         for (const sDel of toDelete) {
           const delRes = await deleteSprintAction(tenantSlug, sDel.id);
@@ -2553,23 +2605,14 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         }
 
         // 2. Synchronize active and modified sprints
-        for (const s of sprints) {
+        for (const s of sanitizedSprints) {
           const resolvedStartedAt =
             s.start_date !== undefined ? (s.start_date || null) : (s.started_at || null);
           const resolvedEndsAt =
             s.end_date !== undefined ? (s.end_date || null) : (s.ends_at || null);
 
-          const targetProjectId = scopedProjectId || s.project_id;
-          const existingInDb = dbSprints.find((dbS) => {
-            if (s.id && dbS.id === s.id) return true;
-            if (dbS.name === s.name) {
-              if (targetProjectId) {
-                return dbS.project_id === targetProjectId;
-              }
-              return !dbS.project_id;
-            }
-            return false;
-          });
+          const targetProjectId = scopedProjectId ?? s.project_id;
+          const existingInDb = findProjectScopedDbSprint(dbSprints, s, targetProjectId);
           if (existingInDb) {
             const updateRes = await updateSprintAction(tenantSlug, existingInDb.id, {
               name: s.name,
@@ -2587,7 +2630,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
             const createRes = await createSprintAction(tenantSlug, {
               name: s.name,
               goal: s.goal || null,
-              project_id: currentProj?.id,
+              project_id: scopedProjectId,
               status: s.status,
               is_active: s.status === 'active',
               started_at: resolvedStartedAt,
@@ -2618,11 +2661,15 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       override_guard?: boolean;
       override_capacity?: boolean;
     }
-  ) => {
-    await executeWorkspaceFieldMutation({
+  ): Promise<WorkItem | void> => {
+    const fallbackItem =
+      inspectorItemsRef.current.get(id) ||
+      (selectedDrawerItem?.id === id ? selectedDrawerItem : undefined);
+    const updatedItem = await executeWorkspaceFieldMutation({
       id,
       updates,
       items: itemsRef.current,
+      fallbackItem,
       setItems,
       apiFetch,
       getItemProjectSettings,
@@ -2634,13 +2681,33 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       tenantSlug,
       currentProjectId,
     });
+    if (updatedItem) {
+      inspectorItemsRef.current.set(id, updatedItem);
+      if (selectedDrawerItem?.id === id && !itemsRef.current.some((it) => it.id === id)) {
+        selectDrawerItem(updatedItem);
+      }
+    }
+    return updatedItem;
   };
 
   const handleSaveSprintLifecycle = async (sprintData: Partial<SprintDefinition>) => {
     try {
       if (!sprintData.name) return;
       const currentProj = allProjects.find((p) => p.slug === projectSlug);
+      const scopedProjectId = !isAllProjects ? (currentProj?.id ?? currentProjectId) : undefined;
       const isNew = !sprintData.id || sprintData.id === 'new';
+
+      if (!isNew && scopedProjectId) {
+        const matchedDb = dbSprints.find((dbS) => dbS.id === sprintData.id);
+        if (
+          (matchedDb && !isDbSprintInProjectScope(matchedDb, scopedProjectId)) ||
+          sprintData.project_id === null
+        ) {
+          throw new Error(
+            'Workspace-wide sprint templates cannot be edited from a single project.'
+          );
+        }
+      }
 
       let resolvedSprintId = sprintData.id;
 
@@ -2648,7 +2715,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         const createRes = await createSprintAction(tenantSlug, {
           name: sprintData.name,
           goal: sprintData.goal,
-          project_id: currentProj?.id,
+          project_id: scopedProjectId,
           status: sprintData.status,
           is_active: sprintData.is_active,
           started_at: sprintData.started_at,
@@ -2676,7 +2743,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
             const createRes = await createSprintAction(tenantSlug, {
               name: sprintData.name,
               goal: sprintData.goal,
-              project_id: currentProj?.id,
+              project_id: scopedProjectId,
               status: sprintData.status,
               is_active: sprintData.is_active,
               started_at: sprintData.started_at,
@@ -2733,6 +2800,17 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
 
   const handleDeleteSprintLifecycle = async (sprintId: string) => {
     try {
+      const currentProj = allProjects.find((p) => p.slug === projectSlug);
+      const scopedProjectId = !isAllProjects ? (currentProj?.id ?? currentProjectId) : undefined;
+      if (scopedProjectId) {
+        const matchedDb = dbSprints.find((dbS) => dbS.id === sprintId || dbS.name === sprintId);
+        if (matchedDb && !isDbSprintInProjectScope(matchedDb, scopedProjectId)) {
+          throw new Error(
+            'Workspace-wide sprint templates cannot be deleted from a single project.'
+          );
+        }
+      }
+
       const targetSprint =
         (projectSettings.sprint_settings?.sprints || []).find(
           (s) => s.id === sprintId || s.name === sprintId
@@ -4645,6 +4723,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
               onSelectItem={(target) => selectDrawerItem(target)}
               onCreateChildTask={async (payload) => await handleCreateItem(payload)}
               onRefresh={fetchData}
+              onHydratedAssociatedItems={handleHydratedAssociatedItems}
               currentUser={currentUser}
             />
           ) : selectedSprintForEdit ? (
@@ -4685,6 +4764,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
           onSelectItem={(target) => selectDrawerItem(target)}
           onCreateChildTask={async (payload) => await handleCreateItem(payload)}
           onRefresh={fetchData}
+          onHydratedAssociatedItems={handleHydratedAssociatedItems}
           currentUser={currentUser}
         />
       )}
@@ -4774,6 +4854,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         setIsManageSprintsOpen={setIsManageSprintsOpen}
         handleSaveSprints={handleSaveSprints}
         availableSprintDefs={availableSprintDefs}
+        editableSprintDefs={editableSprintDefs}
         hideCompletedSprints={hideCompletedSprints}
         onToggleHideCompletedSprints={handleToggleHideCompletedSprints}
         isSearchOpen={isSearchOpen}

@@ -147,6 +147,7 @@ export async function executeWorkspaceAssigneeMutation(params: {
   newAssignee: string | null;
   options?: { override_guard?: boolean; override_capacity?: boolean };
   items: WorkItem[];
+  fallbackItem?: WorkItem;
   setItems: React.Dispatch<React.SetStateAction<WorkItem[]>>;
   apiFetch: (path: string, init?: RequestInit) => Promise<Response>;
   isWorkspaceAdmin: boolean;
@@ -259,6 +260,7 @@ export async function executeWorkspaceFieldMutation(params: {
     override_capacity?: boolean;
   };
   items: WorkItem[];
+  fallbackItem?: WorkItem;
   setItems: React.Dispatch<React.SetStateAction<WorkItem[]>>;
   apiFetch: (path: string, init?: RequestInit) => Promise<Response>;
   getItemProjectSettings: (item: WorkItem) => ProjectSettings;
@@ -274,11 +276,12 @@ export async function executeWorkspaceFieldMutation(params: {
   fetchData: () => Promise<void> | void;
   tenantSlug: string;
   currentProjectId?: string;
-}): Promise<void> {
+}): Promise<WorkItem | void> {
   const {
     id,
     updates,
     items,
+    fallbackItem,
     setItems,
     apiFetch,
     getItemProjectSettings,
@@ -291,7 +294,7 @@ export async function executeWorkspaceFieldMutation(params: {
     currentProjectId,
   } = params;
 
-  const originalItem = items.find((it) => it.id === id);
+  const originalItem = items.find((it) => it.id === id) || fallbackItem;
   if (!originalItem) return;
 
   const { override_guard: _overrideGuard, override_capacity: _overrideCap, ...cleanUpdates } = updates;
@@ -391,6 +394,7 @@ export async function executeWorkspaceFieldMutation(params: {
       tenantSlug,
       projectId: currentProjectId,
     });
+    return data?.item as WorkItem | undefined;
   } catch (err: any) {
     if (!(err instanceof ItemMutationError)) {
       setItems((prev) => prev.map(rollbackItemUpdates));

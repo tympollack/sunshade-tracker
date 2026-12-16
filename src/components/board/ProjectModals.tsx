@@ -88,6 +88,7 @@ export interface ProjectModalsProps {
   setIsManageSprintsOpen: (open: boolean) => void;
   handleSaveSprints: (sprints: SprintDefinition[]) => Promise<void>;
   availableSprintDefs?: SprintDefinition[];
+  editableSprintDefs?: SprintDefinition[];
   hideCompletedSprints?: boolean;
   onToggleHideCompletedSprints?: () => void;
   // Global Search
@@ -167,6 +168,7 @@ export function ProjectModals(props: ProjectModalsProps) {
     setIsManageSprintsOpen,
     handleSaveSprints,
     availableSprintDefs,
+    editableSprintDefs,
     hideCompletedSprints,
     onToggleHideCompletedSprints,
     isSearchOpen,
@@ -327,7 +329,7 @@ export function ProjectModals(props: ProjectModalsProps) {
       <ManageSprintsModal
         isOpen={!isReadOnly && isManageSprintsOpen}
         onClose={() => setIsManageSprintsOpen(false)}
-        sprints={availableSprintDefs || projectSettings.sprint_settings?.sprints || []}
+        sprints={editableSprintDefs || availableSprintDefs || projectSettings.sprint_settings?.sprints || []}
         onSaveSprints={handleSaveSprints}
         items={items}
         hideCompletedSprints={hideCompletedSprints}

@@ -16,7 +16,8 @@ export interface MobileItemBottomSheetProps {
       override_guard?: boolean;
       override_capacity?: boolean;
     }
-  ) => Promise<void> | void;
+  ) => Promise<WorkItem | void> | void;
+  onHydratedAssociatedItems?: (items: WorkItem[]) => void;
   onExpandFull?: (item: WorkItem) => void;
   availableStatuses?: StatusDefinition[];
   availableSprints?: string[];

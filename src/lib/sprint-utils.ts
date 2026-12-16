@@ -353,6 +353,139 @@ export function collectAvailableSprintNames(params: {
 }
 
 /**
+ * Checks whether a relational sprint row belongs to the target project scope
+ * (or workspace-wide scope when no project ID is targeted).
+ */
+export function isDbSprintInProjectScope(
+  dbSprint: SprintDefinition,
+  scopedProjectId?: string | null
+): boolean {
+  return scopedProjectId ? dbSprint.project_id === scopedProjectId : !dbSprint.project_id;
+}
+
+/**
+ * Finds a relational sprint row strictly within the target project scope.
+ * Prevents project-level edits from matching workspace-wide templates (`project_id == null`)
+ * or sprints owned by other projects.
+ */
+export function findProjectScopedDbSprint(
+  dbSprints: SprintDefinition[],
+  candidate: Pick<SprintDefinition, 'id' | 'name'>,
+  scopedProjectId?: string | null
+): SprintDefinition | undefined {
+  return dbSprints.find((dbS) => {
+    if (!isDbSprintInProjectScope(dbS, scopedProjectId)) return false;
+    if (candidate.id && dbS.id === candidate.id) return true;
+    if (candidate.name && dbS.name === candidate.name) return true;
+    return false;
+  });
+}
+
+/**
+ * Builds the project-owned editable sprint list for sprint management modals.
+ * Keeps workspace-wide templates (`project_id == null`) out of single-project editable
+ * catalogs while preserving project-scoped relational UUIDs and settings definitions.
+ */
+export function collectProjectEditableSprintDefs(params: {
+  dbSprints?: SprintDefinition[];
+  settingsSprints?: SprintDefinition[];
+  items?: WorkItem[];
+  isAllProjects?: boolean;
+  currentProjectId?: string | null;
+}): SprintDefinition[] {
+  const {
+    dbSprints = [],
+    settingsSprints = [],
+    items = [],
+    isAllProjects = false,
+    currentProjectId = null,
+  } = params;
+
+  const map = new Map<string, SprintDefinition>();
+  const workspaceTemplateIds = new Set<string>();
+  const workspaceTemplateNames = new Set<string>();
+
+  for (const s of dbSprints) {
+    if (!s.project_id) {
+      if (s.id) workspaceTemplateIds.add(s.id);
+      if (s.name) workspaceTemplateNames.add(s.name);
+    }
+  }
+
+  for (const s of dbSprints) {
+    if (!isAllProjects && currentProjectId) {
+      if (s.project_id !== currentProjectId) continue;
+    } else if (isAllProjects && s.project_id) {
+      continue;
+    }
+    if (s.name) {
+      map.set(s.name, s);
+    }
+  }
+
+  for (const s of settingsSprints) {
+    if (!s?.name) continue;
+    const existing = map.get(s.name);
+    const mergedMetadata = {
+      ...(existing?.metadata || {}),
+      ...(s.metadata || {}),
+      ...(existing?.metadata?.summary ? { summary: existing.metadata.summary } : {}),
+    };
+    const settingsHasOwnValidId =
+      Boolean(s.id) &&
+      SPRINT_UUID_REGEX.test(s.id) &&
+      (!currentProjectId || isAllProjects || !workspaceTemplateIds.has(s.id));
+    const preservedId =
+      existing?.id && SPRINT_UUID_REGEX.test(existing.id)
+        ? existing.id
+        : settingsHasOwnValidId
+        ? s.id
+        : existing?.id || (workspaceTemplateIds.has(s.id) ? s.name : s.id);
+
+    map.set(
+      s.name,
+      existing
+        ? {
+            ...existing,
+            ...s,
+            id: preservedId,
+            project_id: existing.project_id || s.project_id || currentProjectId || undefined,
+            start_date: s.start_date !== undefined ? s.start_date : existing.start_date,
+            end_date: s.end_date !== undefined ? s.end_date : existing.end_date,
+            started_at: s.started_at !== undefined ? s.started_at : existing.started_at,
+            ends_at: s.ends_at !== undefined ? s.ends_at : existing.ends_at,
+            metadata: mergedMetadata,
+          }
+        : {
+            ...s,
+            id: preservedId,
+            project_id: s.project_id || (!isAllProjects && currentProjectId ? currentProjectId : undefined),
+          }
+    );
+  }
+
+  for (const it of items) {
+    const sName = it.metadata?.sprint;
+    if (
+      sName &&
+      !map.has(sName) &&
+      sName.toLowerCase() !== 'unplanned' &&
+      sName !== '__none__' &&
+      !(!isAllProjects && currentProjectId && workspaceTemplateNames.has(sName))
+    ) {
+      map.set(sName, {
+        id: sName,
+        name: sName,
+        status: 'planned',
+        ...(currentProjectId && !isAllProjects ? { project_id: currentProjectId } : {}),
+      });
+    }
+  }
+
+  return Array.from(map.values());
+}
+
+/**
  * Format date range for sprint display (e.g. "Sep 1 – Sep 14, 2026").
  */
 export function formatSprintDateRange(

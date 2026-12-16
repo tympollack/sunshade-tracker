@@ -7,6 +7,24 @@ import { isItemCompletedInSettings } from '@/lib/sprint-utils';
 import type { ProjectSettings } from '@/types/tracker';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const AUTHORIZED_MINT_STATUSES = new Set([
+  'failed',
+  'deferred',
+  'refused',
+  'pending',
+  'attested',
+]);
+
+function isMissingOutboxTableError(err: any): boolean {
+  if (!err) return false;
+  const code = String(err.code || '');
+  const msg = String(err.message || '');
+  return (
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    /relation .*mint_attestation_outbox.* does not exist|could not find the table/i.test(msg)
+  );
+}
 
 export async function POST(
   req: NextRequest,
@@ -90,6 +108,64 @@ export async function POST(
   if (!isItemCompletedInSettings(item.status, projectSettings ?? undefined)) {
     return NextResponse.json(
       { error: 'Work item must be in a completed status to retry mint attestation.' },
+      { status: 409 }
+    );
+  }
+
+  // Verify the completion flow previously authorized a mint attempt for this work item
+  // (prevents retrying items created directly as complete without passing completion checks).
+  const rawMintStatus =
+    typeof item.metadata?.mint_status === 'string'
+      ? item.metadata.mint_status.trim().toLowerCase()
+      : '';
+  let outboxAuthorized = false;
+  let outboxFallbackNeeded = false;
+
+  const trackerClient =
+    typeof (supabaseAdmin as any).schema === 'function'
+      ? (supabaseAdmin as any).schema('tracker') || supabaseAdmin
+      : supabaseAdmin;
+  const outboxTable = trackerClient?.from?.('mint_attestation_outbox');
+
+  if (outboxTable && typeof outboxTable.select === 'function') {
+    let outboxQuery: any = outboxTable.select('id, status, work_item_id, tenant_id');
+    if (typeof outboxQuery?.eq === 'function') {
+      outboxQuery = outboxQuery.eq('work_item_id', item.id);
+    }
+    if (typeof outboxQuery?.eq === 'function') {
+      outboxQuery = outboxQuery.eq('tenant_id', authCtx.tenant.id);
+    }
+    const outboxRes =
+      typeof outboxQuery?.maybeSingle === 'function'
+        ? await outboxQuery.maybeSingle()
+        : typeof outboxQuery?.single === 'function'
+        ? await outboxQuery.single()
+        : await outboxQuery;
+
+    if (outboxRes?.error) {
+      if (isMissingOutboxTableError(outboxRes.error)) {
+        // Compatibility fallback: when tracker.mint_attestation_outbox is not yet deployed,
+        // verify server-protected mint_status metadata instead.
+        outboxFallbackNeeded = true;
+      } else {
+        return NextResponse.json(
+          { error: `Failed to verify mint attestation authorization: ${outboxRes.error.message}` },
+          { status: 500 }
+        );
+      }
+    } else {
+      const outboxRow = Array.isArray(outboxRes?.data) ? outboxRes.data[0] : outboxRes?.data;
+      outboxAuthorized = Boolean(outboxRow);
+    }
+  } else {
+    // Compatibility fallback for minimal test clients without mint_attestation_outbox mock
+    outboxFallbackNeeded = true;
+  }
+
+  const hasAuthorizedMintAttempt = outboxAuthorized || (outboxFallbackNeeded && AUTHORIZED_MINT_STATUSES.has(rawMintStatus));
+  if (!hasAuthorizedMintAttempt) {
+    return NextResponse.json(
+      { error: 'Work item completion flow has not authorized a mint attestation attempt.' },
       { status: 409 }
     );
   }

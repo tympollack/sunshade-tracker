@@ -191,6 +191,9 @@ const PROTECTED_VERIFICATION_POLICY_KEYS = [
   'verification_provenance',
   'artifact_telemetry_synced_at',
   'artifact_verification',
+  'mint_status',
+  'mint_error',
+  'mint_attempted_at',
 ] as const;
 const PROTECTED_LOCK_POLICY_KEYS = [
   'active_lease',
