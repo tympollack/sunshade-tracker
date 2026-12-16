@@ -4632,7 +4632,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
                 closeDrawer();
                 setEditingItem(item);
               }}
-              availableStatuses={projectSettings.statuses || []}
+              availableStatuses={getItemProjectSettings(selectedDrawerItem)?.statuses || projectSettings.statuses || []}
               availableSprints={drawerSelectableSprints}
               availableAssignees={workspaceMembers.map((m) => m.full_name || m.user_id)}
               allItems={items}
@@ -4642,6 +4642,10 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
               projectSlug={projectSlug}
               projectSettings={getItemProjectSettings(selectedDrawerItem)}
               onMintRetried={handleMintRetried}
+              onSelectItem={(target) => selectDrawerItem(target)}
+              onCreateChildTask={async (payload) => await handleCreateItem(payload)}
+              onRefresh={fetchData}
+              currentUser={currentUser}
             />
           ) : selectedSprintForEdit ? (
             <SprintInspectorDrawer
@@ -4668,7 +4672,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
             closeDrawer();
             setEditingItem(item);
           }}
-          availableStatuses={projectSettings.statuses || []}
+          availableStatuses={getItemProjectSettings(selectedDrawerItem)?.statuses || projectSettings.statuses || []}
           availableSprints={drawerSelectableSprints}
           availableAssignees={workspaceMembers.map((m) => m.full_name || m.user_id)}
           allItems={items}
@@ -4678,6 +4682,10 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
           projectSlug={projectSlug}
           projectSettings={getItemProjectSettings(selectedDrawerItem)}
           onMintRetried={handleMintRetried}
+          onSelectItem={(target) => selectDrawerItem(target)}
+          onCreateChildTask={async (payload) => await handleCreateItem(payload)}
+          onRefresh={fetchData}
+          currentUser={currentUser}
         />
       )}
 

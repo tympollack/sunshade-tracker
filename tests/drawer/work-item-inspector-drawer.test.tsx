@@ -139,7 +139,7 @@ describe('TASK-TRK-RHN-INSPECTOR-DRAWER: Inspector Drawer & Mobile Bottom Sheet'
       expect(onUpdate).toHaveBeenCalledWith('item-101', expect.objectContaining({ status: 'completed' }));
     });
 
-    it('renders one-click expand toggle button and expands docked RHN pane inside WorkspaceShell', () => {
+    it('renders one-click expand toggle button and expands docked RHN pane inside WorkspaceShell', async () => {
       localStorage.clear();
       Object.defineProperty(window, 'innerWidth', { writable: true, configurable: true, value: 1440 });
 
@@ -168,14 +168,18 @@ describe('TASK-TRK-RHN-INSPECTOR-DRAWER: Inspector Drawer & Mobile Bottom Sheet'
       expect(expandBtn).toHaveAttribute('aria-pressed', 'false');
       expect(dockedRhn.style.width).toBe('384px');
 
-      fireEvent.click(expandBtn);
+      await act(async () => {
+        fireEvent.click(expandBtn);
+      });
 
       expect(drawer).toHaveAttribute('data-expanded', 'true');
       expect(expandBtn).toHaveAttribute('aria-label', 'Collapse Inspector');
       expect(expandBtn).toHaveAttribute('aria-pressed', 'true');
       expect(parseInt(dockedRhn.style.width, 10)).toBeGreaterThanOrEqual(680);
 
-      fireEvent.click(expandBtn);
+      await act(async () => {
+        fireEvent.click(expandBtn);
+      });
 
       expect(drawer).toHaveAttribute('data-expanded', 'false');
       expect(dockedRhn.style.width).toBe('384px');
