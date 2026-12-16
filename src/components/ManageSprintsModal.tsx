@@ -17,7 +17,13 @@ import {
   Download,
   Loader2,
 } from 'lucide-react';
-import { SprintDefinition, WorkItem } from '@/types/tracker';
+import { SprintCadencePreset, SprintDefinition, WorkItem } from '@/types/tracker';
+import {
+  SPRINT_CADENCE_OPTIONS,
+  calculateSprintEndDate,
+  getDefaultSprintStartDate,
+  suggestNextSprintName,
+} from '@/lib/utils/sprintDateUtils';
 import {
   listPortfolioSprintsAction,
   inheritPortfolioSprintsAction,
@@ -48,6 +54,7 @@ interface ManageSprintsModalProps {
   isAllProjects?: boolean;
   portfolioSprints?: PortfolioSprintCandidate[];
   onSprintsInherited?: (inherited: SprintDefinition[]) => Promise<void> | void;
+  defaultSprintCadence?: SprintCadencePreset | null;
 }
 
 export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
@@ -63,6 +70,7 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
   isAllProjects = false,
   portfolioSprints: externalPortfolioSprints,
   onSprintsInherited,
+  defaultSprintCadence = null,
 }) => {
   const [localSprints, setLocalSprints] = useState<SprintDefinition[]>([]);
   const [isAdding, setIsAdding] = useState(false);
@@ -92,6 +100,9 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
   const [formName, setFormName] = useState('');
   const [formStartDate, setFormStartDate] = useState('');
   const [formEndDate, setFormEndDate] = useState('');
+  const [formCadence, setFormCadence] = useState<SprintCadencePreset>(
+    defaultSprintCadence || '2_weeks'
+  );
   const [formGoal, setFormGoal] = useState('');
   const [formStatus, setFormStatus] = useState<'completed' | 'active' | 'planned' | 'unplanned'>('planned');
 
@@ -169,6 +180,7 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
     setFormName('');
     setFormStartDate('');
     setFormEndDate('');
+    setFormCadence(defaultSprintCadence || '2_weeks');
     setFormGoal('');
     setFormStatus('planned');
     setIsAdding(false);
@@ -176,7 +188,20 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
   };
 
   const handleStartAdd = () => {
-    resetForm();
+    const initialCadence: SprintCadencePreset = defaultSprintCadence || '2_weeks';
+    const defaultStart = getDefaultSprintStartDate(localSprints, initialCadence);
+    const defaultEnd =
+      initialCadence === 'custom' ? '' : calculateSprintEndDate(defaultStart, initialCadence);
+    const suggestedName = suggestNextSprintName(localSprints, defaultStart);
+
+    setError(null);
+    setEditingId(null);
+    setFormCadence(initialCadence);
+    setFormStartDate(defaultStart);
+    setFormEndDate(defaultEnd);
+    setFormName(suggestedName);
+    setFormGoal('');
+    setFormStatus('planned');
     setIsAdding(true);
   };
 
@@ -187,8 +212,39 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
     const { startDate, endDate } = getSprintDateRangeValues(sprint);
     setFormStartDate(startDate ? String(startDate).slice(0, 10) : '');
     setFormEndDate(endDate ? String(endDate).slice(0, 10) : '');
+    setFormCadence('custom');
     setFormGoal(sprint.goal || '');
     setFormStatus(sprint.status);
+  };
+
+  const handleSelectCadencePreset = (preset: SprintCadencePreset) => {
+    setFormCadence(preset);
+    if (preset === 'custom') return;
+
+    const effectiveStart =
+      formStartDate || getDefaultSprintStartDate(localSprints, preset);
+    if (!formStartDate) {
+      setFormStartDate(effectiveStart);
+    }
+    const nextEnd = calculateSprintEndDate(effectiveStart, preset);
+    if (nextEnd) {
+      setFormEndDate(nextEnd);
+    }
+  };
+
+  const handleFormStartDateChange = (nextStart: string) => {
+    setFormStartDate(nextStart);
+    if (formCadence !== 'custom' && nextStart) {
+      const nextEnd = calculateSprintEndDate(nextStart, formCadence);
+      if (nextEnd) {
+        setFormEndDate(nextEnd);
+      }
+    }
+  };
+
+  const handleFormEndDateChange = (nextEnd: string) => {
+    setFormEndDate(nextEnd);
+    setFormCadence('custom');
   };
 
   const handleSaveSprintForm = () => {
@@ -533,12 +589,44 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
                   </select>
                 </div>
 
+                <div className="space-y-1 md:col-span-2">
+                  <span className="block text-[11px] font-medium text-slate-300">
+                    Duration Cadence
+                  </span>
+                  <div
+                    role="group"
+                    aria-label="Sprint duration cadence presets"
+                    data-testid="sprint-cadence-presets"
+                    className="flex flex-wrap items-center gap-1.5"
+                  >
+                    {SPRINT_CADENCE_OPTIONS.map((opt) => {
+                      const isSelected = formCadence === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          aria-pressed={isSelected}
+                          onClick={() => handleSelectCadencePreset(opt.value)}
+                          data-testid={`sprint-cadence-preset-${opt.value}`}
+                          className={`min-h-[32px] px-2.5 py-1 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+                            isSelected
+                              ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
+                              : 'bg-slate-900 border-slate-700 text-slate-300 hover:text-white hover:border-slate-600'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
                 <div className="space-y-1">
                   <label className="text-[11px] font-medium text-slate-300">Start Date</label>
                   <input
                     type="date"
                     value={formStartDate}
-                    onChange={(e) => setFormStartDate(e.target.value)}
+                    onChange={(e) => handleFormStartDateChange(e.target.value)}
                     data-testid="sprint-form-start-date-input"
                     className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
                   />
@@ -549,7 +637,7 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
                   <input
                     type="date"
                     value={formEndDate}
-                    onChange={(e) => setFormEndDate(e.target.value)}
+                    onChange={(e) => handleFormEndDateChange(e.target.value)}
                     data-testid="sprint-form-end-date-input"
                     className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
                   />

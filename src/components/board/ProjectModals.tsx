@@ -338,6 +338,11 @@ export function ProjectModals(props: ProjectModalsProps) {
         onSprintsInherited={async () => {
           await fetchData();
         }}
+        defaultSprintCadence={
+          projectSettings.default_sprint_cadence ||
+          projectSettings.sprint_settings?.default_sprint_cadence ||
+          null
+        }
       />
 
       {/* Global Search Pop-Open Modal */}
