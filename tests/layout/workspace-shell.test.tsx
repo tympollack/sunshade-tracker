@@ -402,5 +402,45 @@ describe('TASK-TRK-VIEWPORT-LOCK-SCAFFOLD: WorkspaceShell', () => {
       expect(dockedRhn.style.width).toBe('550px');
       expect(localStorage.getItem('sunshade_rhn_width')).toBe('550');
     });
+
+    it('allocates large saved LHN and RHN widths cleanly on viewport shrink without re-hydrating or looping during drag', () => {
+      localStorage.clear();
+      localStorage.setItem('sunshade_lhn_width', '500');
+      localStorage.setItem('sunshade_rhn_width', '900');
+      Object.defineProperty(window, 'innerWidth', { writable: true, configurable: true, value: 1920 });
+
+      render(
+        <WorkspaceShell
+          leftPane={<div>Tree Items</div>}
+          centerPane={<div>Central Board</div>}
+          rightPane={<div>Inspector</div>}
+          isRightOpen={true}
+        />
+      );
+
+      const lhn = screen.getByTestId('workspace-lhn');
+      const dockedRhn = screen.getByTestId('workspace-rhn-docked');
+      expect(lhn.style.width).toBe('500px');
+      expect(dockedRhn.style.width).toBe('900px');
+
+      // Shrink viewport from 1920px -> 1440px (available = 1440 - 320 = 1120px)
+      Object.defineProperty(window, 'innerWidth', { writable: true, configurable: true, value: 1440 });
+      fireEvent(window, new Event('resize'));
+
+      const lhnAfterShrink = parseInt(lhn.style.width, 10);
+      const rhnAfterShrink = parseInt(dockedRhn.style.width, 10);
+      expect(lhnAfterShrink + rhnAfterShrink).toBeLessThanOrEqual(1440 - 320);
+      expect(lhnAfterShrink).toBeGreaterThanOrEqual(200);
+      expect(rhnAfterShrink).toBeGreaterThanOrEqual(320);
+
+      // Drag LHN splitter while saved widths exist: live drag must not snap back to saved 500px
+      const lhnSplitter = screen.getByTestId('workspace-lhn-splitter');
+      fireEvent.mouseDown(lhnSplitter, { clientX: lhnAfterShrink });
+      fireEvent.mouseMove(window, { clientX: 210 });
+      expect(lhn.style.width).toBe('210px');
+      fireEvent.mouseUp(window, { clientX: 210 });
+      expect(lhn.style.width).toBe('210px');
+      expect(localStorage.getItem('sunshade_lhn_width')).toBe('210');
+    });
   });
 });

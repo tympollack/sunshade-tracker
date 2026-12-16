@@ -2,7 +2,7 @@ import React from 'react';
 import { render, screen, fireEvent, act, within, waitFor } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { WorkItemInspectorDrawer } from '@/components/drawer/WorkItemInspectorDrawer';
-import { AssociatedItemsSection } from '@/components/drawer/AssociatedItemsSection';
+import { AssociatedItemsSection, getCreatableChildTypes } from '@/components/drawer/AssociatedItemsSection';
 import { WorkspaceShell } from '@/components/layout/WorkspaceShell';
 import { WorkItem, ProjectSettings } from '@/types/tracker';
 
@@ -326,6 +326,279 @@ describe('FEAT-TRK-RHN-ASSOCIATED-TASKS-DETAIL-VIEW', () => {
         fireEvent.click(screen.getByTestId('inspector-back-btn'));
       });
       expect(screen.getByLabelText('Work Item Title')).toHaveValue('Expandable RHN Inspector');
+    });
+  });
+
+  describe('PR #200 Review Regression Guards', () => {
+    it('BUG #2: disables + Acceptance Criteria while thin item description is hydrating and preserves hydrated text', async () => {
+      let resolveFetch!: (val: any) => void;
+      const pendingFetch = new Promise((res) => {
+        resolveFetch = res;
+      });
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = vi.fn().mockImplementation((url: string) => {
+        if (String(url).includes('/api/v1/items/thin-1')) {
+          return pendingFetch;
+        }
+        return Promise.resolve({ ok: true, json: async () => ({}) });
+      }) as any;
+
+      try {
+        const onUpdate = vi.fn();
+        const thinItem: WorkItem = {
+          ...storyItem,
+          id: 'thin-1',
+          description: undefined,
+        };
+
+        render(
+          <WorkItemInspectorDrawer
+            item={thinItem}
+            isOpen={true}
+            isExpanded={true}
+            onClose={vi.fn()}
+            onUpdateItem={onUpdate}
+            projectSettings={sampleSettings}
+            availableStatuses={sampleSettings.statuses}
+            allItems={[thinItem]}
+            tenantSlug="pym-energy"
+          />
+        );
+
+        const acBtn = screen.getByTestId('insert-ac-btn');
+        expect(acBtn).toBeDisabled();
+
+        // Resolve hydration with existing description
+        await act(async () => {
+          resolveFetch({
+            ok: true,
+            json: async () => ({
+              item: { ...thinItem, description: 'Verify the import results.' },
+              children: [],
+              parent: null,
+            }),
+          });
+        });
+
+        expect(acBtn).not.toBeDisabled();
+        expect(screen.getByLabelText('Description')).toHaveValue('Verify the import results.');
+
+        await act(async () => {
+          fireEvent.click(acBtn);
+        });
+
+        expect(onUpdate).toHaveBeenCalledWith(
+          'thin-1',
+          expect.objectContaining({
+            description: 'Verify the import results.\n\n## Acceptance Criteria\n- [ ] ',
+          })
+        );
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    });
+
+    it('BUG #3: resets WorkItemComments draft state when navigating to a child item', async () => {
+      await act(async () => {
+        render(
+          <WorkItemInspectorDrawer
+            item={storyItem}
+            isOpen={true}
+            isExpanded={true}
+            onClose={vi.fn()}
+            onUpdateItem={vi.fn()}
+            projectSettings={sampleSettings}
+            availableStatuses={sampleSettings.statuses}
+            allItems={allItems}
+            tenantSlug="pym-energy"
+          />
+        );
+      });
+
+      const commentInput = screen.getByTestId('comment-input-textarea');
+      fireEvent.change(commentInput, { target: { value: 'Draft for parent story' } });
+      expect(commentInput).toHaveValue('Draft for parent story');
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('inspect-child-btn-task-2'));
+      });
+
+      const newCommentInput = screen.getByTestId('comment-input-textarea');
+      expect(newCommentInput).toHaveValue('');
+    });
+
+    it('BUG #4 & #6: restricts child creation to explicit allowed_parents & allowed_story_types and disables creation without opt-in/settings', () => {
+      const restrictedSettings: ProjectSettings = {
+        ...sampleSettings,
+        hierarchy: [
+          { type: 'epic', label: 'Epic', level: 1, allowed_parents: [] },
+          { type: 'story', label: 'Story', level: 2, allowed_parents: ['epic'] },
+          { type: 'task', label: 'Task', level: 3, allowed_parents: ['story'] },
+          // Note: subtask has empty allowed_parents, so numerical level fallback must NOT offer it under task
+          { type: 'subtask', label: 'Subtask', level: 4, allowed_parents: [] },
+        ],
+        allowed_story_types: ['story'],
+      };
+
+      // 'task' is allowed under 'story' by hierarchy, but excluded by allowed_story_types: ['story']
+      expect(getCreatableChildTypes('story', restrictedSettings)).toEqual([]);
+      // 'story' is allowed under 'epic' and in allowed_story_types
+      expect(getCreatableChildTypes('epic', restrictedSettings)).toEqual(['story']);
+      // 'subtask' has explicit allowed_parents: [], so not creatable under 'task'
+      expect(getCreatableChildTypes('task', restrictedSettings)).toEqual([]);
+
+      // Without projectSettings and without onCreateChildTask (e.g. Statements), creation toggle is hidden
+      render(
+        <AssociatedItemsSection
+          item={storyItem}
+          allItems={allItems}
+        />
+      );
+      expect(screen.queryByTestId('add-child-task-toggle')).not.toBeInTheDocument();
+    });
+
+    it('BUG #5: merges server-fetched associated children (including cold completed items) into list and rollups', async () => {
+      const coldChild: WorkItem = {
+        id: 'cold-task-9',
+        tenant_id: 't-1',
+        project_id: 'p-1',
+        parent_id: 'story-1',
+        external_ref_id: 'TASK-COLD-9',
+        item_type: 'task',
+        status: 'completed',
+        title: 'Closed Sprint Task',
+        order_index: 900,
+        metadata: { story_points: 4 },
+        created_at: '2026-09-01T00:00:00Z',
+        updated_at: '2026-09-02T00:00:00Z',
+      };
+
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = vi.fn().mockImplementation((url: string) => {
+        if (String(url).includes('/api/v1/items/story-1')) {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              item: storyItem,
+              children: [coldChild],
+              parent: epicItem,
+            }),
+          });
+        }
+        return Promise.resolve({ ok: true, json: async () => ({}) });
+      }) as any;
+
+      try {
+        await act(async () => {
+          render(
+            <WorkItemInspectorDrawer
+              item={storyItem}
+              isOpen={true}
+              isExpanded={true}
+              onClose={vi.fn()}
+              onUpdateItem={vi.fn()}
+              projectSettings={sampleSettings}
+              availableStatuses={sampleSettings.statuses}
+              allItems={[storyItem, childTask2]}
+              tenantSlug="pym-energy"
+            />
+          );
+        });
+
+        await waitFor(() => {
+          expect(screen.getByTestId('associated-child-row-cold-task-9')).toBeInTheDocument();
+        });
+        expect(screen.getByTestId('associated-tasks-rollup')).toHaveTextContent(
+          '1 / 2 tasks complete · 9 pts rollup'
+        );
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    });
+
+    it('BUG #7: does not display legacy story_points under a custom hours metric and avoids duplicate input', async () => {
+      const hoursSettings: ProjectSettings = {
+        ...sampleSettings,
+        work_metric_config: {
+          field_key: 'planned_hours',
+          label: 'Planned Hours',
+          unit_label: 'hrs',
+        },
+        custom_metadata_fields: [
+          { key: 'priority', label: 'Priority', type: 'enum', options: ['High', 'Medium', 'Low'] },
+        ],
+      };
+
+      const legacyItem: WorkItem = {
+        ...storyItem,
+        metadata: { story_points: 8, points: 8 },
+      };
+
+      await act(async () => {
+        render(
+          <WorkItemInspectorDrawer
+            item={legacyItem}
+            isOpen={true}
+            isExpanded={true}
+            onClose={vi.fn()}
+            onUpdateItem={vi.fn()}
+            projectSettings={hoursSettings}
+            availableStatuses={hoursSettings.statuses}
+            allItems={[legacyItem]}
+            tenantSlug="pym-energy"
+          />
+        );
+      });
+
+      // Custom metric input should be empty (null), not 8 from legacy story_points
+      expect(screen.getByLabelText('Planned Hours')).toHaveValue(null);
+    });
+
+    it('BUG #8: allows collapsing standalone inspector measured >= 680px back to compact layout', async () => {
+      const origRO = globalThis.ResizeObserver;
+      globalThis.ResizeObserver = class MockResizeObserver {
+        cb: ResizeObserverCallback;
+        constructor(cb: ResizeObserverCallback) {
+          this.cb = cb;
+        }
+        observe() {
+          this.cb([{ contentRect: { width: 1000 } } as any], this as any);
+        }
+        disconnect() {}
+        unobserve() {}
+      };
+
+      try {
+        await act(async () => {
+          render(
+            <WorkItemInspectorDrawer
+              item={storyItem}
+              isOpen={true}
+              onClose={vi.fn()}
+              onUpdateItem={vi.fn()}
+              allItems={[storyItem]}
+              tenantSlug="pym-energy"
+            />
+          );
+        });
+
+        const drawer = screen.getByTestId('work-item-inspector-drawer');
+        const expandBtn = screen.getByTestId('inspector-expand-toggle');
+
+        // Standalone wide container starts expanded
+        expect(drawer).toHaveAttribute('data-expanded', 'true');
+        expect(expandBtn).toHaveAttribute('aria-pressed', 'true');
+
+        // Clicking Collapse switches to compact single-column layout despite width >= 680px
+        await act(async () => {
+          fireEvent.click(expandBtn);
+        });
+        expect(drawer).toHaveAttribute('data-expanded', 'false');
+        expect(expandBtn).toHaveAttribute('aria-pressed', 'false');
+        expect(screen.getByTestId('inspector-compact-layout')).toBeInTheDocument();
+      } finally {
+        globalThis.ResizeObserver = origRO;
+      }
     });
   });
 });

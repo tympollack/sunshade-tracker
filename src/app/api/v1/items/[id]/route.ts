@@ -92,8 +92,65 @@ export async function GET(
     return NextResponse.json({ error: 'Work item not found' }, { status: 404 });
   }
 
+  const searchParams = req.nextUrl?.searchParams || new URL(req.url).searchParams;
+  const includeAssociated = searchParams.get('include_associated') === 'true';
+
+  if (!includeAssociated) {
+    return NextResponse.json({
+      item,
+    });
+  }
+
+  const associatedProjection =
+    'id, tenant_id, project_id, parent_id, sprint_id, external_ref_id, item_type, status, title, assignee, order_index, created_at, updated_at, deleted_at, metadata';
+
+  let children: any[] = [];
+  let childrenQuery: any = supabaseAdmin
+    .from('work_items')
+    .select(associatedProjection)
+    .eq('tenant_id', authCtx.tenant.id)
+    .eq('parent_id', item.id);
+
+  if (typeof childrenQuery.is === 'function') {
+    childrenQuery = childrenQuery.is('deleted_at', null);
+  }
+  if (typeof childrenQuery.order === 'function') {
+    childrenQuery = childrenQuery.order('order_index', { ascending: true });
+  }
+
+  const { data: childRows, error: childErr } = await childrenQuery;
+  if (!childErr && Array.isArray(childRows)) {
+    children = childRows;
+  }
+
+  let parent: any = null;
+  if (item.parent_id) {
+    let parentQuery: any = supabaseAdmin
+      .from('work_items')
+      .select(associatedProjection)
+      .eq('tenant_id', authCtx.tenant.id)
+      .eq('id', item.parent_id);
+
+    if (typeof parentQuery.is === 'function') {
+      parentQuery = parentQuery.is('deleted_at', null);
+    }
+
+    const { data: parentRow, error: parentErr } =
+      typeof parentQuery.maybeSingle === 'function'
+        ? await parentQuery.maybeSingle()
+        : typeof parentQuery.single === 'function'
+        ? await parentQuery.single().catch(() => ({ data: null, error: null }))
+        : { data: null, error: null };
+
+    if (!parentErr && parentRow) {
+      parent = parentRow;
+    }
+  }
+
   return NextResponse.json({
     item,
+    children,
+    parent,
   });
 }
 

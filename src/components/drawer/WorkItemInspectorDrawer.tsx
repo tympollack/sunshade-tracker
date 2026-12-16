@@ -404,7 +404,7 @@ export function WorkItemInspectorDrawer({
   const shellRhn = useWorkspaceShellRhn();
   const drawerRootRef = useRef<HTMLDivElement | null>(null);
   const descTextareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const [internalIsExpanded, setInternalIsExpanded] = useState(false);
+  const [manualExpandOverride, setManualExpandOverride] = useState<boolean | null>(null);
   const [measuredWidth, setMeasuredWidth] = useState<number>(0);
 
   // Navigation history stack for parent/child inline inspection
@@ -412,12 +412,23 @@ export function WorkItemInspectorDrawer({
   const [internalSelectedItem, setInternalSelectedItem] = useState<WorkItem | null>(null);
   const isInternalNavTargetIdRef = useRef<string | null>(null);
 
+  const [fetchedChildren, setFetchedChildren] = useState<WorkItem[]>([]);
+  const [fetchedParent, setFetchedParent] = useState<WorkItem | null>(null);
+  const [isLoadingChildren, setIsLoadingChildren] = useState(false);
+  const [isHydratingDetails, setIsHydratingDetails] = useState(false);
+
   const activeItem = useMemo(() => {
     if (internalSelectedItem) {
       return allItems.find((it) => it.id === internalSelectedItem.id) || internalSelectedItem;
     }
     return item;
   }, [internalSelectedItem, item, allItems]);
+
+  useEffect(() => {
+    if (!isOpen) {
+      setManualExpandOverride(null);
+    }
+  }, [isOpen]);
 
   useEffect(() => {
     if (!item?.id) {
@@ -454,7 +465,9 @@ export function WorkItemInspectorDrawer({
       ? controlledIsExpanded
       : shellRhn
       ? shellRhn.isEffectiveRightExpanded || measuredWidth >= EXPANDED_RHN_THRESHOLD
-      : internalIsExpanded || measuredWidth >= EXPANDED_RHN_THRESHOLD;
+      : manualExpandOverride !== null
+      ? manualExpandOverride
+      : measuredWidth >= EXPANDED_RHN_THRESHOLD;
 
   const handleToggleExpand = () => {
     if (controlledOnToggleExpand) {
@@ -462,8 +475,20 @@ export function WorkItemInspectorDrawer({
     } else if (shellRhn) {
       shellRhn.toggleRightExpand();
     } else {
-      setInternalIsExpanded((prev) => !prev);
+      setManualExpandOverride(!effectiveExpanded);
     }
+  };
+
+  const readWorkMetricValue = (
+    metadata: Record<string, any> | undefined,
+    fieldKey: string
+  ): number | '' => {
+    const raw =
+      metadata?.[fieldKey] ??
+      (fieldKey === 'story_points' ? metadata?.points ?? metadata?.estimate : undefined);
+    if (raw === undefined || raw === null || raw === '') return '';
+    const num = Number(raw);
+    return isNaN(num) ? '' : num;
   };
 
   const [copiedLink, setCopiedLink] = useState(false);
@@ -474,10 +499,7 @@ export function WorkItemInspectorDrawer({
   const [assignee, setAssignee] = useState(normalizeAssignee(activeItem?.assignee) || '');
   const metricConfig = useMemo(() => getWorkMetricConfig(projectSettings), [projectSettings]);
   const [points, setPoints] = useState<number | ''>(
-    activeItem?.metadata?.[metricConfig.field_key] ??
-      activeItem?.metadata?.story_points ??
-      activeItem?.metadata?.points ??
-      ''
+    readWorkMetricValue(activeItem?.metadata, metricConfig.field_key)
   );
   const [sprint, setSprint] = useState(activeItem?.metadata?.sprint || '');
   const [parentId, setParentId] = useState(activeItem?.parent_id || '');
@@ -530,8 +552,14 @@ export function WorkItemInspectorDrawer({
     return [...configuredFields, ...dynamicFields, ...additionalFields];
   }, [projectSettings, customMetadataFields, activeItem?.metadata, addedCustomFieldKeys]);
   const hasExplicitPointsField = useMemo(
-    () => resolvedFields.some((f) => f.key === 'story_points' || f.key === 'points'),
-    [resolvedFields]
+    () =>
+      resolvedFields.some(
+        (f) =>
+          f.key === metricConfig.field_key ||
+          (metricConfig.field_key === 'story_points' &&
+            (f.key === 'story_points' || f.key === 'points'))
+      ),
+    [resolvedFields, metricConfig.field_key]
   );
   const [localMeta, setLocalMeta] = useState<Record<string, any>>({});
   const isSavingRef = useRef(false);
@@ -561,11 +589,7 @@ export function WorkItemInspectorDrawer({
 
       setStatus(activeItem.status || '');
       setAssignee(normalizeAssignee(activeItem.assignee) || '');
-      const pts =
-        activeItem.metadata?.[metricConfig.field_key] ??
-        activeItem.metadata?.story_points ??
-        activeItem.metadata?.points;
-      setPoints(pts !== undefined && pts !== null ? Number(pts) : '');
+      setPoints(readWorkMetricValue(activeItem.metadata, metricConfig.field_key));
       setSprint(activeItem.metadata?.sprint || '');
       setParentId(activeItem.parent_id || '');
       if (!isSameItem) {
@@ -618,19 +642,41 @@ export function WorkItemInspectorDrawer({
     }
   }, [activeItem, metricConfig.field_key]);
 
-  // On-demand full detail hydration from GET /api/v1/items/[id] (TASK-TRK-THIN-ITEM-PROJECTION)
+  // On-demand full detail & associated-items hydration from GET /api/v1/items/[id] (TASK-TRK-THIN-ITEM-PROJECTION)
   useEffect(() => {
-    if (!activeItem?.id || !isOpen) return;
+    if (!activeItem?.id || !isOpen) {
+      setIsHydratingDetails(false);
+      setIsLoadingChildren(false);
+      return;
+    }
 
     let isCancelled = false;
-    const endpoint = `/api/v1/items/${encodeURIComponent(activeItem.id)}`;
+    const needsDescHydration =
+      activeItem.description === undefined || activeItem.description === null;
+    if (needsDescHydration && hydratedDrawerDetailsRef.current?.id !== activeItem.id) {
+      setIsHydratingDetails(true);
+    } else {
+      setIsHydratingDetails(false);
+    }
+    setFetchedChildren([]);
+    setFetchedParent(null);
+    setIsLoadingChildren(true);
+
+    const endpoint = `/api/v1/items/${encodeURIComponent(activeItem.id)}?include_associated=true`;
 
     fetch(endpoint, {
       headers: tenantSlug ? { 'x-tenant-slug': tenantSlug } : {},
     })
       .then((res) => (res?.ok ? res.json() : null))
       .then((data) => {
-        if (isCancelled || !data?.item) return;
+        if (isCancelled) return;
+        if (Array.isArray(data?.children)) {
+          setFetchedChildren(data.children);
+        }
+        if (data?.parent) {
+          setFetchedParent(data.parent);
+        }
+        if (!data?.item) return;
         const fullItem: WorkItem = data.item;
 
         if (fullItem.description !== undefined && fullItem.description !== null) {
@@ -643,6 +689,9 @@ export function WorkItemInspectorDrawer({
             latestMetadataRef.current = nextMeta;
             return nextMeta;
           });
+          setPoints((prev) =>
+            prev !== '' ? prev : readWorkMetricValue(fullItem.metadata, metricConfig.field_key)
+          );
         }
 
         hydratedDrawerDetailsRef.current = {
@@ -651,12 +700,18 @@ export function WorkItemInspectorDrawer({
           metadata: fullItem.metadata || {},
         };
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        if (!isCancelled) {
+          setIsHydratingDetails(false);
+          setIsLoadingChildren(false);
+        }
+      });
 
     return () => {
       isCancelled = true;
     };
-  }, [activeItem?.id, isOpen, tenantSlug]);
+  }, [activeItem?.id, isOpen, tenantSlug, metricConfig.field_key]);
 
   const fetchAuditLogs = async (targetItemId: string) => {
     if (!targetItemId) return;
@@ -689,8 +744,11 @@ export function WorkItemInspectorDrawer({
 
   const parentItem = useMemo(() => {
     if (!activeItem?.parent_id) return null;
-    return allItems.find((it) => it.id === activeItem.parent_id) || null;
-  }, [activeItem?.parent_id, allItems]);
+    return (
+      allItems.find((it) => it.id === activeItem.parent_id) ||
+      (fetchedParent?.id === activeItem.parent_id ? fetchedParent : null)
+    );
+  }, [activeItem?.parent_id, allItems, fetchedParent]);
 
   const effectiveProjectSettingsObj = useMemo<ProjectSettings>(
     () =>
@@ -790,11 +848,7 @@ export function WorkItemInspectorDrawer({
         setDescription(confirmed.description || '');
         setStatus(confirmed.status || '');
         setAssignee(normalizeAssignee(confirmed.assignee) || '');
-        const pts =
-          confirmed.metadata?.[metricConfig.field_key] ??
-          confirmed.metadata?.story_points ??
-          confirmed.metadata?.points;
-        setPoints(pts !== undefined && pts !== null ? Number(pts) : '');
+        setPoints(readWorkMetricValue(confirmed.metadata, metricConfig.field_key));
         setSprint(confirmed.metadata?.sprint || '');
         setParentId(confirmed.parent_id || '');
         const prevMeta = confirmed.metadata ? { ...confirmed.metadata } : {};
@@ -949,14 +1003,9 @@ export function WorkItemInspectorDrawer({
 
   const handlePointsBlur = () => {
     const num = points === '' ? null : Number(points);
-    const originalPoints =
-      activeItem.metadata?.[metricConfig.field_key] ??
-      activeItem.metadata?.story_points ??
-      activeItem.metadata?.points;
-    if (
-      num ===
-      (originalPoints !== undefined && originalPoints !== null ? Number(originalPoints) : null)
-    ) {
+    const originalPoints = readWorkMetricValue(activeItem.metadata, metricConfig.field_key);
+    const originalNum = originalPoints === '' ? null : originalPoints;
+    if (num === originalNum) {
       return;
     }
     const updatedMetadata: Record<string, any> = {
@@ -1054,7 +1103,7 @@ export function WorkItemInspectorDrawer({
   };
 
   const handleInsertDescriptionSnippet = (snippet: string) => {
-    if (isReadOnly) return;
+    if (isReadOnly || isHydratingDetails) return;
     setDescMode('write');
     const next = description
       ? `${description.replace(/\s+$/, '')}\n\n${snippet}`
@@ -1278,9 +1327,14 @@ export function WorkItemInspectorDrawer({
             <button
               type="button"
               onClick={() => handleInsertDescriptionSnippet('## Acceptance Criteria\n- [ ] ')}
+              disabled={isHydratingDetails}
               data-testid="insert-ac-btn"
-              title="Append Acceptance Criteria checklist"
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] text-slate-400 hover:text-emerald-300 hover:bg-slate-800/80 border border-slate-800 transition-colors cursor-pointer"
+              title={
+                isHydratingDetails
+                  ? 'Loading full item description...'
+                  : 'Append Acceptance Criteria checklist'
+              }
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] text-slate-400 hover:text-emerald-300 hover:bg-slate-800/80 border border-slate-800 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <ListChecks className="w-3 h-3" />
               <span>+ Acceptance Criteria</span>
@@ -1799,6 +1853,7 @@ export function WorkItemInspectorDrawer({
 
       {activityTab === 'comments' ? (
         <WorkItemComments
+          key={activeItem.id}
           itemId={activeItem.id}
           currentUser={currentUser || undefined}
           isReadOnly={isReadOnly}
@@ -1930,9 +1985,12 @@ export function WorkItemInspectorDrawer({
             <AssociatedItemsSection
               item={activeItem}
               allItems={allItems}
+              fetchedChildren={fetchedChildren}
+              isLoadingChildren={isLoadingChildren}
               projectSettings={projectSettings}
               availableStatuses={availableStatuses}
               isReadOnly={isReadOnly}
+              canCreateChild={Boolean(onCreateChildTask || projectSettings)}
               tenantSlug={tenantSlug}
               onInspectItem={handleInspectItem}
               onUpdateChildStatus={onUpdateItem ? handleUpdateChildStatus : undefined}
@@ -1965,9 +2023,12 @@ export function WorkItemInspectorDrawer({
           <AssociatedItemsSection
             item={activeItem}
             allItems={allItems}
+            fetchedChildren={fetchedChildren}
+            isLoadingChildren={isLoadingChildren}
             projectSettings={projectSettings}
             availableStatuses={availableStatuses}
             isReadOnly={isReadOnly}
+            canCreateChild={Boolean(onCreateChildTask || projectSettings)}
             tenantSlug={tenantSlug}
             onInspectItem={handleInspectItem}
             onUpdateChildStatus={onUpdateItem ? handleUpdateChildStatus : undefined}

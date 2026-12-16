@@ -19,7 +19,6 @@ import {
 } from '@/types/tracker';
 import { getHierarchyLevelColor } from '@/lib/hierarchy-colors';
 import { isItemCompletedInSettings, getItemWorkMetric } from '@/lib/sprint-utils';
-import { getAllowedChildTypes } from '@/components/AssociatedItemsTab';
 import { CopyableRefId } from '@/components/CopyableRefId';
 import { QuickAddPayload } from '@/components/QuickAddModal';
 
@@ -29,12 +28,47 @@ const DEFAULT_FALLBACK_STATUSES: StatusDefinition[] = [
   { id: 'completed', label: 'Completed', color: '#22c55e', order: 3 },
 ];
 
+/**
+ * Resolves child item types eligible for creation under `parentType`,
+ * enforcing explicit `allowed_parents` rules and `allowed_story_types` allowlists.
+ */
+export function getCreatableChildTypes(
+  parentType: string,
+  projectSettings?: ProjectSettings | null
+): string[] {
+  const hierarchy = projectSettings?.hierarchy;
+  let candidates: string[];
+
+  if (!hierarchy || hierarchy.length === 0) {
+    if (parentType === 'epic') candidates = ['story'];
+    else if (parentType === 'story') candidates = ['task'];
+    else if (parentType === 'task') candidates = ['subtask'];
+    else candidates = ['task', 'story', 'subtask'];
+  } else {
+    // Match backend validateHierarchyNesting: require explicit allowed_parents membership
+    candidates = hierarchy
+      .filter((h) => Array.isArray(h.allowed_parents) && h.allowed_parents.includes(parentType))
+      .map((h) => h.type);
+  }
+
+  const allowlist = projectSettings?.allowed_story_types;
+  if (Array.isArray(allowlist) && allowlist.length > 0) {
+    const allowedSet = new Set(allowlist.map((t) => String(t).toLowerCase().trim()));
+    return candidates.filter((t) => allowedSet.has(String(t).toLowerCase().trim()));
+  }
+
+  return candidates;
+}
+
 export interface AssociatedItemsSectionProps {
   item: WorkItem;
   allItems: WorkItem[];
+  fetchedChildren?: WorkItem[];
+  isLoadingChildren?: boolean;
   projectSettings?: ProjectSettings | null;
   availableStatuses?: StatusDefinition[];
   isReadOnly?: boolean;
+  canCreateChild?: boolean;
   tenantSlug?: string;
   onInspectItem?: (item: WorkItem) => void;
   onUpdateChildStatus?: (childId: string, newStatus: string) => Promise<void> | void;
@@ -51,9 +85,12 @@ export interface AssociatedItemsSectionProps {
 export function AssociatedItemsSection({
   item,
   allItems,
+  fetchedChildren = [],
+  isLoadingChildren = false,
   projectSettings,
   availableStatuses = [],
   isReadOnly = false,
+  canCreateChild,
   tenantSlug,
   onInspectItem,
   onUpdateChildStatus,
@@ -61,6 +98,8 @@ export function AssociatedItemsSection({
   onRefresh,
   isExpanded = false,
 }: AssociatedItemsSectionProps) {
+  const [localCreatedChildren, setLocalCreatedChildren] = useState<WorkItem[]>([]);
+
   const effectiveSettings = useMemo<ProjectSettings | undefined>(() => {
     if (projectSettings) return projectSettings;
     if (availableStatuses.length > 0) {
@@ -73,6 +112,9 @@ export function AssociatedItemsSection({
     }
     return undefined;
   }, [projectSettings, availableStatuses]);
+
+  const hasExplicitStatuses =
+    availableStatuses.length > 0 || Boolean(projectSettings?.statuses && projectSettings.statuses.length > 0);
 
   const statuses = useMemo(() => {
     if (availableStatuses.length > 0) return availableStatuses;
@@ -89,11 +131,24 @@ export function AssociatedItemsSection({
   const metricUnit = metricConfig.unit_label || 'pts';
 
   const childItems = useMemo(() => {
-    return allItems
-      .filter((it) => it.parent_id === item.id)
-      .slice()
-      .sort((a, b) => (a.order_index ?? 0) - (b.order_index ?? 0));
-  }, [allItems, item.id]);
+    const byId = new Map<string, WorkItem>();
+    for (const child of fetchedChildren) {
+      if (child.parent_id === item.id) {
+        byId.set(child.id, child);
+      }
+    }
+    for (const child of localCreatedChildren) {
+      if (child.parent_id === item.id) {
+        byId.set(child.id, child);
+      }
+    }
+    for (const it of allItems) {
+      if (it.parent_id === item.id) {
+        byId.set(it.id, it);
+      }
+    }
+    return Array.from(byId.values()).sort((a, b) => (a.order_index ?? 0) - (b.order_index ?? 0));
+  }, [allItems, fetchedChildren, localCreatedChildren, item.id]);
 
   // Resolve any explicitly linked items from metadata arrays (e.g. linked_items, related_items, blocks, blocked_by)
   const linkedItems = useMemo(() => {
@@ -123,8 +178,13 @@ export function AssociatedItemsSection({
   }, [allItems, childItems, item.id, item.metadata, item.parent_id]);
 
   const allowedChildTypes = useMemo(() => {
-    return getAllowedChildTypes(item.item_type, projectSettings?.hierarchy);
-  }, [item.item_type, projectSettings?.hierarchy]);
+    return getCreatableChildTypes(item.item_type, projectSettings);
+  }, [item.item_type, projectSettings]);
+
+  const isCreationEnabled =
+    !isReadOnly &&
+    (canCreateChild ?? Boolean(onCreateChildTask || projectSettings)) &&
+    allowedChildTypes.length > 0;
 
   const { totalTasks, completedTasks, pointsRollup, progressPct } = useMemo(() => {
     const total = childItems.length;
@@ -158,12 +218,13 @@ export function AssociatedItemsSection({
     setNewType(allowedChildTypes[0] || 'task');
     setActionError(null);
     setUpdatingChildId(null);
+    setLocalCreatedChildren([]);
   }, [item.id, allowedChildTypes]);
 
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = newTitle.trim();
-    if (!trimmed || isReadOnly || isSubmitting) return;
+    if (!trimmed || isReadOnly || isSubmitting || !isCreationEnabled) return;
 
     setIsSubmitting(true);
     setActionError(null);
@@ -183,6 +244,10 @@ export function AssociatedItemsSection({
       if (onCreateChildTask) {
         await onCreateChildTask(payload);
       } else {
+        const apiPayload: Record<string, any> = { ...payload };
+        if (!hasExplicitStatuses) {
+          delete apiPayload.status;
+        }
         const res = await fetch('/api/v1/items', {
           method: 'POST',
           credentials: 'include',
@@ -190,11 +255,15 @@ export function AssociatedItemsSection({
             'Content-Type': 'application/json',
             ...(tenantSlug ? { 'x-tenant-slug': tenantSlug } : {}),
           },
-          body: JSON.stringify(payload),
+          body: JSON.stringify(apiPayload),
         });
         if (!res.ok) {
           const errData = await res.json().catch(() => ({}));
           throw new Error(errData.error || `Failed to create child task (${res.status})`);
+        }
+        const createdData = await res.json().catch(() => null);
+        if (createdData?.item) {
+          setLocalCreatedChildren((prev) => [...prev, createdData.item]);
         }
         if (onRefresh) {
           await onRefresh();
@@ -329,7 +398,7 @@ export function AssociatedItemsSection({
           </span>
         </div>
 
-        {!isReadOnly && allowedChildTypes.length > 0 && !isAdding && (
+        {isCreationEnabled && !isAdding && (
           <button
             type="button"
             onClick={() => setIsAdding(true)}
@@ -438,7 +507,17 @@ export function AssociatedItemsSection({
       )}
 
       {/* Child Tasks List */}
-      {childItems.length === 0 ? (
+      {isLoadingChildren && childItems.length === 0 ? (
+        <div
+          data-testid="associated-tasks-loading"
+          className={`rounded-lg border border-dashed border-slate-800 bg-slate-950/30 text-center text-xs text-slate-400 flex items-center justify-center gap-2 ${
+            isExpanded ? 'py-5 px-4' : 'py-3 px-3'
+          }`}
+        >
+          <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-400" />
+          <span>Loading associated tasks...</span>
+        </div>
+      ) : childItems.length === 0 ? (
         <div
           data-testid="associated-tasks-empty"
           className={`rounded-lg border border-dashed border-slate-800 bg-slate-950/30 text-center text-xs text-slate-500 ${
