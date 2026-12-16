@@ -23,16 +23,16 @@ describe('BUG-TRK-BOARD-UI-POLISH-SUITE: Kanban UI Polish, SpYieldBadge & Timest
     const boardBtn = screen.getByTestId('mobile-nav-board');
     expect(boardBtn).toHaveTextContent('Kanban');
 
-    // Also check labels definition
-    const pageFiles = [
-      path.resolve(__dirname, '../src/app/(dashboard)/[tenantSlug]/[projectSlug]/page.tsx'),
+    // Also check labels definition in Navigation.tsx / ViewSwitcher
+    const navFiles = [
+      path.resolve(__dirname, '../src/components/Navigation.tsx'),
       path.resolve(__dirname, '../src/components/board/ProjectHeader.tsx'),
     ];
-    const pageContent = pageFiles
+    const navContent = navFiles
       .filter(fs.existsSync)
       .map((p) => fs.readFileSync(p, 'utf-8'))
       .join('\n');
-    expect(pageContent).toContain("board: 'Kanban'");
+    expect(navContent).toContain("label: 'Kanban'");
   });
 
   it('renders JSON Ingestion across desktop tools dropdown and mobile tools menu', () => {

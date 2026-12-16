@@ -323,47 +323,75 @@ describe('PR #195 review fixes: atomic moves, cascade override continuation, min
       } as any;
     });
 
-    const onWarnings = vi.fn();
-    await saveModalItem({
-      itemId: rootItem.id,
-      updates: { project_id: 'proj-b', status: 'complete' },
-      items: [rootItem],
-      editingItem: rootItem,
-      allProjects: [
-        { id: 'proj-a', slug: 'proj-a', name: 'Project A' },
-        { id: 'proj-b', slug: 'proj-b', name: 'Project B' },
-      ],
-      projectSlug: 'proj-a',
-      tenantSlug: 'pym-energy',
-      setItems: vi.fn(),
-      setEditingItem: vi.fn(),
-      setBulkToast: vi.fn(),
-      onWarnings,
-      fetchData: vi.fn(),
-      apiFetch: (path, options) =>
-        itemsPATCH(
-          new NextRequest(`http://localhost:3000${path}`, {
-            method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
-            body: options?.body as string,
-          })
-        ),
-    });
+    const prevBountyUrl = process.env.BOUNTY_ENGINE_URL;
+    const prevBountyKey = process.env.BOUNTY_ENGINE_API_KEY;
+    process.env.BOUNTY_ENGINE_URL = 'https://bounty.sunshade.icu';
+    process.env.BOUNTY_ENGINE_API_KEY = 'test-bounty-key';
 
-    expect(rpcSpy).toHaveBeenCalledTimes(1);
-    expect(rpcSpy).toHaveBeenCalledWith(
-      'attest_and_mint_efficiency_yield',
-      expect.objectContaining({
-        p_work_item_id: rootItem.id,
-        p_project_id: 'proj-b',
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: 'Weekly mint ceiling reached' }), {
+        status: 422,
+        headers: { 'Content-Type': 'application/json' },
       })
     );
-    expect(onWarnings).toHaveBeenCalledWith([
-      expect.objectContaining({
-        code: 'MINT_REFUSED',
-        mint_status: 'refused',
-      }),
-    ]);
+
+    const onWarnings = vi.fn();
+    try {
+      await saveModalItem({
+        itemId: rootItem.id,
+        updates: { project_id: 'proj-b', status: 'complete' },
+        items: [rootItem],
+        editingItem: rootItem,
+        allProjects: [
+          { id: 'proj-a', slug: 'proj-a', name: 'Project A' },
+          { id: 'proj-b', slug: 'proj-b', name: 'Project B' },
+        ],
+        projectSlug: 'proj-a',
+        tenantSlug: 'pym-energy',
+        setItems: vi.fn(),
+        setEditingItem: vi.fn(),
+        setBulkToast: vi.fn(),
+        onWarnings,
+        fetchData: vi.fn(),
+        apiFetch: (path, options) =>
+          itemsPATCH(
+            new NextRequest(`http://localhost:3000${path}`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: options?.body as string,
+            })
+          ),
+      });
+
+      expect(rpcSpy).not.toHaveBeenCalled();
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(fetchSpy).toHaveBeenCalledWith(
+        'https://bounty.sunshade.icu/api/v1/bounties/attest',
+        expect.objectContaining({
+          method: 'POST',
+          headers: expect.objectContaining({
+            'Idempotency-Key': `complete:${rootItem.id}`,
+          }),
+        })
+      );
+      const sentBody = JSON.parse(fetchSpy.mock.calls[0][1]?.body as string);
+      expect(sentBody).toMatchObject({
+        work_item_id: rootItem.id,
+        project_id: 'proj-b',
+      });
+      expect(onWarnings).toHaveBeenCalledWith([
+        expect.objectContaining({
+          code: 'MINT_REFUSED',
+          mint_status: 'refused',
+        }),
+      ]);
+    } finally {
+      fetchSpy.mockRestore();
+      if (prevBountyUrl === undefined) delete process.env.BOUNTY_ENGINE_URL;
+      else process.env.BOUNTY_ENGINE_URL = prevBountyUrl;
+      if (prevBountyKey === undefined) delete process.env.BOUNTY_ENGINE_API_KEY;
+      else process.env.BOUNTY_ENGINE_API_KEY = prevBountyKey;
+    }
   });
 
   it('SEC_0001: reassignWorkItemProject rejects non-admin policy edits and missing verification artifacts before writing', async () => {
@@ -625,13 +653,22 @@ describe('PR #195 review fixes: atomic moves, cascade override continuation, min
   });
 
   it('BUG_0004 & SEC_0003: skips mint metadata write when fresh-row read fails or item is deleted, and rejects deleted items in PATCH/PUT', async () => {
+    const prevBountyUrl = process.env.BOUNTY_ENGINE_URL;
+    const prevBountyKey = process.env.BOUNTY_ENGINE_API_KEY;
+    process.env.BOUNTY_ENGINE_URL = 'https://bounty.sunshade.icu';
+    process.env.BOUNTY_ENGINE_API_KEY = 'test-bounty-key';
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: 'Weekly mint ceiling reached' }), {
+        status: 422,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    );
+
     const updateSpy = vi.fn();
     const mockClient = {
       schema: vi.fn(() => mockClient),
-      rpc: vi.fn().mockResolvedValue({
-        data: null,
-        error: { message: 'Weekly mint ceiling reached' },
-      }),
+      rpc: vi.fn(),
       from: vi.fn(() => ({
         select: vi.fn(() => {
           const chain: any = {
@@ -648,24 +685,33 @@ describe('PR #195 review fixes: atomic moves, cascade override continuation, min
       })),
     };
 
-    const res = await executeNonBlockingCompletionSideEffects({
-      supabaseClient: mockClient,
-      tenantId: 'tenant-1',
-      priorItem: { id: 'item-1', status: 'in_progress', metadata: { qa_note: 'old' } },
-      updatedItem: {
-        id: 'item-1',
-        tenant_id: 'tenant-1',
-        project_id: 'proj-1',
-        status: 'complete',
-        metadata: { qa_note: 'old', pr_url: 'https://github.com/org/repo/pull/1' },
-        updated_at: '2026-12-14T00:00:00Z',
-      },
-      projectSettings: destProjectSettings,
-    });
+    try {
+      const res = await executeNonBlockingCompletionSideEffects({
+        supabaseClient: mockClient,
+        tenantId: 'tenant-1',
+        priorItem: { id: 'item-1', status: 'in_progress', metadata: { qa_note: 'old' } },
+        updatedItem: {
+          id: 'item-1',
+          tenant_id: 'tenant-1',
+          project_id: 'proj-1',
+          status: 'complete',
+          metadata: { qa_note: 'old', pr_url: 'https://github.com/org/repo/pull/1' },
+          updated_at: '2026-12-14T00:00:00Z',
+        },
+        projectSettings: destProjectSettings,
+      });
 
-    // Must not overwrite metadata when fresh read fails, while still returning warning
-    expect(updateSpy).not.toHaveBeenCalled();
-    expect(res.warnings).toEqual([expect.objectContaining({ code: 'MINT_REFUSED' })]);
+      // Must not overwrite metadata when fresh read fails, while still returning warning
+      expect(mockClient.rpc).not.toHaveBeenCalled();
+      expect(updateSpy).not.toHaveBeenCalled();
+      expect(res.warnings).toEqual([expect.objectContaining({ code: 'MINT_REFUSED' })]);
+    } finally {
+      fetchSpy.mockRestore();
+      if (prevBountyUrl === undefined) delete process.env.BOUNTY_ENGINE_URL;
+      else process.env.BOUNTY_ENGINE_URL = prevBountyUrl;
+      if (prevBountyKey === undefined) delete process.env.BOUNTY_ENGINE_API_KEY;
+      else process.env.BOUNTY_ENGINE_API_KEY = prevBountyKey;
+    }
 
     // Soft-deleted items return 404 on single-item PATCH and PUT
     vi.mocked(authGuard.authenticate).mockResolvedValue({
@@ -725,12 +771,21 @@ describe('PR #195 review fixes: atomic moves, cascade override continuation, min
       updated_at: '2026-12-14T01:00:00Z',
     };
 
+    const prevBountyUrl = process.env.BOUNTY_ENGINE_URL;
+    const prevBountyKey = process.env.BOUNTY_ENGINE_API_KEY;
+    process.env.BOUNTY_ENGINE_URL = 'https://bounty.sunshade.icu';
+    process.env.BOUNTY_ENGINE_API_KEY = 'test-bounty-key';
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ status: 'attested', attestation: { id: 'att-1' } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    );
+
     const mockClient = {
       schema: vi.fn(() => mockClient),
-      rpc: vi.fn().mockResolvedValue({
-        data: { status: 'attested', attestation: { id: 'att-1' } },
-        error: null,
-      }),
+      rpc: vi.fn(),
       from: vi.fn(() => ({
         select: vi.fn(() => {
           const chain: any = {
@@ -754,44 +809,54 @@ describe('PR #195 review fixes: atomic moves, cascade override continuation, min
       })),
     };
 
-    const successRes = await executeNonBlockingCompletionSideEffects({
-      supabaseClient: mockClient,
-      tenantId: 'tenant-1',
-      priorItem: { id: 'item-reopen-1', status: 'in_progress', metadata: {} },
-      updatedItem: {
-        id: 'item-reopen-1',
-        tenant_id: 'tenant-1',
-        project_id: 'proj-1',
-        status: 'complete',
-        metadata: {
-          pr_url: 'https://github.com/org/repo/pull/77',
-          mint_status: 'refused',
-          mint_error: 'Weekly mint ceiling reached',
+    try {
+      const successRes = await executeNonBlockingCompletionSideEffects({
+        supabaseClient: mockClient,
+        tenantId: 'tenant-1',
+        priorItem: { id: 'item-reopen-1', status: 'in_progress', metadata: {} },
+        updatedItem: {
+          id: 'item-reopen-1',
+          tenant_id: 'tenant-1',
+          project_id: 'proj-1',
+          status: 'complete',
+          metadata: {
+            pr_url: 'https://github.com/org/repo/pull/77',
+            mint_status: 'refused',
+            mint_error: 'Weekly mint ceiling reached',
+          },
+          updated_at: '2026-12-14T00:59:00Z',
         },
-        updated_at: '2026-12-14T00:59:00Z',
-      },
-      projectSettings: destProjectSettings,
-    });
+        projectSettings: destProjectSettings,
+      });
 
-    expect(successRes.warnings).toEqual([]);
-    expect(successRes.item.metadata.mint_status).toBe('attested');
-    expect(successRes.item.metadata.mint_error).toBeUndefined();
-    expect(successRes.item.metadata.qa_note).toBe('Concurrent reviewer note');
+      expect(mockClient.rpc).not.toHaveBeenCalled();
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(successRes.warnings).toEqual([]);
+      expect(successRes.item.metadata.mint_status).toBe('attested');
+      expect(successRes.item.metadata.mint_error).toBeUndefined();
+      expect(successRes.item.metadata.qa_note).toBe('Concurrent reviewer note');
 
-    // Skipped attempt (personal_organizer) must NOT be annotated as 'attested'
-    const skippedUpdateSpy = vi.fn();
-    const skippedRes = await executeNonBlockingCompletionSideEffects({
-      supabaseClient: {
-        schema: vi.fn(),
-        from: vi.fn(() => ({ update: skippedUpdateSpy })),
-      },
-      tenantId: 'tenant-1',
-      priorItem: { id: 'item-personal', status: 'in_progress', metadata: {} },
-      updatedItem: { id: 'item-personal', status: 'complete', metadata: {} },
-      projectSettings: { ...destProjectSettings, ledger_mode: 'personal_organizer' },
-    });
-    expect(skippedUpdateSpy).not.toHaveBeenCalled();
-    expect(skippedRes.item.metadata.mint_status).toBeUndefined();
+      // Skipped attempt (personal_organizer) must NOT be annotated as 'attested'
+      const skippedUpdateSpy = vi.fn();
+      const skippedRes = await executeNonBlockingCompletionSideEffects({
+        supabaseClient: {
+          schema: vi.fn(),
+          from: vi.fn(() => ({ update: skippedUpdateSpy })),
+        },
+        tenantId: 'tenant-1',
+        priorItem: { id: 'item-personal', status: 'in_progress', metadata: {} },
+        updatedItem: { id: 'item-personal', status: 'complete', metadata: {} },
+        projectSettings: { ...destProjectSettings, ledger_mode: 'personal_organizer' },
+      });
+      expect(skippedUpdateSpy).not.toHaveBeenCalled();
+      expect(skippedRes.item.metadata.mint_status).toBeUndefined();
+    } finally {
+      fetchSpy.mockRestore();
+      if (prevBountyUrl === undefined) delete process.env.BOUNTY_ENGINE_URL;
+      else process.env.BOUNTY_ENGINE_URL = prevBountyUrl;
+      if (prevBountyKey === undefined) delete process.env.BOUNTY_ENGINE_API_KEY;
+      else process.env.BOUNTY_ENGINE_API_KEY = prevBountyKey;
+    }
   });
 
   describe('BUG_0002: cascade completion continues to children after parent guard override', () => {
@@ -1497,7 +1562,19 @@ describe('PR #195 review fixes: atomic moves, cascade override continuation, min
         ],
       };
 
-      const rpcSpy = vi.fn().mockResolvedValue({ data: { status: 'attested' }, error: null });
+      const prevBountyUrl = process.env.BOUNTY_ENGINE_URL;
+      const prevBountyKey = process.env.BOUNTY_ENGINE_API_KEY;
+      process.env.BOUNTY_ENGINE_URL = 'https://bounty.sunshade.icu';
+      process.env.BOUNTY_ENGINE_API_KEY = 'test-bounty-key';
+
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response(JSON.stringify({ status: 'attested' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
+
+      const rpcSpy = vi.fn();
       const client = {
         schema: vi.fn(() => client),
         rpc: rpcSpy,
@@ -1529,40 +1606,49 @@ describe('PR #195 review fixes: atomic moves, cascade override continuation, min
         })),
       };
 
-      // Direction 1: active in_review in source -> terminal done in dest => MUST mint
-      await executeNonBlockingCompletionSideEffects({
-        supabaseClient: client,
-        tenantId: 'tenant-1',
-        priorItem: { id: 'item-lc-1', status: 'in_review', metadata: {} },
-        updatedItem: {
-          id: 'item-lc-1',
-          tenant_id: 'tenant-1',
-          project_id: 'proj-b',
-          status: 'done',
-          metadata: { pr_url: 'https://github.com/org/repo/pull/10' },
-        },
-        priorProjectSettings: sourceSettings,
-        projectSettings: destSettings,
-      });
-      expect(rpcSpy).toHaveBeenCalledTimes(1);
+      try {
+        // Direction 1: active in_review in source -> terminal done in dest => MUST mint
+        await executeNonBlockingCompletionSideEffects({
+          supabaseClient: client,
+          tenantId: 'tenant-1',
+          priorItem: { id: 'item-lc-1', status: 'in_review', metadata: {} },
+          updatedItem: {
+            id: 'item-lc-1',
+            tenant_id: 'tenant-1',
+            project_id: 'proj-b',
+            status: 'done',
+            metadata: { pr_url: 'https://github.com/org/repo/pull/10' },
+          },
+          priorProjectSettings: sourceSettings,
+          projectSettings: destSettings,
+        });
+        expect(rpcSpy).not.toHaveBeenCalled();
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
 
-      // Direction 2: terminal done in source -> active in_review in dest (where source had done completed) => MUST NOT mint
-      rpcSpy.mockClear();
-      await executeNonBlockingCompletionSideEffects({
-        supabaseClient: client,
-        tenantId: 'tenant-1',
-        priorItem: { id: 'item-lc-1', status: 'done', metadata: {} },
-        updatedItem: {
-          id: 'item-lc-1',
-          tenant_id: 'tenant-1',
-          project_id: 'proj-b',
-          status: 'in_review',
-          metadata: { pr_url: 'https://github.com/org/repo/pull/10' },
-        },
-        priorProjectSettings: sourceSettings,
-        projectSettings: destSettings,
-      });
-      expect(rpcSpy).not.toHaveBeenCalled();
+        // Direction 2: terminal done in source -> active in_review in dest (where source had done completed) => MUST NOT mint
+        fetchSpy.mockClear();
+        await executeNonBlockingCompletionSideEffects({
+          supabaseClient: client,
+          tenantId: 'tenant-1',
+          priorItem: { id: 'item-lc-1', status: 'done', metadata: {} },
+          updatedItem: {
+            id: 'item-lc-1',
+            tenant_id: 'tenant-1',
+            project_id: 'proj-b',
+            status: 'in_review',
+            metadata: { pr_url: 'https://github.com/org/repo/pull/10' },
+          },
+          priorProjectSettings: sourceSettings,
+          projectSettings: destSettings,
+        });
+        expect(fetchSpy).not.toHaveBeenCalled();
+      } finally {
+        fetchSpy.mockRestore();
+        if (prevBountyUrl === undefined) delete process.env.BOUNTY_ENGINE_URL;
+        else process.env.BOUNTY_ENGINE_URL = prevBountyUrl;
+        if (prevBountyKey === undefined) delete process.env.BOUNTY_ENGINE_API_KEY;
+        else process.env.BOUNTY_ENGINE_API_KEY = prevBountyKey;
+      }
     });
 
     it('PR196-BUG_0004: thin child card without hydrated description reaches bulk PATCH when completion guard requires description', async () => {

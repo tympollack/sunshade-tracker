@@ -4,6 +4,7 @@ import React from 'react';
 import { ChevronDown, ChevronRight, Calendar, Folder, FileText, CheckCircle2, Settings } from 'lucide-react';
 import { PivotTreeNode, TreeFilterScope } from '@/hooks/usePivotTree';
 import { WorkItem } from '@/types/tracker';
+import { getSprintStatusBadge } from '@/lib/sprint-utils';
 
 const STICKY_ROW_HEIGHT_PX = 28;
 
@@ -181,19 +182,16 @@ export function NavTreeNode({
             onSelectSprint)) && (
           <div className="shrink-0 ml-auto flex items-center gap-1 text-[11px]">
             {/* Sprint Status Badge */}
-            {node.badge && (
-              <span
-                className={`text-[9px] font-medium px-1.5 py-0.2 rounded shrink-0 uppercase tracking-wider ${
-                  node.badge.toLowerCase() === 'active'
-                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-                    : node.badge.toLowerCase() === 'planned'
-                    ? 'bg-blue-500/20 text-blue-300 border border-blue-500/30'
-                    : 'bg-slate-800 text-slate-400'
-                }`}
-              >
-                {node.badge}
-              </span>
-            )}
+            {node.badge && (() => {
+              const badgeStyle = getSprintStatusBadge(node.status || node.badge);
+              return (
+                <span
+                  className={`text-[9px] font-medium px-1.5 py-0.5 rounded-full border shrink-0 uppercase tracking-wider whitespace-nowrap ${badgeStyle.bg} ${badgeStyle.text} ${badgeStyle.border}`}
+                >
+                  {node.badge}
+                </span>
+              );
+            })()}
 
             {/* Nested Child Count Badge */}
             {node.childCount > 0 && node.type !== 'item' && (

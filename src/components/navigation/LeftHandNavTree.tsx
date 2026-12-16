@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Calendar,
   FolderTree,
@@ -8,6 +8,8 @@ import {
   Layers,
   ChevronsUpDown,
   ChevronsDownUp,
+  Eye,
+  EyeOff,
   X,
   Plus,
 } from 'lucide-react';
@@ -47,6 +49,8 @@ export interface LeftHandNavTreeProps {
   onPivotModeChange?: (mode: PivotMode) => void;
   activeScope?: TreeFilterScope;
   onActiveScopeChange?: (scope: TreeFilterScope) => void;
+  hideCompletedSprints?: boolean;
+  onToggleHideCompletedSprints?: () => void;
   className?: string;
 }
 
@@ -70,12 +74,25 @@ export function LeftHandNavTree({
   onPivotModeChange,
   activeScope: controlledActiveScope,
   onActiveScopeChange,
+  hideCompletedSprints: controlledHideCompleted,
+  onToggleHideCompletedSprints,
   className = '',
 }: LeftHandNavTreeProps) {
+  const [internalHideCompleted, setInternalHideCompleted] = useState(true);
+  const effectiveHideCompleted = controlledHideCompleted ?? internalHideCompleted;
+  const handleToggleHideCompleted = () => {
+    if (onToggleHideCompletedSprints) {
+      onToggleHideCompletedSprints();
+    } else {
+      setInternalHideCompleted((prev) => !prev);
+    }
+  };
+
   const {
     pivotMode,
     setPivotMode,
     treeNodes,
+    completedSprintCount,
     activeScope,
     selectScope,
     clearScope,
@@ -95,6 +112,7 @@ export function LeftHandNavTree({
     onPivotModeChange,
     activeScope: controlledActiveScope,
     onActiveScopeChange,
+    hideCompletedSprints: effectiveHideCompleted,
   });
 
   // Active Workspace info
@@ -343,6 +361,37 @@ export function LeftHandNavTree({
                 <span>Collapse</span>
               </button>
             </div>
+
+            {completedSprintCount > 0 && (
+              <button
+                type="button"
+                onClick={handleToggleHideCompleted}
+                data-testid="lhn-hide-completed-toggle"
+                aria-pressed={effectiveHideCompleted}
+                className={`flex items-center gap-1 px-1.5 py-0.5 rounded transition-colors cursor-pointer ${
+                  effectiveHideCompleted
+                    ? 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/70'
+                    : 'text-emerald-300 bg-emerald-500/10 border border-emerald-500/30'
+                }`}
+                title={
+                  effectiveHideCompleted
+                    ? `Show ${completedSprintCount} completed sprint${completedSprintCount === 1 ? '' : 's'}`
+                    : 'Hide completed sprints'
+                }
+                aria-label={
+                  effectiveHideCompleted
+                    ? `Show ${completedSprintCount} completed sprint${completedSprintCount === 1 ? '' : 's'}`
+                    : 'Hide completed sprints'
+                }
+              >
+                {effectiveHideCompleted ? (
+                  <EyeOff className="w-3 h-3" />
+                ) : (
+                  <Eye className="w-3 h-3" />
+                )}
+                <span>{effectiveHideCompleted ? `Hidden (${completedSprintCount})` : 'Hide'}</span>
+              </button>
+            )}
 
             {hasActiveFilter && (
               <button

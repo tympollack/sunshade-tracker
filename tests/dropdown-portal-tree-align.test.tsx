@@ -263,10 +263,12 @@ describe('BUG-TRK-TREE-TITLE-TRUNCATE-ALIGN - Strict Two-Zone Layout & Column Ta
 });
 
 describe('BUG-TRK-NAV-ACTIONS-OVERFLOW - Header Tab Consolidation & Safe Right Actions Space', () => {
-  it('verifies page.tsx restricts primary tabs to board, tree, sprint and encapsulates secondary tools in Tools dropdown', () => {
+  it('verifies ProjectHeader delegates primary tabs to ViewSwitcher and encapsulates secondary tools in Tools dropdown', () => {
     const pageFiles = [
       path.resolve(__dirname, '../src/app/(dashboard)/[tenantSlug]/[projectSlug]/page.tsx'),
       path.resolve(__dirname, '../src/components/board/ProjectHeader.tsx'),
+      path.resolve(__dirname, '../src/components/navigation/ViewSwitcher.tsx'),
+      path.resolve(__dirname, '../src/components/Navigation.tsx'),
       path.resolve(__dirname, '../src/components/views/ProjectWorkspaceView.tsx'),
     ];
     const pageContent = pageFiles
@@ -274,8 +276,9 @@ describe('BUG-TRK-NAV-ACTIONS-OVERFLOW - Header Tab Consolidation & Safe Right A
       .map((p) => fs.readFileSync(p, 'utf-8'))
       .join('\n');
 
-    // Primary tabs must only be board, tree, sprint
-    expect(pageContent).toContain("(['board', 'tree', 'sprint'] as const).map((tab)");
+    // Primary tabs come from unified ViewSwitcher / PRIMARY_VIEW_TABS
+    expect(pageContent).toContain('<ViewSwitcher');
+    expect(pageContent).toContain('PRIMARY_VIEW_TABS');
     // NavToolsDropdown must be mounted for spark and schema
     expect(pageContent).toContain('<NavToolsDropdown activeTab={activeTab} onSelectTab={(tab) => handleTabChange(tab)} />');
   });

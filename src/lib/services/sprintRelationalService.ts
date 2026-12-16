@@ -42,6 +42,28 @@ export interface RelationalSprintRecord {
   updated_at: string;
 }
 
+export interface PortfolioSprintCandidate {
+  id: string;
+  name: string;
+  start_date: string | null;
+  end_date: string | null;
+  status: 'planned' | 'active' | 'unplanned';
+  goal: string | null;
+  project_id: string | null;
+  source_projects: string[];
+  is_workspace_template: boolean;
+}
+
+export interface InheritSprintInput {
+  name: string;
+  start_date?: string | null;
+  end_date?: string | null;
+  started_at?: string | null;
+  ends_at?: string | null;
+  status?: 'planned' | 'active' | 'completed' | 'unplanned';
+  goal?: string | null;
+}
+
 export const ALLOWED_SPRINT_STATUSES = new Set(['planned', 'active', 'completed', 'unplanned']);
 
 export function validateSprintInput(
@@ -189,7 +211,13 @@ export class SprintRelationalService {
    */
   static async listSprints(
     tenantId: string,
-    options?: { projectId?: string; status?: string; isActive?: boolean }
+    options?: {
+      projectId?: string;
+      status?: string;
+      isActive?: boolean;
+      includeWorkspace?: boolean;
+      allowBackfill?: boolean;
+    }
   ): Promise<{ data: RelationalSprintRecord[] | null; error: string | null }> {
     try {
       let query = supabaseAdmin
@@ -198,7 +226,11 @@ export class SprintRelationalService {
         .eq('tenant_id', tenantId);
 
       if (options?.projectId) {
-        query = query.eq('project_id', options.projectId);
+        if (options.includeWorkspace && typeof (query as any).or === 'function') {
+          query = (query as any).or(`project_id.eq.${options.projectId},project_id.is.null`);
+        } else {
+          query = query.eq('project_id', options.projectId);
+        }
       }
       if (options?.status) {
         query = query.eq('status', options.status);
@@ -214,7 +246,15 @@ export class SprintRelationalService {
         return { data: null, error: error.message };
       }
 
-      if ((!data || data.length === 0) && options?.projectId) {
+      const hasProjectOwnedRows = Boolean(
+        options?.projectId &&
+          Array.isArray(data) &&
+          (options.includeWorkspace
+            ? data.some((row: any) => row.project_id === options.projectId)
+            : data.length > 0)
+      );
+
+      if (options?.allowBackfill !== false && options?.projectId && !hasProjectOwnedRows) {
         // Backfill legacy JSON project settings sprints into tracker.sprints table ONLY if
         // the project has zero relational sprints in the database (prevents filtered reads from duplicating sprints)
         try {
@@ -263,7 +303,13 @@ export class SprintRelationalService {
                 .eq('tenant_id', tenantId);
 
               if (options?.projectId) {
-                refetchQuery = refetchQuery.eq('project_id', options.projectId);
+                if (options.includeWorkspace && typeof (refetchQuery as any).or === 'function') {
+                  refetchQuery = (refetchQuery as any).or(
+                    `project_id.eq.${options.projectId},project_id.is.null`
+                  );
+                } else {
+                  refetchQuery = refetchQuery.eq('project_id', options.projectId);
+                }
               }
               if (options?.status) {
                 refetchQuery = refetchQuery.eq('status', options.status);
@@ -542,7 +588,7 @@ export class SprintRelationalService {
         // Query work items belonging to the source project where items currently live
         let itemsQuery = supabaseAdmin
           .from('work_items')
-          .select('id, metadata, project_id')
+          .select('id, metadata, project_id, sprint_id')
           .eq('tenant_id', tenantId)
           .is('deleted_at', null);
 
@@ -556,11 +602,15 @@ export class SprintRelationalService {
           console.error('Failed to fetch items for sprint sync:', itemsFetchErr);
           return { data: null, error: `Failed to fetch work items for sprint synchronization: ${itemsFetchErr.message}` };
         } else if (itemsToSync && itemsToSync.length > 0) {
-          const matching = itemsToSync.filter(
-            (i: any) =>
+          const matching = itemsToSync.filter((i: any) => {
+            if (!sourceProjectId && i.sprint_id && i.sprint_id !== sprintId) {
+              return false;
+            }
+            return (
               i.metadata?.sprint === oldName ||
               (isRenaming && i.metadata?.sprint === newName)
-          );
+            );
+          });
 
           for (const item of matching) {
             const origPayload: Record<string, any> = {
@@ -711,6 +761,520 @@ export class SprintRelationalService {
       return { success: true, error: null };
     } catch (err: any) {
       return { success: false, error: err.message || 'Failed to delete sprint' };
+    }
+  }
+
+  /**
+   * Lists distinct non-completed sprints across the tenant (both workspace-wide templates
+   * with project_id IS NULL and project-scoped sprints), excluding sprints already present
+   * in `options.excludeProjectId`.
+   */
+  static async listPortfolioSprints(
+    tenantId: string,
+    options?: { excludeProjectId?: string | null }
+  ): Promise<{ data: PortfolioSprintCandidate[] | null; error: string | null }> {
+    try {
+      const { data: dbSprints, error: sprintsErr } = await supabaseAdmin
+        .from('sprints')
+        .select('*')
+        .eq('tenant_id', tenantId)
+        .order('created_at', { ascending: false });
+
+      if (sprintsErr) {
+        return { data: null, error: sprintsErr.message };
+      }
+
+      let projectsList: any[] = [];
+      let projectsLoaded = false;
+      let projQuery: any = supabaseAdmin
+        .from('projects')
+        .select('id, name, slug, settings, deleted_at')
+        .eq('tenant_id', tenantId);
+      if (typeof projQuery.is === 'function') {
+        projQuery = projQuery.is('deleted_at', null);
+      }
+      const { data: projs, error: projErr } = await projQuery;
+      if (projErr) {
+        return { data: null, error: projErr.message };
+      }
+      if (Array.isArray(projs)) {
+        projectsLoaded = true;
+        projectsList = projs.filter((p: any) => p && !p.deleted_at);
+      }
+
+      const activeProjectIds = new Set<string>();
+      const projectNameById = new Map<string, string>();
+      const existingNamesInTarget = new Set<string>();
+      for (const proj of projectsList) {
+        if (!proj?.id) continue;
+        activeProjectIds.add(proj.id);
+        projectNameById.set(proj.id, proj.name || proj.slug || proj.id);
+        if (options?.excludeProjectId && proj.id === options.excludeProjectId) {
+          const settingsSprints = proj.settings?.sprint_settings?.sprints;
+          if (Array.isArray(settingsSprints)) {
+            for (const s of settingsSprints) {
+              if (s?.name && typeof s.name === 'string') {
+                existingNamesInTarget.add(s.name.trim());
+              }
+            }
+          }
+        }
+      }
+
+      const allRecords: any[] = Array.isArray(dbSprints) ? [...dbSprints] : [];
+      if (options?.excludeProjectId) {
+        for (const row of allRecords) {
+          if (row?.project_id === options.excludeProjectId && typeof row?.name === 'string') {
+            existingNamesInTarget.add(row.name.trim());
+          }
+        }
+      }
+
+      // Also include non-completed sprints defined only in project settings
+      for (const proj of projectsList) {
+        const settingsSprints = proj?.settings?.sprint_settings?.sprints;
+        if (!Array.isArray(settingsSprints)) continue;
+        for (const s of settingsSprints) {
+          if (!s?.name || typeof s.name !== 'string') continue;
+          allRecords.push({
+            id: s.id || `settings:${proj.id}:${s.name.trim()}`,
+            project_id: s.project_id !== undefined ? s.project_id : proj.id,
+            name: s.name,
+            goal: s.goal || null,
+            status: s.status || (s.is_active || s.is_current ? 'active' : 'planned'),
+            is_active: Boolean(s.is_active || s.status === 'active' || s.is_current),
+            started_at: s.start_date || s.started_at || null,
+            ends_at: s.end_date || s.ends_at || null,
+          });
+        }
+      }
+
+      const candidateMap = new Map<string, PortfolioSprintCandidate>();
+
+      const normalizeDate = (val: any): string | null => {
+        if (!val || typeof val !== 'string') return null;
+        const trimmed = val.trim();
+        if (!/^\d{4}-\d{2}-\d{2}/.test(trimmed)) return null;
+        const dateOnly = trimmed.slice(0, 10);
+        const [y, m, d] = dateOnly.split('-').map(Number);
+        const dt = new Date(Date.UTC(y, m - 1, d));
+        if (
+          isNaN(dt.getTime()) ||
+          dt.getUTCFullYear() !== y ||
+          dt.getUTCMonth() !== m - 1 ||
+          dt.getUTCDate() !== d
+        ) {
+          return null;
+        }
+        return dateOnly;
+      };
+
+      const scoreCandidate = (rec: any): number => {
+        let score = 0;
+        if (!rec.project_id) score += 100; // Prefer workspace-wide canonical template
+        if (rec.status === 'active' || rec.is_active) score += 20;
+        if (rec.started_at || rec.start_date) score += 5;
+        if (rec.ends_at || rec.end_date) score += 5;
+        if (rec.goal) score += 2;
+        return score;
+      };
+
+      for (const rec of allRecords) {
+        if (!rec?.name || typeof rec.name !== 'string') continue;
+        if (rec.deleted_at) continue;
+        if (rec.project_id && projectsLoaded && !activeProjectIds.has(rec.project_id)) {
+          continue;
+        }
+        const trimmedName = rec.name.trim();
+        if (!trimmedName) continue;
+
+        const rawStatus = String(rec.status || '').toLowerCase().trim();
+        if (rawStatus === 'completed') continue;
+        if (existingNamesInTarget.has(trimmedName)) continue;
+
+        const normalizedStatus: 'planned' | 'active' | 'unplanned' =
+          rawStatus === 'active' || rec.is_active
+            ? 'active'
+            : rawStatus === 'unplanned'
+            ? 'unplanned'
+            : 'planned';
+
+        const sourceLabel = rec.project_id
+          ? projectNameById.get(rec.project_id) || rec.project_id
+          : 'Workspace Template';
+
+        const startDate = normalizeDate(rec.started_at || rec.start_date);
+        const endDate = normalizeDate(rec.ends_at || rec.end_date);
+        const goal = typeof rec.goal === 'string' && rec.goal.trim() ? rec.goal.trim() : null;
+
+        const existing = candidateMap.get(trimmedName);
+        if (!existing) {
+          candidateMap.set(trimmedName, {
+            id: String(rec.id || trimmedName),
+            name: trimmedName,
+            start_date: startDate,
+            end_date: endDate,
+            status: normalizedStatus,
+            goal,
+            project_id: rec.project_id || null,
+            source_projects: [sourceLabel],
+            is_workspace_template: !rec.project_id,
+            _score: scoreCandidate(rec),
+          } as any);
+        } else {
+          if (!existing.source_projects.includes(sourceLabel)) {
+            existing.source_projects.push(sourceLabel);
+          }
+          if (!rec.project_id) {
+            existing.is_workspace_template = true;
+          }
+          const incomingScore = scoreCandidate(rec);
+          const prevScore = (existing as any)._score ?? 0;
+          if (incomingScore > prevScore) {
+            const prevStartDate = existing.start_date;
+            const prevEndDate = existing.end_date;
+            const prevGoal = existing.goal;
+            existing.id = String(rec.id || existing.id);
+            existing.status = normalizedStatus;
+            existing.project_id = rec.project_id || null;
+            existing.start_date = startDate ?? prevStartDate;
+            existing.end_date = endDate ?? prevEndDate;
+            existing.goal = goal ?? prevGoal;
+            (existing as any)._score = incomingScore;
+          } else {
+            if (!existing.start_date && startDate) existing.start_date = startDate;
+            if (!existing.end_date && endDate) existing.end_date = endDate;
+            if (!existing.goal && goal) existing.goal = goal;
+          }
+        }
+      }
+
+      const candidates = Array.from(candidateMap.values()).map((c: any) => {
+        const { _score, ...clean } = c;
+        return clean as PortfolioSprintCandidate;
+      });
+
+      return { data: candidates, error: null };
+    } catch (err: any) {
+      return { data: null, error: err.message || 'Failed to list portfolio sprints' };
+    }
+  }
+
+  /**
+   * Idempotently instantiates or syncs portfolio sprints into a target project's
+   * tracker.sprints rows (upserting on (project_id, name)) and mirrors them into
+   * project.settings.sprint_settings.sprints.
+   */
+  static async inheritSprintsToProject(
+    tenantId: string,
+    projectId: string,
+    sprintsToInherit: InheritSprintInput[]
+  ): Promise<{ data: RelationalSprintRecord[] | null; error: string | null }> {
+    try {
+      if (!projectId) {
+        return { data: null, error: 'Target project_id is required' };
+      }
+      if (!Array.isArray(sprintsToInherit) || sprintsToInherit.length === 0) {
+        return { data: null, error: 'At least one sprint must be selected for inheritance' };
+      }
+
+      let projQuery: any = supabaseAdmin
+        .from('projects')
+        .select('id, settings')
+        .eq('id', projectId)
+        .eq('tenant_id', tenantId);
+      if (typeof projQuery.is === 'function') {
+        projQuery = projQuery.is('deleted_at', null);
+      }
+      const { data: proj, error: projErr } = await projQuery.maybeSingle();
+      if (projErr || !proj) {
+        return { data: null, error: 'Target project not found in this workspace' };
+      }
+
+      // Deduplicate & strictly pre-validate all incoming sprints before any write
+      const uniqueInputs = new Map<
+        string,
+        {
+          name: string;
+          status: 'planned' | 'active' | 'completed' | 'unplanned';
+          isActive: boolean;
+          startedAt: string | null;
+          endsAt: string | null;
+          goal: string | null;
+        }
+      >();
+      for (const s of sprintsToInherit) {
+        const trimmedName = typeof s?.name === 'string' ? s.name.trim() : '';
+        if (!trimmedName) continue;
+
+        const rawStatus =
+          s.status !== undefined && s.status !== null
+            ? String(s.status).toLowerCase().trim()
+            : 'planned';
+        const rawStart = s.started_at ?? s.start_date ?? null;
+        const rawEnd = s.ends_at ?? s.end_date ?? null;
+        const startedAt =
+          typeof rawStart === 'string' && rawStart.trim() === '' ? null : rawStart;
+        const endsAt =
+          typeof rawEnd === 'string' && rawEnd.trim() === '' ? null : rawEnd;
+        const goal =
+          s.goal !== undefined && s.goal !== null && String(s.goal).trim() !== ''
+            ? String(s.goal).trim()
+            : null;
+
+        const validationErr = validateSprintInput(
+          {
+            name: trimmedName,
+            project_id: projectId,
+            status: rawStatus as any,
+            started_at: startedAt,
+            ends_at: endsAt,
+            goal,
+          },
+          false
+        );
+        if (validationErr) {
+          return { data: null, error: `Invalid sprint "${trimmedName}": ${validationErr}` };
+        }
+        if (startedAt && endsAt && Date.parse(startedAt) > Date.parse(endsAt)) {
+          return {
+            data: null,
+            error: `Invalid sprint "${trimmedName}": start date cannot be after end date`,
+          };
+        }
+
+        const status = rawStatus as 'planned' | 'active' | 'completed' | 'unplanned';
+        uniqueInputs.set(trimmedName, {
+          name: trimmedName,
+          status,
+          isActive: status === 'active',
+          startedAt,
+          endsAt,
+          goal,
+        });
+      }
+      if (uniqueInputs.size === 0) {
+        return { data: null, error: 'Selected sprints must have valid names' };
+      }
+
+      // Fetch existing relational sprints for this project to guarantee idempotency on (project_id, name)
+      const { data: existingProjectSprints, error: existingErr } = await supabaseAdmin
+        .from('sprints')
+        .select('*')
+        .eq('tenant_id', tenantId)
+        .eq('project_id', projectId);
+
+      if (existingErr) {
+        return { data: null, error: existingErr.message };
+      }
+
+      const existingByName = new Map<string, RelationalSprintRecord>();
+      for (const row of existingProjectSprints || []) {
+        if (row?.name) {
+          existingByName.set(String(row.name).trim(), row as RelationalSprintRecord);
+        }
+      }
+
+      const syncedRecords: RelationalSprintRecord[] = [];
+      const rollbackOps: Array<
+        | { kind: 'insert'; id: string }
+        | { kind: 'update'; id: string; previous: RelationalSprintRecord }
+      > = [];
+
+      const rollbackWrites = async () => {
+        for (let i = rollbackOps.length - 1; i >= 0; i -= 1) {
+          const op = rollbackOps[i];
+          try {
+            if (op.kind === 'insert') {
+              await supabaseAdmin
+                .from('sprints')
+                .delete()
+                .eq('tenant_id', tenantId)
+                .eq('id', op.id);
+            } else {
+              await supabaseAdmin
+                .from('sprints')
+                .update({
+                  goal: op.previous.goal ?? null,
+                  status: op.previous.status,
+                  is_active: op.previous.is_active,
+                  started_at: op.previous.started_at ?? null,
+                  ends_at: op.previous.ends_at ?? null,
+                })
+                .eq('tenant_id', tenantId)
+                .eq('id', op.id);
+            }
+          } catch {
+            // Continue best-effort rollback across remaining operations
+          }
+        }
+      };
+
+      for (const [trimmedName, normalized] of uniqueInputs.entries()) {
+        const { status, isActive, startedAt, endsAt, goal } = normalized;
+        const existingRow = existingByName.get(trimmedName);
+        if (existingRow) {
+          const { data: updated, error: updErr } = await supabaseAdmin
+            .from('sprints')
+            .update({
+              goal,
+              status,
+              is_active: isActive,
+              started_at: startedAt,
+              ends_at: endsAt,
+            })
+            .eq('tenant_id', tenantId)
+            .eq('id', existingRow.id)
+            .select()
+            .single();
+
+          if (updErr || !updated) {
+            await rollbackWrites();
+            return { data: null, error: updErr?.message || 'Failed to update inherited sprint' };
+          }
+          rollbackOps.push({ kind: 'update', id: existingRow.id, previous: existingRow });
+          syncedRecords.push(updated as RelationalSprintRecord);
+        } else {
+          const { data: inserted, error: insErr } = await supabaseAdmin
+            .from('sprints')
+            .insert({
+              tenant_id: tenantId,
+              project_id: projectId,
+              name: trimmedName,
+              goal,
+              status,
+              is_active: isActive,
+              started_at: startedAt,
+              ends_at: endsAt,
+              committed_points: 0,
+              metadata: {},
+            })
+            .select()
+            .single();
+
+          if (insErr || !inserted) {
+            await rollbackWrites();
+            return { data: null, error: insErr?.message || 'Failed to insert inherited sprint' };
+          }
+          rollbackOps.push({ kind: 'insert', id: (inserted as RelationalSprintRecord).id });
+          syncedRecords.push(inserted as RelationalSprintRecord);
+        }
+      }
+
+      // Mirror inherited sprints into project.settings.sprint_settings.sprints using a fresh read + optimistic CAS
+      const maxCasAttempts = 3;
+      let settingsPersisted = false;
+      for (let attempt = 0; attempt < maxCasAttempts; attempt += 1) {
+        let latestQuery: any = supabaseAdmin
+          .from('projects')
+          .select('id, settings, updated_at')
+          .eq('id', projectId)
+          .eq('tenant_id', tenantId);
+        if (typeof latestQuery.is === 'function') {
+          latestQuery = latestQuery.is('deleted_at', null);
+        }
+        const { data: latestProj, error: latestErr } = await latestQuery.maybeSingle();
+        if (latestErr || !latestProj) {
+          await rollbackWrites();
+          return {
+            data: null,
+            error: latestErr?.message || 'Target project not found while updating settings',
+          };
+        }
+
+        const currentSettings =
+          latestProj.settings && typeof latestProj.settings === 'object' ? latestProj.settings : {};
+        const currentSprintSettings =
+          currentSettings.sprint_settings && typeof currentSettings.sprint_settings === 'object'
+            ? currentSettings.sprint_settings
+            : {};
+        const existingSettingsSprints: any[] = Array.isArray(currentSprintSettings.sprints)
+          ? [...currentSprintSettings.sprints]
+          : [];
+
+        for (const rec of syncedRecords) {
+          const startStr = rec.started_at ? String(rec.started_at).slice(0, 10) : null;
+          const endStr = rec.ends_at ? String(rec.ends_at).slice(0, 10) : null;
+          const defObj: SprintDefinition = {
+            id: rec.id,
+            project_id: projectId,
+            name: rec.name,
+            start_date: startStr,
+            end_date: endStr,
+            started_at: startStr,
+            ends_at: endStr,
+            goal: rec.goal || null,
+            status: rec.status,
+            is_current: rec.status === 'active',
+            is_active: rec.is_active,
+          };
+
+          const matchIdx = existingSettingsSprints.findIndex(
+            (s: any) => s && (s.id === rec.id || String(s.name || '').trim() === rec.name)
+          );
+          if (matchIdx >= 0) {
+            existingSettingsSprints[matchIdx] = {
+              ...existingSettingsSprints[matchIdx],
+              ...defObj,
+            };
+          } else {
+            existingSettingsSprints.push(defObj);
+          }
+        }
+
+        const nextSettings = {
+          ...currentSettings,
+          sprint_settings: {
+            ...currentSprintSettings,
+            sprints: existingSettingsSprints,
+          },
+        };
+
+        const updChain: any = supabaseAdmin
+          .from('projects')
+          .update({ settings: nextSettings, updated_at: new Date().toISOString() })
+          .eq('id', projectId)
+          .eq('tenant_id', tenantId);
+
+        if (
+          latestProj.updated_at &&
+          typeof updChain.eq === 'function' &&
+          typeof updChain.select === 'function'
+        ) {
+          const { data: casRows, error: casErr } = await updChain
+            .eq('updated_at', latestProj.updated_at)
+            .select('id');
+          if (casErr) {
+            await rollbackWrites();
+            return { data: null, error: casErr.message };
+          }
+          if (Array.isArray(casRows) && casRows.length === 0) {
+            continue;
+          }
+          settingsPersisted = true;
+          break;
+        } else {
+          const updRes = await updChain;
+          if (updRes?.error) {
+            await rollbackWrites();
+            return { data: null, error: updRes.error.message };
+          }
+          settingsPersisted = true;
+          break;
+        }
+      }
+
+      if (!settingsPersisted) {
+        await rollbackWrites();
+        return {
+          data: null,
+          error: 'Concurrent modification while saving project settings; please retry',
+        };
+      }
+
+      return { data: syncedRecords, error: null };
+    } catch (err: any) {
+      return { data: null, error: err.message || 'Failed to inherit portfolio sprints' };
     }
   }
 }

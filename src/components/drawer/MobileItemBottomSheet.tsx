@@ -3,6 +3,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { WorkItem, StatusDefinition, ProjectSettings, CustomMetadataFieldDefinition } from '@/types/tracker';
 import { WorkItemInspectorDrawer } from './WorkItemInspectorDrawer';
+import { QuickAddPayload } from '@/components/QuickAddModal';
 
 export interface MobileItemBottomSheetProps {
   item: WorkItem | null;
@@ -15,7 +16,8 @@ export interface MobileItemBottomSheetProps {
       override_guard?: boolean;
       override_capacity?: boolean;
     }
-  ) => Promise<void> | void;
+  ) => Promise<WorkItem | void> | void;
+  onHydratedAssociatedItems?: (items: WorkItem[]) => void;
   onExpandFull?: (item: WorkItem) => void;
   availableStatuses?: StatusDefinition[];
   availableSprints?: string[];
@@ -27,6 +29,11 @@ export interface MobileItemBottomSheetProps {
   projectSlug?: string;
   projectSettings?: ProjectSettings | null;
   customMetadataFields?: CustomMetadataFieldDefinition[];
+  onMintRetried?: (updatedItem: WorkItem) => void;
+  onSelectItem?: (item: WorkItem) => void;
+  onCreateChildTask?: (payload: QuickAddPayload) => Promise<WorkItem | void>;
+  onRefresh?: () => Promise<void> | void;
+  currentUser?: { full_name?: string; email?: string } | null;
 }
 
 export function MobileItemBottomSheet(props: MobileItemBottomSheetProps) {
