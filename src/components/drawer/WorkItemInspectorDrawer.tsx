@@ -15,6 +15,8 @@ import {
   Tag,
   Sliders,
   CheckSquare,
+  Maximize2,
+  Minimize2,
 } from 'lucide-react';
 import {
   WorkItem,
@@ -32,6 +34,7 @@ import { TransitionChecklist } from '@/components/work-items/TransitionChecklist
 import { MintAttestationBanner } from '@/components/work-items/MintAttestationBanner';
 import { isItemCompletedInSettings } from '@/lib/sprint-utils';
 import { ParsedItemMutationError, toItemMutationError } from '@/lib/item-mutation-error';
+import { useWorkspaceShellRhn, EXPANDED_RHN_THRESHOLD } from '@/components/layout/WorkspaceShell';
 
 export const RESERVED_METADATA_KEYS = new Set([
   'sprint',
@@ -351,6 +354,8 @@ export interface WorkItemInspectorDrawerProps {
   projectSettings?: ProjectSettings | null;
   customMetadataFields?: CustomMetadataFieldDefinition[];
   onMintRetried?: (updatedItem: WorkItem) => void;
+  isExpanded?: boolean;
+  onToggleExpand?: () => void;
 }
 
 export function WorkItemInspectorDrawer({
@@ -370,7 +375,45 @@ export function WorkItemInspectorDrawer({
   projectSettings,
   customMetadataFields,
   onMintRetried,
+  isExpanded: controlledIsExpanded,
+  onToggleExpand: controlledOnToggleExpand,
 }: WorkItemInspectorDrawerProps) {
+  const shellRhn = useWorkspaceShellRhn();
+  const drawerRootRef = useRef<HTMLDivElement | null>(null);
+  const [internalIsExpanded, setInternalIsExpanded] = useState(false);
+  const [measuredWidth, setMeasuredWidth] = useState<number>(0);
+
+  useEffect(() => {
+    if (!isOpen || typeof ResizeObserver === 'undefined') return;
+    const node = drawerRootRef.current;
+    if (!node) return;
+    const observer = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.contentRect?.width > 0) {
+          setMeasuredWidth(entry.contentRect.width);
+        }
+      }
+    });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [isOpen]);
+
+  const effectiveExpanded =
+    controlledIsExpanded !== undefined
+      ? controlledIsExpanded
+      : shellRhn
+      ? shellRhn.isEffectiveRightExpanded || measuredWidth >= EXPANDED_RHN_THRESHOLD
+      : internalIsExpanded || measuredWidth >= EXPANDED_RHN_THRESHOLD;
+
+  const handleToggleExpand = () => {
+    if (controlledOnToggleExpand) {
+      controlledOnToggleExpand();
+    } else if (shellRhn) {
+      shellRhn.toggleRightExpand();
+    } else {
+      setInternalIsExpanded((prev) => !prev);
+    }
+  };
   const [copiedLink, setCopiedLink] = useState(false);
   const [title, setTitle] = useState(item?.title || '');
   const [description, setDescription] = useState(item?.description || '');
@@ -866,10 +909,12 @@ export function WorkItemInspectorDrawer({
 
   return (
     <div
+      ref={drawerRootRef}
       data-testid="work-item-inspector-drawer"
+      data-expanded={effectiveExpanded ? 'true' : 'false'}
       className="flex flex-col h-full w-full bg-slate-900/95 text-slate-100 divide-y divide-slate-800"
     >
-      {/* ── Header: Ref, Link, Full Page, Close ── */}
+      {/* ── Header: Ref, Link, Expand, Full Page, Close ── */}
       <div className="flex items-center justify-between p-3.5 bg-slate-950/60 shrink-0">
         <div className="flex items-center gap-2 min-w-0">
           <CopyableRefId
@@ -895,6 +940,27 @@ export function WorkItemInspectorDrawer({
               <Check className="w-4 h-4 text-emerald-400" />
             ) : (
               <Copy className="w-4 h-4" />
+            )}
+          </button>
+
+          {/* One-Click Expand / Collapse Inspector Pane */}
+          <button
+            type="button"
+            onClick={handleToggleExpand}
+            data-testid="inspector-expand-toggle"
+            aria-label={effectiveExpanded ? 'Collapse Inspector' : 'Expand Inspector'}
+            aria-pressed={effectiveExpanded}
+            title={effectiveExpanded ? 'Collapse inspector pane' : 'Expand inspector pane'}
+            className={`hidden md:inline-flex items-center justify-center p-1.5 rounded-md transition-colors ${
+              effectiveExpanded
+                ? 'text-emerald-300 bg-emerald-500/15 hover:bg-emerald-500/25'
+                : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800'
+            }`}
+          >
+            {effectiveExpanded ? (
+              <Minimize2 className="w-4 h-4" />
+            ) : (
+              <Maximize2 className="w-4 h-4" />
             )}
           </button>
 

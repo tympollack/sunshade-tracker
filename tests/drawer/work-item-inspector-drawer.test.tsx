@@ -1,7 +1,8 @@
 import React from 'react';
-import { render, screen, fireEvent, renderHook, act } from '@testing-library/react';
+import { render, screen, fireEvent, renderHook, act, within } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { useWorkItemSelection } from '@/hooks/useWorkItemSelection';
+import { WorkspaceShell } from '@/components/layout/WorkspaceShell';
 import {
   WorkItemInspectorDrawer,
   inferFieldDefinitionFromKey,
@@ -136,6 +137,48 @@ describe('TASK-TRK-RHN-INSPECTOR-DRAWER: Inspector Drawer & Mobile Bottom Sheet'
         fireEvent.change(statusSelect, { target: { value: 'completed' } });
       });
       expect(onUpdate).toHaveBeenCalledWith('item-101', expect.objectContaining({ status: 'completed' }));
+    });
+
+    it('renders one-click expand toggle button and expands docked RHN pane inside WorkspaceShell', () => {
+      localStorage.clear();
+      Object.defineProperty(window, 'innerWidth', { writable: true, configurable: true, value: 1440 });
+
+      render(
+        <WorkspaceShell
+          centerPane={<div>Board</div>}
+          isRightOpen={true}
+          rightPane={
+            <WorkItemInspectorDrawer
+              item={mockItems[0]}
+              isOpen={true}
+              onClose={vi.fn()}
+              tenantSlug="pym-energy"
+            />
+          }
+        />
+      );
+
+      const dockedRhn = screen.getByTestId('workspace-rhn-docked');
+      const dockedScope = within(dockedRhn);
+      const drawer = dockedScope.getByTestId('work-item-inspector-drawer');
+      const expandBtn = dockedScope.getByTestId('inspector-expand-toggle');
+
+      expect(drawer).toHaveAttribute('data-expanded', 'false');
+      expect(expandBtn).toHaveAttribute('aria-label', 'Expand Inspector');
+      expect(expandBtn).toHaveAttribute('aria-pressed', 'false');
+      expect(dockedRhn.style.width).toBe('384px');
+
+      fireEvent.click(expandBtn);
+
+      expect(drawer).toHaveAttribute('data-expanded', 'true');
+      expect(expandBtn).toHaveAttribute('aria-label', 'Collapse Inspector');
+      expect(expandBtn).toHaveAttribute('aria-pressed', 'true');
+      expect(parseInt(dockedRhn.style.width, 10)).toBeGreaterThanOrEqual(680);
+
+      fireEvent.click(expandBtn);
+
+      expect(drawer).toHaveAttribute('data-expanded', 'false');
+      expect(dockedRhn.style.width).toBe('384px');
     });
   });
 

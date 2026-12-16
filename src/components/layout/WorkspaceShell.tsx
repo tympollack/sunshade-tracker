@@ -1,7 +1,23 @@
 'use client';
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef, createContext, useContext } from 'react';
 import { PanelLeftClose, PanelLeftOpen, X } from 'lucide-react';
+
+export interface WorkspaceShellRhnContextValue {
+  rightWidth: number;
+  isRightExpanded: boolean;
+  isEffectiveRightExpanded: boolean;
+  toggleRightExpand: () => void;
+  setRightExpanded: (expanded: boolean) => void;
+  setRightWidth: (width: number) => void;
+  resetRightWidth: () => void;
+}
+
+const WorkspaceShellRhnContext = createContext<WorkspaceShellRhnContextValue | null>(null);
+
+export function useWorkspaceShellRhn() {
+  return useContext(WorkspaceShellRhnContext);
+}
 
 export interface WorkspaceShellProps {
   header?: React.ReactNode;
@@ -14,16 +30,23 @@ export interface WorkspaceShellProps {
   onToggleMobileLeft?: () => void;
   isRightOpen?: boolean;
   onCloseRight?: () => void;
+  isRightExpanded?: boolean;
+  onToggleRightExpand?: () => void;
   isKioskMode?: boolean;
   className?: string;
 }
 
-const DEFAULT_LHN_WIDTH = 280;
-const MIN_LHN_WIDTH = 200;
-const MAX_LHN_WIDTH = 560;
-const MIN_CANVAS_WIDTH = 320;
-const DESKTOP_INSPECTOR_WIDTH = 384;
+export const DEFAULT_LHN_WIDTH = 280;
+export const MIN_LHN_WIDTH = 200;
+export const MAX_LHN_WIDTH = 560;
+export const MIN_CANVAS_WIDTH = 320;
+export const MIN_EXPANDED_CANVAS_WIDTH = 240;
+export const DEFAULT_RHN_WIDTH = 384;
+export const MIN_RHN_WIDTH = 320;
+export const MAX_RHN_WIDTH = 1120;
+export const EXPANDED_RHN_THRESHOLD = 680;
 const STORAGE_KEY_LHN_WIDTH = 'sunshade_lhn_width';
+const STORAGE_KEY_RHN_WIDTH = 'sunshade_rhn_width';
 
 export function WorkspaceShell({
   header,
@@ -36,48 +59,114 @@ export function WorkspaceShell({
   onToggleMobileLeft: externalOnToggleMobileLeft,
   isRightOpen = false,
   onCloseRight,
+  isRightExpanded: externalIsRightExpanded,
+  onToggleRightExpand: externalOnToggleRightExpand,
   isKioskMode = false,
   className = '',
 }: WorkspaceShellProps) {
   const [internalIsLeftCollapsed, setInternalIsLeftCollapsed] = useState(false);
   const [internalIsMobileLeftOpen, setInternalIsMobileLeftOpen] = useState(false);
-  // Initialize to DEFAULT_LHN_WIDTH to prevent SSR hydration mismatch; hydrate from localStorage on mount
+  // Initialize to defaults to prevent SSR hydration mismatch; hydrate from localStorage on mount
   const [lhnWidth, setLhnWidth] = useState<number>(DEFAULT_LHN_WIDTH);
   const [isDraggingLhn, setIsDraggingLhn] = useState(false);
 
-  // Dynamically clamp maximum sidebar width so canvas is never squeezed below MIN_CANVAS_WIDTH
+  const [rhnWidth, setRhnWidth] = useState<number>(DEFAULT_RHN_WIDTH);
+  const [internalIsRightExpanded, setInternalIsRightExpanded] = useState(false);
+  const [isDraggingRhn, setIsDraggingRhn] = useState(false);
+  const preExpandRhnWidthRef = useRef<number>(DEFAULT_RHN_WIDTH);
+  const isDraggingRhnRef = useRef<boolean>(false);
+  const rhnDragStartRef = useRef<{ startX: number; startWidth: number } | null>(null);
+
+  const isLeftCollapsed =
+    externalIsLeftCollapsed !== undefined
+      ? externalIsLeftCollapsed
+      : internalIsLeftCollapsed;
+
+  const isMobileLeftOpen =
+    externalIsMobileLeftOpen !== undefined
+      ? externalIsMobileLeftOpen
+      : internalIsMobileLeftOpen;
+
+  const isRightExpanded =
+    externalIsRightExpanded !== undefined
+      ? externalIsRightExpanded
+      : internalIsRightExpanded;
+
+  const getMaxRhnWidth = useCallback(
+    (forExpanded = false) => {
+      if (typeof window === 'undefined') return MAX_RHN_WIDTH;
+      const windowWidth = window.innerWidth;
+      const hasLhn = Boolean(leftPane) && !isKioskMode;
+      const activeLhnWidth = hasLhn ? (isLeftCollapsed ? 56 : lhnWidth) : 0;
+      const minCanvas = forExpanded ? MIN_EXPANDED_CANVAS_WIDTH : MIN_CANVAS_WIDTH;
+      const available = windowWidth - activeLhnWidth - minCanvas;
+      return Math.max(MIN_RHN_WIDTH, Math.min(MAX_RHN_WIDTH, available));
+    },
+    [leftPane, isKioskMode, isLeftCollapsed, lhnWidth]
+  );
+
+  const getExpandedRhnWidth = useCallback(() => {
+    if (typeof window === 'undefined') return 800;
+    const windowWidth = window.innerWidth;
+    const maxExpanded = getMaxRhnWidth(true);
+    const target = Math.max(EXPANDED_RHN_THRESHOLD, Math.min(920, Math.round(windowWidth * 0.6)));
+    return Math.min(maxExpanded, target);
+  }, [getMaxRhnWidth]);
+
+  const effectiveRhnWidth = isRightExpanded
+    ? getExpandedRhnWidth()
+    : Math.min(getMaxRhnWidth(false), Math.max(MIN_RHN_WIDTH, rhnWidth));
+
+  const isEffectiveRightExpanded = isRightExpanded || effectiveRhnWidth >= EXPANDED_RHN_THRESHOLD;
+
+  // Dynamically clamp maximum LHN sidebar width so canvas is never squeezed below MIN_CANVAS_WIDTH
   const getMaxLhnWidth = useCallback(() => {
     if (typeof window === 'undefined') return MAX_LHN_WIDTH;
     const windowWidth = window.innerWidth;
     const isDesktopInspectorDocked = isRightOpen && Boolean(rightPane) && windowWidth >= 1024;
-    const reservedWidth = (isDesktopInspectorDocked ? DESKTOP_INSPECTOR_WIDTH : 0) + MIN_CANVAS_WIDTH;
+    const activeRhnWidth = isDesktopInspectorDocked
+      ? (isRightExpanded ? getExpandedRhnWidth() : Math.min(MAX_RHN_WIDTH, Math.max(MIN_RHN_WIDTH, rhnWidth)))
+      : 0;
+    const reservedWidth = activeRhnWidth + MIN_CANVAS_WIDTH;
     const available = windowWidth - reservedWidth;
     return Math.max(MIN_LHN_WIDTH, Math.min(MAX_LHN_WIDTH, available));
-  }, [isRightOpen, rightPane]);
+  }, [isRightOpen, rightPane, isRightExpanded, getExpandedRhnWidth, rhnWidth]);
 
   useEffect(() => {
     try {
-      const saved = localStorage.getItem(STORAGE_KEY_LHN_WIDTH);
-      if (saved) {
-        const parsed = parseInt(saved, 10);
+      const savedLhn = localStorage.getItem(STORAGE_KEY_LHN_WIDTH);
+      if (savedLhn) {
+        const parsed = parseInt(savedLhn, 10);
         const maxAllowed = getMaxLhnWidth();
         if (!isNaN(parsed) && parsed >= MIN_LHN_WIDTH) {
           setLhnWidth(Math.min(maxAllowed, parsed));
         }
       }
+      const savedRhn = localStorage.getItem(STORAGE_KEY_RHN_WIDTH);
+      if (savedRhn) {
+        const parsedRhn = parseInt(savedRhn, 10);
+        const maxAllowedRhn = getMaxRhnWidth(false);
+        if (!isNaN(parsedRhn) && parsedRhn >= MIN_RHN_WIDTH) {
+          const clampedRhn = Math.min(maxAllowedRhn, parsedRhn);
+          setRhnWidth(clampedRhn);
+          preExpandRhnWidthRef.current = clampedRhn < EXPANDED_RHN_THRESHOLD ? clampedRhn : DEFAULT_RHN_WIDTH;
+        }
+      }
     } catch {}
-  }, [getMaxLhnWidth]);
+  }, [getMaxLhnWidth, getMaxRhnWidth]);
 
-  // Re-clamp effective width when window or inspector state changes
+  // Re-clamp effective widths when window or inspector state changes
   useEffect(() => {
     const handleResize = () => {
-      const maxAllowed = getMaxLhnWidth();
-      setLhnWidth((prev) => (prev > maxAllowed ? maxAllowed : prev));
+      const maxAllowedLhn = getMaxLhnWidth();
+      setLhnWidth((prev) => (prev > maxAllowedLhn ? maxAllowedLhn : prev));
+      const maxAllowedRhn = getMaxRhnWidth(false);
+      setRhnWidth((prev) => (prev > maxAllowedRhn ? maxAllowedRhn : prev));
     };
     handleResize();
     window.addEventListener('resize', handleResize);
     return () => window.removeEventListener('resize', handleResize);
-  }, [getMaxLhnWidth]);
+  }, [getMaxLhnWidth, getMaxRhnWidth]);
 
   useEffect(() => {
     if (!isDraggingLhn) return;
@@ -130,9 +219,94 @@ export function WorkspaceShell({
     };
   }, [isDraggingLhn, getMaxLhnWidth]);
 
+  useEffect(() => {
+    if (!isDraggingRhn) return;
+
+    const computeDraggedRhnWidth = (clientX: number) => {
+      const start = rhnDragStartRef.current;
+      const rawWidth = start
+        ? start.startWidth + (start.startX - clientX)
+        : (typeof window !== 'undefined' ? window.innerWidth - clientX : DEFAULT_RHN_WIDTH);
+      const maxAllowed = getMaxRhnWidth(rawWidth >= EXPANDED_RHN_THRESHOLD);
+      return Math.min(maxAllowed, Math.max(MIN_RHN_WIDTH, Math.round(rawWidth)));
+    };
+
+    const handlePointerMove = (e: MouseEvent | PointerEvent) => {
+      const clientX =
+        typeof e.clientX === 'number' && !isNaN(e.clientX)
+          ? e.clientX
+          : (e as any).touches?.[0]?.clientX;
+      if (typeof clientX !== 'number' || isNaN(clientX)) return;
+
+      const clamped = computeDraggedRhnWidth(clientX);
+      setRhnWidth(clamped);
+      if (externalIsRightExpanded === undefined) {
+        if (clamped < EXPANDED_RHN_THRESHOLD && internalIsRightExpanded) {
+          setInternalIsRightExpanded(false);
+        }
+      }
+    };
+
+    const handlePointerUp = (e: MouseEvent | PointerEvent) => {
+      const clientX =
+        typeof e.clientX === 'number' && !isNaN(e.clientX)
+          ? e.clientX
+          : (e as any).touches?.[0]?.clientX;
+      if (typeof clientX === 'number' && !isNaN(clientX)) {
+        const finalWidth = computeDraggedRhnWidth(clientX);
+        setRhnWidth(finalWidth);
+        if (finalWidth < EXPANDED_RHN_THRESHOLD) {
+          preExpandRhnWidthRef.current = finalWidth;
+        }
+        try {
+          localStorage.setItem(STORAGE_KEY_RHN_WIDTH, String(finalWidth));
+        } catch {}
+      }
+      isDraggingRhnRef.current = false;
+      rhnDragStartRef.current = null;
+      setIsDraggingRhn(false);
+    };
+
+    document.body.classList.add('select-none');
+    document.body.style.cursor = 'col-resize';
+
+    window.addEventListener('mousemove', handlePointerMove);
+    window.addEventListener('mouseup', handlePointerUp);
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('pointercancel', handlePointerUp);
+
+    return () => {
+      document.body.classList.remove('select-none');
+      document.body.style.cursor = '';
+      window.removeEventListener('mousemove', handlePointerMove);
+      window.removeEventListener('mouseup', handlePointerUp);
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('pointercancel', handlePointerUp);
+    };
+  }, [isDraggingRhn, getMaxRhnWidth, externalIsRightExpanded, internalIsRightExpanded]);
+
   const startDragging = (e: React.MouseEvent | React.PointerEvent) => {
     e.preventDefault();
     setIsDraggingLhn(true);
+  };
+
+  const startDraggingRhn = (e: React.MouseEvent | React.PointerEvent) => {
+    e.preventDefault();
+    if (isDraggingRhnRef.current) return;
+    const clientX =
+      typeof e.clientX === 'number' && !isNaN(e.clientX)
+        ? e.clientX
+        : (e as any).touches?.[0]?.clientX ?? 0;
+    const startWidth = effectiveRhnWidth;
+    if (isRightExpanded && externalIsRightExpanded === undefined) {
+      setRhnWidth(startWidth);
+      setInternalIsRightExpanded(false);
+    }
+    isDraggingRhnRef.current = true;
+    rhnDragStartRef.current = { startX: clientX, startWidth };
+    setIsDraggingRhn(true);
   };
 
   const handleSplitterKeyDown = (e: React.KeyboardEvent) => {
@@ -154,19 +328,111 @@ export function WorkspaceShell({
     }
   };
 
-  const isLeftCollapsed =
-    externalIsLeftCollapsed !== undefined
-      ? externalIsLeftCollapsed
-      : internalIsLeftCollapsed;
+  const handleRhnSplitterKeyDown = (e: React.KeyboardEvent) => {
+    const maxAllowed = getMaxRhnWidth(true);
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      const newWidth = Math.min(maxAllowed, effectiveRhnWidth + 10);
+      if (isRightExpanded && externalIsRightExpanded === undefined) {
+        setInternalIsRightExpanded(false);
+      }
+      setRhnWidth(newWidth);
+      if (newWidth < EXPANDED_RHN_THRESHOLD) {
+        preExpandRhnWidthRef.current = newWidth;
+      }
+      try {
+        localStorage.setItem(STORAGE_KEY_RHN_WIDTH, String(newWidth));
+      } catch {}
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      const newWidth = Math.max(MIN_RHN_WIDTH, effectiveRhnWidth - 10);
+      if (isRightExpanded && externalIsRightExpanded === undefined) {
+        setInternalIsRightExpanded(false);
+      }
+      setRhnWidth(newWidth);
+      if (newWidth < EXPANDED_RHN_THRESHOLD) {
+        preExpandRhnWidthRef.current = newWidth;
+      }
+      try {
+        localStorage.setItem(STORAGE_KEY_RHN_WIDTH, String(newWidth));
+      } catch {}
+    }
+  };
 
-  const isMobileLeftOpen =
-    externalIsMobileLeftOpen !== undefined
-      ? externalIsMobileLeftOpen
-      : internalIsMobileLeftOpen;
+  const handleResetRhnWidth = useCallback(() => {
+    if (externalIsRightExpanded === undefined) {
+      setInternalIsRightExpanded(false);
+    }
+    setRhnWidth(DEFAULT_RHN_WIDTH);
+    preExpandRhnWidthRef.current = DEFAULT_RHN_WIDTH;
+    try {
+      localStorage.setItem(STORAGE_KEY_RHN_WIDTH, String(DEFAULT_RHN_WIDTH));
+    } catch {}
+  }, [externalIsRightExpanded]);
+
+  const setRightExpandedState = useCallback(
+    (nextExpanded: boolean) => {
+      if (externalIsRightExpanded !== undefined) {
+        if (nextExpanded !== externalIsRightExpanded) {
+          externalOnToggleRightExpand?.();
+        }
+        return;
+      }
+
+      if (nextExpanded) {
+        if (rhnWidth < EXPANDED_RHN_THRESHOLD) {
+          preExpandRhnWidthRef.current = rhnWidth;
+        }
+        setInternalIsRightExpanded(true);
+      } else {
+        setInternalIsRightExpanded(false);
+        const restored =
+          preExpandRhnWidthRef.current >= MIN_RHN_WIDTH &&
+          preExpandRhnWidthRef.current < EXPANDED_RHN_THRESHOLD
+            ? preExpandRhnWidthRef.current
+            : DEFAULT_RHN_WIDTH;
+        setRhnWidth(restored);
+        try {
+          localStorage.setItem(STORAGE_KEY_RHN_WIDTH, String(restored));
+        } catch {}
+      }
+    },
+    [externalIsRightExpanded, externalOnToggleRightExpand, rhnWidth]
+  );
+
+  const toggleRightExpand = useCallback(() => {
+    if (externalIsRightExpanded !== undefined) {
+      externalOnToggleRightExpand?.();
+      return;
+    }
+    if (isEffectiveRightExpanded) {
+      setRightExpandedState(false);
+    } else {
+      setRightExpandedState(true);
+    }
+  }, [externalIsRightExpanded, externalOnToggleRightExpand, isEffectiveRightExpanded, setRightExpandedState]);
+
+  const updateRightWidth = useCallback(
+    (width: number) => {
+      const maxAllowed = getMaxRhnWidth(width >= EXPANDED_RHN_THRESHOLD);
+      const clamped = Math.min(maxAllowed, Math.max(MIN_RHN_WIDTH, Math.round(width)));
+      if (externalIsRightExpanded === undefined) {
+        setInternalIsRightExpanded(false);
+      }
+      setRhnWidth(clamped);
+      if (clamped < EXPANDED_RHN_THRESHOLD) {
+        preExpandRhnWidthRef.current = clamped;
+      }
+      try {
+        localStorage.setItem(STORAGE_KEY_RHN_WIDTH, String(clamped));
+      } catch {}
+    },
+    [getMaxRhnWidth, externalIsRightExpanded]
+  );
 
   // Intelligent Drawer Arbitration (TASK-TRK-3PANE-CONTAINER-RESPONSIVENESS)
-  // When user opens docked RHN inspector on screens 1024px-1440px, auto-collapse LHN to icon rail.
-  // On screens < 1024px, the inspector is an overlay, so LHN docking does not compete with canvas.
+  // When user opens docked RHN inspector on screens 1024px-1440px (or expands RHN when space requires it),
+  // auto-collapse LHN to icon rail. On screens < 1024px, the inspector is an overlay, so LHN docking does not compete with canvas.
   // When RHN inspector closes, restore previous user preference unless overridden.
   const userLeftCollapsedPrefRef = React.useRef<boolean>(false);
   const wasAutoCollapsedRef = React.useRef<boolean>(false);
@@ -175,11 +441,18 @@ export function WorkspaceShell({
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const isNarrowDockedViewport = window.innerWidth >= 1024 && window.innerWidth < 1440;
+    const isDockedViewport = window.innerWidth >= 1024;
+    const needsCollapseForExpanded =
+      isDockedViewport &&
+      isRightOpen &&
+      Boolean(rightPane) &&
+      isEffectiveRightExpanded &&
+      window.innerWidth - lhnWidth - MIN_EXPANDED_CANVAS_WIDTH < EXPANDED_RHN_THRESHOLD;
     const wasJustOpened = isRightOpen && !prevIsRightOpenRef.current;
     const wasJustClosed = !isRightOpen && prevIsRightOpenRef.current;
     prevIsRightOpenRef.current = isRightOpen;
 
-    if (wasJustOpened && Boolean(rightPane) && isNarrowDockedViewport) {
+    if (((wasJustOpened && Boolean(rightPane) && isNarrowDockedViewport) || needsCollapseForExpanded)) {
       if (!isLeftCollapsed) {
         userLeftCollapsedPrefRef.current = false;
         wasAutoCollapsedRef.current = true;
@@ -199,7 +472,7 @@ export function WorkspaceShell({
         }
       }
     }
-  }, [isRightOpen, Boolean(rightPane), isLeftCollapsed, externalOnToggleLeftCollapse]);
+  }, [isRightOpen, Boolean(rightPane), isLeftCollapsed, externalOnToggleLeftCollapse, isEffectiveRightExpanded, lhnWidth]);
 
   const handleToggleLeft = () => {
     wasAutoCollapsedRef.current = false;
@@ -230,11 +503,22 @@ export function WorkspaceShell({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isMobileLeftOpen, externalOnToggleMobileLeft]);
 
+  const rhnContextValue: WorkspaceShellRhnContextValue = {
+    rightWidth: effectiveRhnWidth,
+    isRightExpanded,
+    isEffectiveRightExpanded,
+    toggleRightExpand,
+    setRightExpanded: setRightExpandedState,
+    setRightWidth: updateRightWidth,
+    resetRightWidth: handleResetRhnWidth,
+  };
+
   return (
-    <div
-      data-testid="workspace-shell"
-      className={`h-[100dvh] w-full flex flex-col overflow-hidden bg-[#090d16] text-slate-100 ${className}`}
-    >
+    <WorkspaceShellRhnContext.Provider value={rhnContextValue}>
+      <div
+        data-testid="workspace-shell"
+        className={`h-[100dvh] w-full flex flex-col overflow-hidden bg-[#090d16] text-slate-100 ${className}`}
+      >
       {/* ── Top Header Bar (Fixed, shrink-0) ── */}
       {header && !isKioskMode && (
         <div data-testid="workspace-header" className="shrink-0 w-full z-30">
@@ -325,8 +609,46 @@ export function WorkspaceShell({
             {/* Desktop wide-screen docked pane (>= 1024px / lg) - non-blocking inline pinned pane */}
             <aside
               data-testid="workspace-rhn-docked"
-              className="hidden lg:flex w-96 shrink-0 border-l border-slate-800 bg-slate-900/90 backdrop-blur-md flex-col overflow-hidden relative z-20"
+              data-expanded={isEffectiveRightExpanded ? 'true' : 'false'}
+              style={{ width: effectiveRhnWidth }}
+              className={`hidden lg:flex w-96 shrink-0 border-l border-slate-800 bg-slate-900/90 backdrop-blur-md flex-col overflow-hidden relative z-20 ${
+                isDraggingRhn ? 'transition-none select-none' : 'transition-[width] duration-200 ease-in-out'
+              }`}
             >
+              {/* Interactive Resizable Splitter Handle (Left Edge) */}
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-valuenow={effectiveRhnWidth}
+                aria-valuemin={MIN_RHN_WIDTH}
+                aria-valuemax={getMaxRhnWidth(true)}
+                aria-label="Resize Inspector Pane"
+                tabIndex={0}
+                data-testid="workspace-rhn-splitter"
+                onPointerDown={startDraggingRhn}
+                onMouseDown={startDraggingRhn}
+                onKeyDown={handleRhnSplitterKeyDown}
+                onDoubleClick={handleResetRhnWidth}
+                className={`absolute top-0 left-0 w-1.5 h-full cursor-col-resize z-30 transition-colors group touch-none flex items-center justify-center ${
+                  isDraggingRhn ? 'bg-emerald-500/80' : 'hover:bg-emerald-500/40'
+                }`}
+                title="Drag to resize inspector width (double-click to reset)"
+              >
+                <div
+                  className={`w-0.5 h-full mx-auto transition-colors ${
+                    isDraggingRhn ? 'bg-emerald-400' : 'group-hover:bg-emerald-400/80'
+                  }`}
+                />
+                <div
+                  aria-hidden="true"
+                  className={`absolute top-1/2 -translate-y-1/2 w-1 h-8 rounded-full transition-colors pointer-events-none ${
+                    isDraggingRhn
+                      ? 'bg-emerald-300'
+                      : 'bg-slate-600/60 group-hover:bg-emerald-300/90'
+                  }`}
+                />
+              </div>
+
               <div className="flex-1 min-h-0 min-w-0 overflow-y-auto custom-scrollbar flex flex-col">
                 {rightPane}
               </div>
@@ -335,7 +657,10 @@ export function WorkspaceShell({
             {/* Mobile / Tablet slide-over overlay (< 1024px / lg) with isolated pointer events */}
             <div
               data-testid="workspace-rhn-overlay"
-              className="lg:hidden fixed inset-y-0 right-0 z-40 w-full sm:w-[420px] max-w-full bg-slate-900/95 border-l border-slate-800 shadow-2xl backdrop-blur-md flex flex-col overflow-hidden top-14 pointer-events-auto"
+              data-expanded={isEffectiveRightExpanded ? 'true' : 'false'}
+              className={`lg:hidden fixed inset-y-0 right-0 z-40 ${
+                isEffectiveRightExpanded ? 'w-full sm:w-[min(92vw,840px)]' : 'w-full sm:w-[420px]'
+              } max-w-full bg-slate-900/95 border-l border-slate-800 shadow-2xl backdrop-blur-md flex flex-col overflow-hidden top-14 pointer-events-auto transition-[width] duration-200 ease-in-out`}
             >
               <div className="flex-1 min-h-0 min-w-0 overflow-y-auto custom-scrollbar flex flex-col">
                 {rightPane}
@@ -398,5 +723,6 @@ export function WorkspaceShell({
         )}
       </div>
     </div>
+    </WorkspaceShellRhnContext.Provider>
   );
 }
