@@ -185,16 +185,26 @@ export async function GET(req: NextRequest) {
     });
 
     // Custom period label decoration (using UTC getters to avoid negative-offset day/month shifts)
-    if (periodParam === 'quarter') {
-      const dStart = new Date(startDate!);
+    if (periodParam === 'quarter' && startDate) {
+      const dStart = new Date(startDate);
       const q = Math.floor(dStart.getUTCMonth() / 3) + 1;
       payload.dateRange.periodLabel = `Q${q} ${dStart.getUTCFullYear()} Statement`;
-    } else if (periodParam === 'year') {
-      const dStart = new Date(startDate!);
+    } else if (periodParam === 'year' && startDate) {
+      const dStart = new Date(startDate);
       payload.dateRange.periodLabel = `${dStart.getUTCFullYear()} Annual Statement`;
-    } else if (periodParam === 'week' && startDate && endDate) {
+    } else if ((periodParam === 'month' || periodParam === 'monthly') && startDate) {
+      const dStart = new Date(startDate);
+      const monthLabel = new Intl.DateTimeFormat('en-US', {
+        month: 'short',
+        year: 'numeric',
+        timeZone: 'UTC',
+      }).format(dStart);
+      payload.dateRange.periodLabel = `${monthLabel} Statement`;
+    } else if ((periodParam === 'week' || periodParam === 'weekly') && startDate && endDate) {
       payload.dateRange.periodLabel = `Weekly Statement (${startDate.slice(0, 10)} to ${endDate.slice(0, 10)})`;
-    } else if (periodParam === 'custom' && startDate && endDate) {
+    } else if (periodParam === 'all-time') {
+      payload.dateRange.periodLabel = 'All-Time Statement';
+    } else if (startDate && endDate) {
       payload.dateRange.periodLabel = `Custom Statement (${startDate.slice(0, 10)} to ${endDate.slice(0, 10)})`;
     }
 

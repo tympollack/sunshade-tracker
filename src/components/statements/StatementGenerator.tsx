@@ -128,6 +128,12 @@ export function StatementGenerator({
   const statementReqIdRef = useRef(0);
   const calibrationReqIdRef = useRef(0);
   const simulatedRatioRef = useRef(simulatedRatio);
+  const timeframeRef = useRef<StatementTimeframe>(timeframe);
+  const dateRangeRef = useRef<{ start: string; end: string }>({
+    start: customStartDate,
+    end: customEndDate,
+  });
+  const hasUserNavigatedRef = useRef(false);
   const isInitialMountDoneRef = useRef(false);
   const prevTenantSlugRef = useRef(tenantSlug);
   useEffect(() => {
@@ -154,6 +160,17 @@ export function StatementGenerator({
     }
     return { start: '', end: '' };
   }, []);
+
+  const applyTimeframeAndDates = useCallback(
+    (tf: StatementTimeframe, start: string, end: string) => {
+      timeframeRef.current = tf;
+      dateRangeRef.current = { start, end };
+      setTimeframe(tf);
+      setCustomStartDate(start);
+      setCustomEndDate(end);
+    },
+    []
+  );
 
   // Synchronize URL query params shallowly without full unmount
   const updateUrl = useCallback((tf: StatementTimeframe, start: string, end: string) => {
@@ -250,26 +267,44 @@ export function StatementGenerator({
     [tenantSlug, onDataChange, fetchCalibration]
   );
 
-  // Initialize from URL search parameters once config is ready, or fetch configured preset if no initialData
+  // Initialize from URL search parameters once config is ready, or sync to configured default preset
   useEffect(() => {
     if (typeof window === 'undefined') return;
     if (!isConfigReady) return;
-    if (isInitialMountDoneRef.current && prevTenantSlugRef.current === tenantSlug) {
-      return;
+
+    if (prevTenantSlugRef.current !== tenantSlug) {
+      isInitialMountDoneRef.current = false;
+      hasUserNavigatedRef.current = false;
+      prevTenantSlugRef.current = tenantSlug;
     }
-    isInitialMountDoneRef.current = true;
-    prevTenantSlugRef.current = tenantSlug;
 
     const params = new URLSearchParams(window.location.search);
     const tfParam = params.get('timeframe') as StatementTimeframe | null;
     const startParam = params.get('start');
     const endParam = params.get('end');
+    const hasValidUrlTimeframe = Boolean(
+      tfParam && ['week', 'month', 'quarter', 'year', 'custom'].includes(tfParam)
+    );
 
-    if (tfParam && ['week', 'month', 'quarter', 'year', 'custom'].includes(tfParam)) {
-      setTimeframe(tfParam);
+    if (isInitialMountDoneRef.current) {
+      if (
+        !hasUserNavigatedRef.current &&
+        !hasValidUrlTimeframe &&
+        timeframeRef.current !== configuredDefaultTimeframe
+      ) {
+        const { start, end } = getPresetDates(configuredDefaultTimeframe);
+        applyTimeframeAndDates(configuredDefaultTimeframe, start, end);
+        fetchStatement(configuredDefaultTimeframe, start, end);
+      }
+      return;
+    }
+
+    isInitialMountDoneRef.current = true;
+    prevTenantSlugRef.current = tenantSlug;
+
+    if (hasValidUrlTimeframe && tfParam) {
       if (startParam && endParam) {
-        setCustomStartDate(startParam);
-        setCustomEndDate(endParam);
+        applyTimeframeAndDates(tfParam, startParam, endParam);
         if (!initialData) {
           fetchStatement(tfParam, startParam, endParam);
         } else {
@@ -279,8 +314,7 @@ export function StatementGenerator({
       }
       if (tfParam !== 'custom') {
         const { start, end } = getPresetDates(tfParam);
-        setCustomStartDate(start);
-        setCustomEndDate(end);
+        applyTimeframeAndDates(tfParam, start, end);
         if (!initialData) {
           fetchStatement(tfParam, start, end);
         } else {
@@ -288,16 +322,20 @@ export function StatementGenerator({
         }
         return;
       }
+      applyTimeframeAndDates('custom', dateRangeRef.current.start, dateRangeRef.current.end);
+      if (!initialData) {
+        fetchStatement('custom', dateRangeRef.current.start, dateRangeRef.current.end);
+      } else {
+        fetchCalibration(dateRangeRef.current.start, dateRangeRef.current.end);
+      }
+      return;
     }
 
+    const { start, end } = getPresetDates(configuredDefaultTimeframe);
+    applyTimeframeAndDates(configuredDefaultTimeframe, start, end);
     if (!initialData) {
-      const { start, end } = getPresetDates(configuredDefaultTimeframe);
-      setTimeframe(configuredDefaultTimeframe);
-      setCustomStartDate(start);
-      setCustomEndDate(end);
       fetchStatement(configuredDefaultTimeframe, start, end);
     } else {
-      const { start, end } = getPresetDates(configuredDefaultTimeframe);
       fetchCalibration(start, end);
     }
   }, [
@@ -306,11 +344,12 @@ export function StatementGenerator({
     fetchStatement,
     fetchCalibration,
     getPresetDates,
+    applyTimeframeAndDates,
     initialData,
     configuredDefaultTimeframe,
   ]);
 
-  // Listen to popstate for browser navigation (forward/back)
+  // Listen to popstate for browser navigation (forward/back) and keep active pill + range synced
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const handlePopState = () => {
@@ -319,46 +358,74 @@ export function StatementGenerator({
       const startParam = params.get('start');
       const endParam = params.get('end');
 
+      let targetTf: StatementTimeframe;
+      let targetStart: string;
+      let targetEnd: string;
+
       if (tfParam && ['week', 'month', 'quarter', 'year', 'custom'].includes(tfParam)) {
-        setTimeframe(tfParam);
+        targetTf = tfParam;
         if (startParam && endParam) {
-          setCustomStartDate(startParam);
-          setCustomEndDate(endParam);
-          fetchStatement(tfParam, startParam, endParam);
+          targetStart = startParam;
+          targetEnd = endParam;
+        } else if (tfParam !== 'custom') {
+          const preset = getPresetDates(tfParam);
+          targetStart = preset.start;
+          targetEnd = preset.end;
+        } else {
+          targetStart = dateRangeRef.current.start;
+          targetEnd = dateRangeRef.current.end;
         }
+      } else {
+        targetTf = configuredDefaultTimeframe;
+        const preset = getPresetDates(configuredDefaultTimeframe);
+        targetStart = preset.start;
+        targetEnd = preset.end;
+      }
+
+      if (
+        targetTf !== timeframeRef.current ||
+        targetStart !== dateRangeRef.current.start ||
+        targetEnd !== dateRangeRef.current.end
+      ) {
+        applyTimeframeAndDates(targetTf, targetStart, targetEnd);
+        fetchStatement(targetTf, targetStart, targetEnd);
       }
     };
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
-  }, [fetchStatement]);
+  }, [fetchStatement, getPresetDates, applyTimeframeAndDates, configuredDefaultTimeframe]);
 
   const handleTimeframeChange = (tf: StatementTimeframe) => {
-    setTimeframe(tf);
+    hasUserNavigatedRef.current = true;
     if (tf !== 'custom') {
       const { start, end } = getPresetDates(tf);
-      setCustomStartDate(start);
-      setCustomEndDate(end);
+      applyTimeframeAndDates(tf, start, end);
       updateUrl(tf, start, end);
       fetchStatement(tf, start, end);
     } else {
-      updateUrl('custom', customStartDate, customEndDate);
-      fetchStatement('custom', customStartDate, customEndDate);
+      const { start, end } = dateRangeRef.current;
+      applyTimeframeAndDates('custom', start, end);
+      updateUrl('custom', start, end);
+      fetchStatement('custom', start, end);
     }
   };
 
   const handleRangeChange = (start: string, end: string) => {
-    setCustomStartDate(start);
-    setCustomEndDate(end);
-    fetchStatement(timeframe, start, end);
-    updateUrl(timeframe, start, end);
+    hasUserNavigatedRef.current = true;
+    const activeTf = timeframeRef.current;
+    applyTimeframeAndDates(activeTf, start, end);
+    fetchStatement(activeTf, start, end);
+    updateUrl(activeTf, start, end);
   };
 
   const handleCustomDateSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    hasUserNavigatedRef.current = true;
     if (customStartDate > customEndDate) {
       setDateValidationError('Start date cannot be after end date.');
       return;
     }
+    applyTimeframeAndDates('custom', customStartDate, customEndDate);
     fetchStatement('custom', customStartDate, customEndDate);
     updateUrl('custom', customStartDate, customEndDate);
   };

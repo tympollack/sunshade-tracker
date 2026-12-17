@@ -8,6 +8,14 @@ vi.mock('@/lib/auth-guard', () => ({
   authenticate: vi.fn(),
 }));
 
+vi.mock('@/lib/services/valueLedgerServer', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/services/valueLedgerServer')>();
+  return {
+    ...actual,
+    getTenantEfficiencyMetrics: vi.fn(actual.getTenantEfficiencyMetrics),
+  };
+});
+
 const mockPayload: EfficiencyMetricsPayload = {
   tenant: {
     slug: 'acme-corp',
@@ -247,5 +255,60 @@ describe('GET /api/v1/statements date validation', () => {
     expect(res.status).toBe(400);
     const body = await res.json();
     expect(body.error).toContain('Invalid date');
+  });
+
+  it('decorates timeframe-aware UTC periodLabel across month, quarter, year, week, and all-time', async () => {
+    const { authenticate } = await import('@/lib/auth-guard');
+    const { getTenantEfficiencyMetrics } = await import('@/lib/services/valueLedgerServer');
+    const { GET } = await import('@/app/api/v1/statements/route');
+    const { NextRequest } = await import('next/server');
+
+    (authenticate as any).mockResolvedValue({
+      context: {
+        tenant: { id: 't-1', slug: 'acme-corp', name: 'Acme Corp' },
+        user: { id: 'u-1' },
+        role: 'owner',
+      },
+    });
+
+    (getTenantEfficiencyMetrics as any).mockImplementation(async (_slug: string, opts: any) => ({
+      ...mockPayload,
+      dateRange: {
+        periodLabel: 'Placeholder',
+        startDate: opts?.startDate || '2026-01-01T00:00:00.000Z',
+        endDate: opts?.endDate || '2026-01-31T23:59:59.999Z',
+      },
+    }));
+
+    const monthReq = new NextRequest(
+      'http://localhost:3000/api/v1/statements?tenant_slug=acme-corp&period=month&start_date=2026-11-01T00:00:00.000Z&end_date=2026-11-30T23:59:59.999Z'
+    );
+    const monthJson = await (await GET(monthReq)).json();
+    expect(monthJson.dateRange.periodLabel).toBe('Nov 2026 Statement');
+
+    const q4Req = new NextRequest(
+      'http://localhost:3000/api/v1/statements?tenant_slug=acme-corp&period=quarter&start_date=2026-10-01&end_date=2026-12-31'
+    );
+    const q4Json = await (await GET(q4Req)).json();
+    expect(q4Json.dateRange.periodLabel).toBe('Q4 2026 Statement');
+    expect(q4Json.dateRange.endDate).toBe('2026-12-31T23:59:59.999Z');
+
+    const yearReq = new NextRequest(
+      'http://localhost:3000/api/v1/statements?tenant_slug=acme-corp&period=year&start_date=2025-01-01T00:00:00.000Z&end_date=2025-12-31T23:59:59.999Z'
+    );
+    const yearJson = await (await GET(yearReq)).json();
+    expect(yearJson.dateRange.periodLabel).toBe('2025 Annual Statement');
+
+    const weekReq = new NextRequest(
+      'http://localhost:3000/api/v1/statements?tenant_slug=acme-corp&period=week&start_date=2026-09-28&end_date=2026-10-04'
+    );
+    const weekJson = await (await GET(weekReq)).json();
+    expect(weekJson.dateRange.periodLabel).toBe('Weekly Statement (2026-09-28 to 2026-10-04)');
+
+    const allTimeReq = new NextRequest(
+      'http://localhost:3000/api/v1/statements?tenant_slug=acme-corp&period=all-time'
+    );
+    const allTimeJson = await (await GET(allTimeReq)).json();
+    expect(allTimeJson.dateRange.periodLabel).toBe('All-Time Statement');
   });
 });

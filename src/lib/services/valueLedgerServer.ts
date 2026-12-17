@@ -401,7 +401,7 @@ export async function getTenantEfficiencyMetrics(
       ? Number((qualifyingProjectsCount * periodMultiplier).toFixed(2))
       : totalQualifyingProjectMonths;
 
-  return computeEfficiencyMetrics({
+  const metricsPayload = computeEfficiencyMetrics({
     tenantSlug: tenant.slug,
     tenantName: tenant.name,
     tier: tenant.tier,
@@ -414,4 +414,13 @@ export async function getTenantEfficiencyMetrics(
     periodMultiplier,
     projectMonths: effectiveProjectMonths,
   });
+
+  if (isAllTime) {
+    metricsPayload.dateRange.periodLabel =
+      !normalizedStartOpt && !normalizedEndOpt
+        ? 'All-Time Statement'
+        : `All-Time Statement (${startDate.slice(0, 10)} to ${endDate.slice(0, 10)})`;
+  }
+
+  return metricsPayload;
 }

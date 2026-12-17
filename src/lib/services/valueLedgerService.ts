@@ -437,6 +437,12 @@ export function computeEfficiencyMetrics(
   const now = new Date();
   const start = opts.startDate || new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
   const end = opts.endDate || now.toISOString();
+  const labelAnchor = new Date(start);
+  const formattedPeriodMonth = new Intl.DateTimeFormat('en-US', {
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'UTC',
+  }).format(!isNaN(labelAnchor.getTime()) ? labelAnchor : now);
 
   return {
     tenant: {
@@ -445,11 +451,7 @@ export function computeEfficiencyMetrics(
       tier: opts.tier || 'Self-Administered',
     },
     dateRange: {
-      periodLabel: `${new Intl.DateTimeFormat('en-US', {
-        month: 'short',
-        year: 'numeric',
-        timeZone: 'UTC',
-      }).format(now)} Statement`,
+      periodLabel: `${formattedPeriodMonth} Statement`,
       startDate: start,
       endDate: end,
     },

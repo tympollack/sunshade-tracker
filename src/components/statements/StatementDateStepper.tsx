@@ -41,10 +41,6 @@ export function StatementDateStepper({
 
   const handleTimeframeClick = (tf: StatementTimeframe) => {
     onTimeframeChange(tf);
-    if (tf !== 'custom') {
-      const range = getPeriodRange(tf);
-      onRangeChange(range.startDate, range.endDate, range.label);
-    }
   };
 
   const handleStep = (direction: 'prev' | 'next') => {
@@ -58,9 +54,8 @@ export function StatementDateStepper({
     onRangeChange(currentRange.startDate, currentRange.endDate, currentRange.label);
   };
 
-  // Compute display label if not provided
+  // Compute stepper label directly from active timeframe + startDate so switching timeframes never flashes a stale title
   const displayLabel = React.useMemo(() => {
-    if (periodLabel) return periodLabel;
     if (timeframe === 'week') {
       return getWeekRange(startDate, 0).label;
     }
@@ -73,6 +68,7 @@ export function StatementDateStepper({
     if (timeframe === 'year') {
       return getYearRange(startDate, 0).label;
     }
+    if (periodLabel) return periodLabel;
     return `${startDate} \u2013 ${endDate}`;
   }, [periodLabel, timeframe, startDate, endDate]);
 
@@ -93,6 +89,7 @@ export function StatementDateStepper({
               key={tf}
               type="button"
               data-testid={`timeframe-btn-${tf}`}
+              aria-pressed={isActive}
               onClick={() => handleTimeframeClick(tf)}
               className={`px-3 py-1.5 rounded-lg text-xs font-semibold capitalize transition-all cursor-pointer ${
                 isActive
