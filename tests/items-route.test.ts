@@ -1384,4 +1384,164 @@ describe('Work Items REST Endpoint (/api/v1/items)', () => {
     expect(attemptedUpdates[1].metadata.sprint_id).toBe('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11');
     expect(json.item.metadata.sprint).toBe('Sprint New (Planned)');
   });
+
+  it('loads all sibling projects records for shared historical sprint (e.g. Sprint 2026-Q3) by UUID or name in portfolio mode', async () => {
+    const oldDate = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString();
+    const q3ProjAUuid = '11111111-1111-4111-8111-111111111111';
+    const q3ProjBUuid = '22222222-2222-4222-8222-222222222222';
+    const q3ProjCUuid = '33333333-3333-4333-8333-333333333333';
+
+    const items = [
+      {
+        id: 'task-q3-proj-a',
+        project_id: 'proj-a',
+        sprint_id: q3ProjAUuid, // top-level sprint_id only
+        status: 'complete',
+        updated_at: oldDate,
+        deleted_at: null,
+        metadata: {},
+      },
+      {
+        id: 'task-q3-proj-b',
+        project_id: 'proj-b',
+        status: 'complete',
+        updated_at: oldDate,
+        deleted_at: null,
+        metadata: { sprint_id: q3ProjBUuid },
+      },
+      {
+        id: 'task-q3-proj-c',
+        project_id: 'proj-c',
+        status: 'complete',
+        updated_at: oldDate,
+        deleted_at: null,
+        metadata: { sprint_id: q3ProjCUuid },
+      },
+      {
+        id: 'task-q2-other',
+        project_id: 'proj-a',
+        status: 'complete',
+        updated_at: oldDate,
+        deleted_at: null,
+        metadata: { sprint: 'Sprint 2026-Q2' },
+      },
+    ];
+
+    const sprintProjects = [
+      { id: 'proj-a', settings: { statuses: [{ id: 'complete', is_completed: true }] } },
+      { id: 'proj-b', settings: { statuses: [{ id: 'complete', is_completed: true }] } },
+      {
+        id: 'proj-c',
+        settings: {
+          statuses: [{ id: 'complete', is_completed: true }],
+          sprint_settings: {
+            sprints: [{ id: q3ProjCUuid, name: 'Sprint 2026-Q3', status: 'completed' }],
+          },
+        },
+      },
+    ];
+
+    const fromMock = vi.mocked(supabaseAdmin.from);
+    fromMock.mockImplementation((table: string) => {
+      if (table === 'tenants') {
+        return {
+          select: vi.fn(() => ({
+            eq: vi.fn(() => ({
+              single: vi.fn().mockResolvedValue({ data: mockTenant, error: null }),
+            })),
+          })),
+        } as any;
+      }
+      if (table === 'projects') {
+        return {
+          select: vi.fn(() => ({
+            eq: vi.fn(() => ({
+              is: vi.fn().mockResolvedValue({ data: sprintProjects, error: null }),
+              order: vi.fn().mockResolvedValue({ data: sprintProjects, error: null }),
+              limit: vi.fn().mockReturnValue({
+                maybeSingle: vi.fn().mockResolvedValue({ data: { updated_at: oldDate } }),
+              }),
+            })),
+          })),
+        } as any;
+      }
+      if (table === 'sprints') {
+        const allDbSprints = [
+          { id: q3ProjAUuid, name: 'Sprint 2026-Q3' },
+          { id: q3ProjBUuid, name: 'Sprint 2026-Q3' },
+        ];
+        return {
+          select: vi.fn(() => ({
+            eq: vi.fn(() => ({
+              or: vi.fn().mockImplementation((expr: string) => {
+                // Must NEVER generate id.eq."Sprint 2026-Q3" on non-UUID queries
+                expect(expr).not.toContain('id.eq."Sprint 2026-Q3"');
+                return Promise.resolve({
+                  data: allDbSprints.filter((s) => expr.includes(s.id) || expr.includes(s.name)),
+                  error: null,
+                });
+              }),
+              eq: vi.fn((col: string, val: string) => {
+                if (col === 'name') {
+                  return Promise.resolve({
+                    data: allDbSprints.filter((s) => s.name === val),
+                    error: null,
+                  });
+                }
+                return Promise.resolve({ data: [], error: null });
+              }),
+            })),
+          })),
+        } as any;
+      }
+      if (table === 'work_items') {
+        let isTouchQuery = false;
+        const queryBuilder: any = {
+          select: vi.fn((fields: string) => {
+            if (fields === 'updated_at') isTouchQuery = true;
+            return queryBuilder;
+          }),
+          eq: vi.fn(() => queryBuilder),
+          is: vi.fn(() => queryBuilder),
+          order: vi.fn(() => {
+            if (isTouchQuery) return queryBuilder;
+            return Promise.resolve({ data: items, error: null });
+          }),
+          limit: vi.fn(() => queryBuilder),
+          single: vi.fn().mockResolvedValue({ data: { updated_at: oldDate }, error: null }),
+          maybeSingle: vi.fn().mockResolvedValue({ data: { updated_at: oldDate }, error: null }),
+        };
+        return queryBuilder as any;
+      }
+      return {} as any;
+    });
+
+    // 1. Querying by Project A's sprint UUID still returns items from Project A, B, and C
+    const uuidReq = new NextRequest(
+      `http://localhost:3000/api/v1/items?all_projects=true&sprint_id=${q3ProjAUuid}&include_cold_archive=true`,
+      { headers: { Authorization: 'Bearer tk_live_sunshade_master_key' } }
+    );
+    const uuidRes = await getItemsHandler(uuidReq);
+    expect(uuidRes.status).toBe(200);
+    const uuidJson = await uuidRes.json();
+    expect(uuidJson.items.map((i: any) => i.id)).toEqual([
+      'task-q3-proj-a',
+      'task-q3-proj-b',
+      'task-q3-proj-c',
+    ]);
+
+    // 2. Querying by sprint name ("Sprint 2026-Q3") also returns all 3 without UUID syntax error
+    const nameReq = new NextRequest(
+      `http://localhost:3000/api/v1/items?all_projects=true&sprint_id=${encodeURIComponent('Sprint 2026-Q3')}&include_cold_archive=true`,
+      { headers: { Authorization: 'Bearer tk_live_sunshade_master_key' } }
+    );
+    const nameRes = await getItemsHandler(nameReq);
+    expect(nameRes.status).toBe(200);
+    const nameJson = await nameRes.json();
+    expect(nameJson.items.map((i: any) => i.id)).toEqual([
+      'task-q3-proj-a',
+      'task-q3-proj-b',
+      'task-q3-proj-c',
+    ]);
+  });
 });
