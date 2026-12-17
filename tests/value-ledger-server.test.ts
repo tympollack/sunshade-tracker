@@ -480,4 +480,206 @@ describe('Value Ledger Server Aggregator & API Route', () => {
     expect(annualResult.itemizedYields[0].realizedValue).toBe(750.0);
     expect(annualResult.itemizedYields[0].metric).toBe('2 active projects (3 proj-mo)');
   });
+
+  it('paginates work_items and audit_logs beyond PostgREST 1,000-row cap and chunks audit queries', async () => {
+    const inWindowIso = '2026-10-10T12:00:00.000Z';
+    const priorMonthIso = '2026-08-05T12:00:00.000Z';
+
+    // Generate 1,250 completed items created in August, transitioned to done in October via audit_logs
+    const largeWorkItems = Array.from({ length: 1250 }, (_, idx) => ({
+      id: `item-${idx}`,
+      project_id: 'proj-001',
+      status: 'done',
+      created_at: priorMonthIso,
+      updated_at: inWindowIso,
+      metadata: { commit_sha: `a1b2c3d${String(idx).padStart(4, '0')}` },
+    }));
+
+    const largeAuditLogs = largeWorkItems.map((it) => ({
+      item_id: it.id,
+      changed_fields: { status: { before: 'in_dev', after: 'done' } },
+      created_at: inWindowIso,
+    }));
+
+    const auditInChunkSizes: number[] = [];
+
+    (supabaseAdmin.from as any).mockImplementation((table: string) => {
+      if (table === 'tenants') {
+        return {
+          select: () => ({
+            eq: () => ({
+              is: () => ({
+                maybeSingle: async () => ({ data: mockTenant, error: null }),
+              }),
+            }),
+          }),
+        };
+      }
+      if (table === 'projects') {
+        return {
+          select: () => ({
+            eq: () => ({
+              is: () => ({
+                order: () => ({
+                  range: async (from: number, to: number) => ({
+                    data: [mockProject1].slice(from, to + 1),
+                    error: null,
+                  }),
+                }),
+              }),
+            }),
+          }),
+        };
+      }
+      if (table === 'work_items') {
+        return {
+          select: () => ({
+            eq: () => ({
+              is: () => ({
+                order: () => ({
+                  range: async (from: number, to: number) => ({
+                    data: largeWorkItems.slice(from, to + 1),
+                    error: null,
+                  }),
+                }),
+              }),
+            }),
+          }),
+        };
+      }
+      if (table === 'audit_logs') {
+        return {
+          select: () => ({
+            eq: () => ({
+              in: (_col: string, ids: string[]) => {
+                auditInChunkSizes.push(ids.length);
+                const idSet = new Set(ids);
+                const matching = largeAuditLogs.filter((l) => idSet.has(l.item_id));
+                return {
+                  order: () => ({
+                    range: async (from: number, to: number) => ({
+                      data: matching.slice(from, to + 1),
+                      error: null,
+                    }),
+                  }),
+                };
+              },
+            }),
+          }),
+        };
+      }
+      return { select: () => ({ eq: () => ({ is: () => Promise.resolve({ data: [], error: null }) }) }) };
+    });
+
+    const result = await getTenantEfficiencyMetrics('pym-energy', {
+      period: 'monthly',
+      startDate: '2026-10-01T00:00:00.000Z',
+      endDate: '2026-10-31T23:59:59.999Z',
+    });
+
+    expect(result.kpis.totalItemsCount).toBe(1250);
+    expect(result.kpis.completedItemsCount).toBe(1250);
+    expect(result.kpis.breakdown?.verifiedArtifactCount).toBe(1250);
+    // 1,250 IDs chunked into 200-ID batches (6x200 + 1x50)
+    expect(auditInChunkSizes).toEqual([200, 200, 200, 200, 200, 200, 50]);
+  });
+
+  it('respects dynamic completion statuses (lifecycle_category, is_completed, completed_statuses) and excludes non-terminal final columns', async () => {
+    const customProject = {
+      id: 'proj-custom',
+      slug: 'custom-flow',
+      name: 'Custom Flow',
+      settings: {
+        completed_statuses: ['qa_passed'],
+        statuses: [
+          { id: 'backlog', label: 'Backlog', lifecycle_category: 'unstarted' },
+          { id: 'deployed', label: 'Deployed', lifecycle_category: 'terminal' },
+          { id: 'verified_prod', label: 'Verified Prod', is_completed: true },
+          { id: 'cancelled', label: 'Cancelled', is_completed: false }, // final column, explicitly non-completed
+        ],
+      },
+    };
+
+    const items = [
+      {
+        id: 'i-deployed',
+        project_id: 'proj-custom',
+        status: 'deployed',
+        created_at: '2026-10-10T10:00:00.000Z',
+        updated_at: '2026-10-10T10:00:00.000Z',
+      },
+      {
+        id: 'i-verified',
+        project_id: 'proj-custom',
+        status: 'verified_prod',
+        created_at: '2026-09-01T10:00:00.000Z',
+        updated_at: '2026-10-11T10:00:00.000Z',
+        metadata: { stage_entered_at: '2026-10-11T10:00:00.000Z' },
+      },
+      {
+        id: 'i-bucket',
+        project_id: 'proj-custom',
+        status: 'qa_passed',
+        created_at: '2026-10-12T10:00:00.000Z',
+        updated_at: '2026-10-12T10:00:00.000Z',
+      },
+      {
+        id: 'i-cancelled',
+        project_id: 'proj-custom',
+        status: 'cancelled',
+        created_at: '2026-10-13T10:00:00.000Z',
+        updated_at: '2026-10-13T10:00:00.000Z',
+      },
+    ];
+
+    (supabaseAdmin.from as any).mockImplementation((table: string) => {
+      if (table === 'tenants') {
+        return {
+          select: () => ({
+            eq: () => ({
+              is: () => ({
+                maybeSingle: async () => ({ data: mockTenant, error: null }),
+              }),
+            }),
+          }),
+        };
+      }
+      if (table === 'projects') {
+        return {
+          select: () => ({
+            eq: () => ({
+              is: () => Promise.resolve({ data: [customProject], error: null }),
+            }),
+          }),
+        };
+      }
+      if (table === 'work_items') {
+        return {
+          select: () => ({
+            eq: () => ({
+              is: () => Promise.resolve({ data: items, error: null }),
+            }),
+          }),
+        };
+      }
+      return {
+        select: () => ({
+          eq: () => ({
+            in: () => ({
+              order: () => Promise.resolve({ data: [], error: null }),
+            }),
+          }),
+        }),
+      };
+    });
+
+    const result = await getTenantEfficiencyMetrics('pym-energy', {
+      startDate: '2026-10-01T00:00:00.000Z',
+      endDate: '2026-10-31T23:59:59.999Z',
+    });
+
+    expect(result.kpis.totalItemsCount).toBe(4);
+    // i-deployed, i-verified (via stage_entered_at), and i-bucket count; i-cancelled does NOT
+    expect(result.kpis.completedItemsCount).toBe(3);
+  });
 });
