@@ -137,10 +137,25 @@ describe('FEAT-TRK-DYNAMIC-STATEMENT-REPORTS: Dynamic Date Range Statement Gener
     render(<StatementGenerator tenantSlug="acme-corp" initialData={mockPayload} />);
 
     expect(screen.getByTestId('statement-period-label')).toHaveTextContent('Q3 2026 Statement');
+    expect(screen.getByTestId('statement-date-range')).toHaveTextContent('Jul 1, 2026 – Sep 30, 2026');
     expect(screen.getByTestId('kpi-hours-reclaimed')).toHaveTextContent('14.0 hrs');
     expect(screen.getByTestId('kpi-realized-value')).toHaveTextContent('$1,750.00');
     expect(screen.getByTestId('kpi-completed-items')).toHaveTextContent('24');
     expect(screen.getByTestId('kpi-active-projects')).toHaveTextContent('4');
+  });
+
+  it('formats UTC midnight startDate boundaries without off-by-one shift', () => {
+    const decPayload: EfficiencyMetricsPayload = {
+      ...mockPayload,
+      dateRange: {
+        periodLabel: 'Dec 2026 Statement',
+        startDate: '2026-12-01T00:00:00.000Z',
+        endDate: '2026-12-31T23:59:59.999Z',
+      },
+    };
+    render(<StatementGenerator tenantSlug="acme-corp" initialData={decPayload} />);
+    expect(screen.getByTestId('statement-date-range')).toHaveTextContent('Dec 1, 2026 – Dec 31, 2026');
+    expect(screen.getByTestId('statement-date-range')).not.toHaveTextContent('Nov 30');
   });
 });
 

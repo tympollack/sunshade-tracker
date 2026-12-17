@@ -682,4 +682,64 @@ describe('Value Ledger Server Aggregator & API Route', () => {
     // i-deployed, i-verified (via stage_entered_at), and i-bucket count; i-cancelled does NOT
     expect(result.kpis.completedItemsCount).toBe(3);
   });
+
+  it('normalizes bare YYYY-MM-DD startDate and endDate to full UTC day boundaries', async () => {
+    const endOfLastDayItem = {
+      id: 'i-end-of-oct',
+      project_id: 'proj-001',
+      status: 'done',
+      created_at: '2026-10-31T22:45:00.000Z',
+      updated_at: '2026-10-31T22:45:00.000Z',
+    };
+
+    (supabaseAdmin.from as any).mockImplementation((table: string) => {
+      if (table === 'tenants') {
+        return {
+          select: () => ({
+            eq: () => ({
+              is: () => ({
+                maybeSingle: async () => ({ data: mockTenant, error: null }),
+              }),
+            }),
+          }),
+        };
+      }
+      if (table === 'projects') {
+        return {
+          select: () => ({
+            eq: () => ({
+              is: () => Promise.resolve({ data: [mockProject1], error: null }),
+            }),
+          }),
+        };
+      }
+      if (table === 'work_items') {
+        return {
+          select: () => ({
+            eq: () => ({
+              is: () => Promise.resolve({ data: [endOfLastDayItem], error: null }),
+            }),
+          }),
+        };
+      }
+      return {
+        select: () => ({
+          eq: () => ({
+            in: () => ({
+              order: () => Promise.resolve({ data: [], error: null }),
+            }),
+          }),
+        }),
+      };
+    });
+
+    const result = await getTenantEfficiencyMetrics('pym-energy', {
+      startDate: '2026-10-01',
+      endDate: '2026-10-31',
+    });
+
+    expect(result.dateRange.startDate).toBe('2026-10-01T00:00:00.000Z');
+    expect(result.dateRange.endDate).toBe('2026-10-31T23:59:59.999Z');
+    expect(result.kpis.completedItemsCount).toBe(1);
+  });
 });

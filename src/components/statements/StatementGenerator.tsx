@@ -43,6 +43,18 @@ import {
 
 export type { StatementTimeframe };
 
+function toUtcBoundaryIso(dateStr: string, boundary: 'start' | 'end'): string {
+  const trimmed = (dateStr || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return `${trimmed}T${boundary === 'start' ? '00:00:00.000Z' : '23:59:59.999Z'}`;
+  }
+  const parsed = new Date(trimmed);
+  if (!isNaN(parsed.getTime())) {
+    return parsed.toISOString();
+  }
+  return trimmed;
+}
+
 export interface StatementGeneratorProps {
   tenantSlug: string;
   initialData?: EfficiencyMetricsPayload | null;
@@ -161,8 +173,8 @@ export function StatementGenerator({
       try {
         const params = new URLSearchParams({
           tenant_slug: tenantSlug,
-          start_date: new Date(startDateStr).toISOString(),
-          end_date: new Date(`${endDateStr}T23:59:59.999Z`).toISOString(),
+          start_date: toUtcBoundaryIso(startDateStr, 'start'),
+          end_date: toUtcBoundaryIso(endDateStr, 'end'),
         });
         const activeRatio = simRatio !== undefined ? simRatio : simulatedRatioRef.current;
         if (typeof activeRatio === 'number' && activeRatio > 0) {
@@ -201,8 +213,8 @@ export function StatementGenerator({
       try {
         const queryParams = new URLSearchParams({
           period: tf,
-          start_date: new Date(startDateStr).toISOString(),
-          end_date: new Date(`${endDateStr}T23:59:59.999Z`).toISOString(),
+          start_date: toUtcBoundaryIso(startDateStr, 'start'),
+          end_date: toUtcBoundaryIso(endDateStr, 'end'),
           tenant_slug: tenantSlug,
         });
 
@@ -615,11 +627,21 @@ export function StatementGenerator({
                           Workspace: <span className="text-slate-200 font-semibold">{data.tenant.name}</span> ({data.tenant.tier} Tier)
                         </p>
                       </div>
-                      <div className="text-right text-xs text-slate-400 font-mono">
+                      <div className="text-right text-xs text-slate-400 font-mono" data-testid="statement-date-range">
                         <span>
-                          {new Date(data.dateRange.startDate).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}
+                          {new Date(data.dateRange.startDate).toLocaleDateString('en-US', {
+                            month: 'short',
+                            day: 'numeric',
+                            year: 'numeric',
+                            timeZone: 'UTC',
+                          })}
                           {' – '}
-                          {new Date(data.dateRange.endDate).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}
+                          {new Date(data.dateRange.endDate).toLocaleDateString('en-US', {
+                            month: 'short',
+                            day: 'numeric',
+                            year: 'numeric',
+                            timeZone: 'UTC',
+                          })}
                         </span>
                       </div>
                     </div>

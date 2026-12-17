@@ -435,7 +435,7 @@ export function computeEfficiencyMetrics(
   ];
 
   const now = new Date();
-  const start = opts.startDate || new Date(now.getFullYear(), now.getMonth(), 1).toISOString();
+  const start = opts.startDate || new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
   const end = opts.endDate || now.toISOString();
 
   return {
@@ -445,9 +445,11 @@ export function computeEfficiencyMetrics(
       tier: opts.tier || 'Self-Administered',
     },
     dateRange: {
-      periodLabel: `${new Intl.DateTimeFormat('en-US', { month: 'short', year: 'numeric' }).format(
-        now
-      )} Statement`,
+      periodLabel: `${new Intl.DateTimeFormat('en-US', {
+        month: 'short',
+        year: 'numeric',
+        timeZone: 'UTC',
+      }).format(now)} Statement`,
       startDate: start,
       endDate: end,
     },

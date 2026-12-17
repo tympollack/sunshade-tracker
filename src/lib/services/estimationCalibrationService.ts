@@ -157,10 +157,13 @@ export async function getEstimationCalibrationTelemetry(
     projectCompletionMap.set(proj.id, completionSet);
   }
 
-  // 3. Resolve reporting window
+  // 3. Resolve reporting window in UTC
   const now = new Date();
-  const startDate = options?.startDate || new Date(now.getFullYear(), now.getMonth(), 1).toISOString();
-  const endDate = options?.endDate || new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999).toISOString();
+  const startDate =
+    options?.startDate || new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
+  const endDate =
+    options?.endDate ||
+    new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0, 23, 59, 59, 999)).toISOString();
   const startMs = new Date(startDate).getTime();
   const endMs = new Date(endDate).getTime();
 

@@ -136,22 +136,31 @@ export async function getTenantEfficiencyMetrics(
     projectCompletionMap.set(proj.id, completionSet);
   }
 
-  // 3. Resolve reporting period window
+  // 3. Resolve reporting period window in UTC to prevent local-timezone boundary shifts
   const now = new Date();
   const isAllTime = options?.period === 'all-time';
+
+  const normalizedStartOpt =
+    options?.startDate && /^\d{4}-\d{2}-\d{2}$/.test(options.startDate.trim())
+      ? `${options.startDate.trim()}T00:00:00.000Z`
+      : options?.startDate;
+  const normalizedEndOpt =
+    options?.endDate && /^\d{4}-\d{2}-\d{2}$/.test(options.endDate.trim())
+      ? `${options.endDate.trim()}T23:59:59.999Z`
+      : options?.endDate;
 
   let startDate: string;
   let endDate: string;
 
   if (isAllTime) {
-    startDate = options?.startDate || tenant.created_at || new Date(0).toISOString();
-    endDate = options?.endDate || now.toISOString();
+    startDate = normalizedStartOpt || tenant.created_at || new Date(0).toISOString();
+    endDate = normalizedEndOpt || now.toISOString();
   } else {
-    // Current calendar month reporting window
-    const firstOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
-    const lastOfMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
-    startDate = options?.startDate || firstOfMonth.toISOString();
-    endDate = options?.endDate || lastOfMonth.toISOString();
+    // Current UTC calendar month reporting window
+    const firstOfMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+    const lastOfMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0, 23, 59, 59, 999));
+    startDate = normalizedStartOpt || firstOfMonth.toISOString();
+    endDate = normalizedEndOpt || lastOfMonth.toISOString();
   }
 
   // 4. Fetch all work items for this tenant (paginated past PostgREST 1,000-row cap)

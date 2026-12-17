@@ -107,30 +107,39 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    let startDate = startDateParam || undefined;
-    let endDate = endDateParam || undefined;
+    let startDate = startDateParam?.trim() || undefined;
+    let endDate = endDateParam?.trim() || undefined;
+
+    if (startDate && /^\d{4}-\d{2}-\d{2}$/.test(startDate)) {
+      startDate = `${startDate}T00:00:00.000Z`;
+    }
+    if (endDate && /^\d{4}-\d{2}-\d{2}$/.test(endDate)) {
+      endDate = `${endDate}T23:59:59.999Z`;
+    }
 
     const now = new Date();
 
     // Derive date range if period preset is provided and explicit dates are missing
     if (!startDate || !endDate) {
       if (periodParam === 'year') {
-        startDate = new Date(now.getFullYear(), 0, 1).toISOString();
-        endDate = new Date(now.getFullYear(), 11, 31, 23, 59, 59, 999).toISOString();
+        startDate = new Date(Date.UTC(now.getUTCFullYear(), 0, 1)).toISOString();
+        endDate = new Date(Date.UTC(now.getUTCFullYear(), 11, 31, 23, 59, 59, 999)).toISOString();
       } else if (periodParam === 'quarter') {
-        const currentQuarter = Math.floor(now.getMonth() / 3);
-        startDate = new Date(now.getFullYear(), currentQuarter * 3, 1).toISOString();
-        endDate = new Date(now.getFullYear(), currentQuarter * 3 + 3, 0, 23, 59, 59, 999).toISOString();
+        const currentQuarter = Math.floor(now.getUTCMonth() / 3);
+        startDate = new Date(Date.UTC(now.getUTCFullYear(), currentQuarter * 3, 1)).toISOString();
+        endDate = new Date(Date.UTC(now.getUTCFullYear(), currentQuarter * 3 + 3, 0, 23, 59, 59, 999)).toISOString();
       } else if (periodParam === 'month') {
-        startDate = new Date(now.getFullYear(), now.getMonth(), 1).toISOString();
-        endDate = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999).toISOString();
+        startDate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
+        endDate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0, 23, 59, 59, 999)).toISOString();
       } else if (periodParam === 'week') {
-        const d = new Date(now);
-        const day = d.getDay();
-        const diffToMonday = day === 0 ? -6 : 1 - day;
-        d.setDate(d.getDate() + diffToMonday);
-        startDate = new Date(d.getFullYear(), d.getMonth(), d.getDate()).toISOString();
-        endDate = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 6, 23, 59, 59, 999).toISOString();
+        const utcDay = now.getUTCDay();
+        const diffToMonday = utcDay === 0 ? -6 : 1 - utcDay;
+        startDate = new Date(
+          Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + diffToMonday)
+        ).toISOString();
+        endDate = new Date(
+          Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + diffToMonday + 6, 23, 59, 59, 999)
+        ).toISOString();
       }
     }
 
@@ -175,14 +184,14 @@ export async function GET(req: NextRequest) {
           : undefined,
     });
 
-    // Custom period label decoration
+    // Custom period label decoration (using UTC getters to avoid negative-offset day/month shifts)
     if (periodParam === 'quarter') {
       const dStart = new Date(startDate!);
-      const q = Math.floor(dStart.getMonth() / 3) + 1;
-      payload.dateRange.periodLabel = `Q${q} ${dStart.getFullYear()} Statement`;
+      const q = Math.floor(dStart.getUTCMonth() / 3) + 1;
+      payload.dateRange.periodLabel = `Q${q} ${dStart.getUTCFullYear()} Statement`;
     } else if (periodParam === 'year') {
       const dStart = new Date(startDate!);
-      payload.dateRange.periodLabel = `${dStart.getFullYear()} Annual Statement`;
+      payload.dateRange.periodLabel = `${dStart.getUTCFullYear()} Annual Statement`;
     } else if (periodParam === 'week' && startDate && endDate) {
       payload.dateRange.periodLabel = `Weekly Statement (${startDate.slice(0, 10)} to ${endDate.slice(0, 10)})`;
     } else if (periodParam === 'custom' && startDate && endDate) {
