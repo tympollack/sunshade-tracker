@@ -463,5 +463,18 @@ describe('Value Realization Ledger Service', () => {
       expect(res.itemizedYields[0].hoursReclaimed).toBe(0);
       expect(res.itemizedYields[0].realizedValue).toBe(0);
     });
+
+    it('derives monthly periodLabel from startDate in UTC rather than current wall-clock month', () => {
+      const res = computeEfficiencyMetrics({
+        tenantSlug: 'acme-corp',
+        completedItemsCount: 2,
+        activeProjectsCount: 1,
+        totalItemsCount: 4,
+        startDate: '2026-02-01T00:00:00.000Z',
+        endDate: '2026-02-28T23:59:59.999Z',
+      });
+
+      expect(res.dateRange.periodLabel).toBe('Feb 2026 Statement');
+    });
   });
 });

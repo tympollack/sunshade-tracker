@@ -1,8 +1,11 @@
 import { supabaseAdmin } from '@/lib/db';
+import { fetchAllRows } from './postgrest-pagination';
 import {
+  COMPLETION_STATUSES as DEFAULT_COMPLETION_STATUSES,
   computeEfficiencyMetrics,
   EfficiencyMetricsPayload,
   hasVerifiableArtifactProof,
+  resolveProjectCompletionStatuses,
 } from './valueLedgerService';
 
 export interface GetEfficiencyOptions {
@@ -12,7 +15,7 @@ export interface GetEfficiencyOptions {
   periodMultiplier?: number;
 }
 
-const DEFAULT_COMPLETION_STATUSES = new Set(['complete', 'completed', 'done', 'closed', 'resolved']);
+const AUDIT_QUERY_CHUNK_SIZE = 200;
 
 /**
  * Service function to load workspace metrics from the database and compute efficiency statement.
@@ -53,8 +56,11 @@ export async function getTenantEfficiencyMetrics(
   if (typeof projectQuery.is === 'function') {
     projectQuery = projectQuery.is('deleted_at', null);
   }
+  if (typeof projectQuery.order === 'function') {
+    projectQuery = projectQuery.order('id', { ascending: true });
+  }
 
-  const { data: projects, error: projErr } = await projectQuery;
+  const { data: projects, error: projErr } = await fetchAllRows(projectQuery);
 
   if (projErr) {
     throw new Error(`Failed to load projects for workspace: ${projErr.message}`);
@@ -62,48 +68,40 @@ export async function getTenantEfficiencyMetrics(
 
   const projectList = projects || [];
 
-  // Build project-specific completion status lookup map
+  // Build project-specific completion status lookup map via shared resolver
   const projectCompletionMap = new Map<string, Set<string>>();
   for (const proj of projectList) {
-    const completionSet = new Set<string>(DEFAULT_COMPLETION_STATUSES);
-    const statuses: Array<{ id?: string; label?: string }> = proj.settings?.statuses || [];
-    for (const s of statuses) {
-      const id = String(s.id || '').toLowerCase();
-      const label = String(s.label || '').toLowerCase();
-      if (
-        DEFAULT_COMPLETION_STATUSES.has(id) ||
-        DEFAULT_COMPLETION_STATUSES.has(label)
-      ) {
-        completionSet.add(id);
-      }
-    }
-    // Also include the last status if it's the final column on the board
-    if (statuses.length > 0) {
-      const last = statuses[statuses.length - 1];
-      if (last?.id) completionSet.add(String(last.id).toLowerCase());
-    }
-    projectCompletionMap.set(proj.id, completionSet);
+    projectCompletionMap.set(proj.id, resolveProjectCompletionStatuses(proj.settings));
   }
 
-  // 3. Resolve reporting period window
+  // 3. Resolve reporting period window in UTC to prevent local-timezone boundary shifts
   const now = new Date();
   const isAllTime = options?.period === 'all-time';
+
+  const normalizedStartOpt =
+    options?.startDate && /^\d{4}-\d{2}-\d{2}$/.test(options.startDate.trim())
+      ? `${options.startDate.trim()}T00:00:00.000Z`
+      : options?.startDate;
+  const normalizedEndOpt =
+    options?.endDate && /^\d{4}-\d{2}-\d{2}$/.test(options.endDate.trim())
+      ? `${options.endDate.trim()}T23:59:59.999Z`
+      : options?.endDate;
 
   let startDate: string;
   let endDate: string;
 
   if (isAllTime) {
-    startDate = options?.startDate || tenant.created_at || new Date(0).toISOString();
-    endDate = options?.endDate || now.toISOString();
+    startDate = normalizedStartOpt || tenant.created_at || new Date(0).toISOString();
+    endDate = normalizedEndOpt || now.toISOString();
   } else {
-    // Current calendar month reporting window
-    const firstOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
-    const lastOfMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
-    startDate = options?.startDate || firstOfMonth.toISOString();
-    endDate = options?.endDate || lastOfMonth.toISOString();
+    // Current UTC calendar month reporting window
+    const firstOfMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+    const lastOfMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0, 23, 59, 59, 999));
+    startDate = normalizedStartOpt || firstOfMonth.toISOString();
+    endDate = normalizedEndOpt || lastOfMonth.toISOString();
   }
 
-  // 4. Fetch work items for this tenant
+  // 4. Fetch all work items for this tenant (paginated past PostgREST 1,000-row cap)
   let itemsQuery: any = service
     .from('work_items')
     .select('id, project_id, status, created_at, updated_at, metadata')
@@ -112,8 +110,11 @@ export async function getTenantEfficiencyMetrics(
   if (typeof itemsQuery.is === 'function') {
     itemsQuery = itemsQuery.is('deleted_at', null);
   }
+  if (typeof itemsQuery.order === 'function') {
+    itemsQuery = itemsQuery.order('id', { ascending: true });
+  }
 
-  const { data: items, error: itemsErr } = await itemsQuery;
+  const { data: items, error: itemsErr } = await fetchAllRows(itemsQuery);
 
   if (itemsErr) {
     throw new Error(`Failed to load work items for workspace: ${itemsErr.message}`);
@@ -132,29 +133,49 @@ export async function getTenantEfficiencyMetrics(
     return allowedStatuses.has(rawStatus);
   });
 
-  // Query audit logs to resolve the actual timestamp of status transition into completion
+  // Query audit logs in bounded chunks & pages to resolve completion transitions without hitting URL or 1,000-row limits
   const auditTransitionMap = new Map<string, number>();
   if (completedCandidates.length > 0) {
     try {
+      const candidateById = new Map<string, any>(
+        completedCandidates.map((c: any) => [c.id, c])
+      );
       const candidateIds = completedCandidates.map((c: any) => c.id);
-      let auditQuery: any = service
-        .from('audit_logs')
-        .select('item_id, changed_fields, created_at')
-        .eq('tenant_id', tenant.id)
-        .in('item_id', candidateIds)
-        .order('created_at', { ascending: false });
 
-      const { data: logs } = await auditQuery;
-      if (Array.isArray(logs)) {
+      for (let i = 0; i < candidateIds.length; i += AUDIT_QUERY_CHUNK_SIZE) {
+        const chunk = candidateIds.slice(i, i + AUDIT_QUERY_CHUNK_SIZE);
+        let auditQuery: any = service
+          .from('audit_logs')
+          .select('item_id, changed_fields, created_at')
+          .eq('tenant_id', tenant.id)
+          .in('item_id', chunk);
+
+        if (typeof auditQuery.order === 'function') {
+          auditQuery = auditQuery.order('created_at', { ascending: false });
+        }
+
+        const { data: logs, error: auditErr } = await fetchAllRows(auditQuery);
+        if (auditErr || !Array.isArray(logs)) continue;
+
         for (const log of logs) {
-          if (!auditTransitionMap.has(log.item_id) && log.changed_fields?.status?.after) {
-            const afterStatus = String(log.changed_fields.status.after).toLowerCase().trim();
-            const item = completedCandidates.find((c: any) => c.id === log.item_id);
-            const allowed =
-              (item?.project_id && projectCompletionMap.get(item.project_id)) ||
-              DEFAULT_COMPLETION_STATUSES;
-            if (allowed.has(afterStatus) && log.created_at) {
-              auditTransitionMap.set(log.item_id, new Date(log.created_at).getTime());
+          const rawAfter =
+            log?.changed_fields?.status?.after ??
+            (typeof log?.changed_fields?.status === 'string' ? log.changed_fields.status : undefined);
+          if (!rawAfter || !log?.item_id || !log?.created_at) continue;
+
+          const afterStatus = String(rawAfter).toLowerCase().trim();
+          const item = candidateById.get(log.item_id);
+          const allowed =
+            (item?.project_id && projectCompletionMap.get(item.project_id)) ||
+            DEFAULT_COMPLETION_STATUSES;
+
+          if (allowed.has(afterStatus)) {
+            const logMs = new Date(log.created_at).getTime();
+            if (!isNaN(logMs)) {
+              const existingMs = auditTransitionMap.get(log.item_id);
+              if (existingMs === undefined || logMs > existingMs) {
+                auditTransitionMap.set(log.item_id, logMs);
+              }
             }
           }
         }
@@ -165,9 +186,10 @@ export async function getTenantEfficiencyMetrics(
   }
 
   function getCompletionTimestamp(item: any): number | null {
-    // 1. Dedicated completed_at in metadata
-    if (item.metadata?.completed_at) {
-      const ms = new Date(item.metadata.completed_at).getTime();
+    // 1. Dedicated completed_at in metadata (or top-level completed_at if provided)
+    const explicitCompletedAt = item.metadata?.completed_at || item.completed_at;
+    if (explicitCompletedAt) {
+      const ms = new Date(explicitCompletedAt).getTime();
       if (!isNaN(ms)) return ms;
     }
 
@@ -176,7 +198,13 @@ export async function getTenantEfficiencyMetrics(
       return auditTransitionMap.get(item.id)!;
     }
 
-    // 3. Fallback: item created directly in completion status or legacy record
+    // 3. Dedicated terminal stage_entered_at metadata if present
+    if (item.metadata?.stage_entered_at) {
+      const ms = new Date(item.metadata.stage_entered_at).getTime();
+      if (!isNaN(ms)) return ms;
+    }
+
+    // 4. Fallback: item created directly in completion status or legacy record
     // We intentionally do not use general updated_at because unrelated edits shift completed items
     if (item.created_at) {
       const ms = new Date(item.created_at).getTime();
@@ -311,7 +339,7 @@ export async function getTenantEfficiencyMetrics(
       ? Number((qualifyingProjectsCount * periodMultiplier).toFixed(2))
       : totalQualifyingProjectMonths;
 
-  return computeEfficiencyMetrics({
+  const metricsPayload = computeEfficiencyMetrics({
     tenantSlug: tenant.slug,
     tenantName: tenant.name,
     tier: tenant.tier,
@@ -324,4 +352,13 @@ export async function getTenantEfficiencyMetrics(
     periodMultiplier,
     projectMonths: effectiveProjectMonths,
   });
+
+  if (isAllTime) {
+    metricsPayload.dateRange.periodLabel =
+      !normalizedStartOpt && !normalizedEndOpt
+        ? 'All-Time Statement'
+        : `All-Time Statement (${startDate.slice(0, 10)} to ${endDate.slice(0, 10)})`;
+  }
+
+  return metricsPayload;
 }

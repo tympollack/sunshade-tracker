@@ -182,6 +182,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   const lastSyncedAtRef = useRef<string | null>(initialCache?.latestAt || null);
   const isPollingDeltaRef = useRef(false);
   const hasLoadedColdArchiveRef = useRef(false);
+  const autoColdArchiveAttemptKeyRef = useRef<string | null>(null);
   const projectSettingsRef = useRef<ProjectSettings>(initialCache?.settings || DEFAULT_PROJECT_SETTINGS);
 
   const setItems: React.Dispatch<React.SetStateAction<WorkItem[]>> = useCallback(
@@ -1321,6 +1322,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     setDismissedBoardDeviationBanner(false);
     lastSprintInitializedProjectRef.current = null;
     hasLoadedColdArchiveRef.current = false;
+    autoColdArchiveAttemptKeyRef.current = null;
     lastSyncedAtRef.current = null;
   }, [projectSlug]);
 
@@ -1668,6 +1670,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   const loadColdArchive = useCallback(async () => {
     if (isLoadingColdArchive) return;
     setIsLoadingColdArchive(true);
+    autoColdArchiveAttemptKeyRef.current = `${tenantSlug}:${projectSlug}`;
     try {
       const url = isAllProjects
         ? `/api/v1/items?all_projects=true&tenant_slug=${tenantSlug}&include_cold_archive=true&include_archived=true`
@@ -1684,6 +1687,9 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
           lastSyncedAtRef.current = data.latest_at;
         }
       }
+    } catch (err) {
+      // Preserve coldCount so the manual load button remains available for retry.
+      console.error('Failed to load cold archive:', err);
     } finally {
       setIsLoadingColdArchive(false);
     }
@@ -1692,22 +1698,19 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   const handleLazyLoadSprint = useCallback(
     async (sprintIdentifier: string) => {
       try {
-        let targetProjectSlug = projectSlug;
+        let sprintTarget = sprintIdentifier;
         if (isAllProjects) {
           const targetDef = availableSprintDefs.find(
             (s) => s.id === sprintIdentifier || s.name === sprintIdentifier
           );
-          if (targetDef?.project_id) {
-            const matchedProj = allProjects.find((p) => p.id === targetDef.project_id);
-            if (matchedProj?.slug) {
-              targetProjectSlug = matchedProj.slug;
-            }
+          if (targetDef?.name) {
+            sprintTarget = targetDef.name;
           }
         }
 
-        const url = isAllProjects && targetProjectSlug === projectSlug
-          ? `/api/v1/items?all_projects=true&tenant_slug=${tenantSlug}&sprint_id=${encodeURIComponent(sprintIdentifier)}&include_cold_archive=true`
-          : `/api/v1/items?project_slug=${targetProjectSlug}&tenant_slug=${tenantSlug}&sprint_id=${encodeURIComponent(sprintIdentifier)}&include_cold_archive=true`;
+        const url = isAllProjects
+          ? `/api/v1/items?all_projects=true&tenant_slug=${tenantSlug}&sprint_id=${encodeURIComponent(sprintTarget)}&include_cold_archive=true&include_archived=true`
+          : `/api/v1/items?project_slug=${projectSlug}&tenant_slug=${tenantSlug}&sprint_id=${encodeURIComponent(sprintTarget)}&include_cold_archive=true&include_archived=true`;
         const res = await apiFetch(url);
         if (res.ok) {
           const data = await res.json();
@@ -1719,8 +1722,33 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         console.error('Failed to lazy load sprint items:', err);
       }
     },
-    [apiFetch, isAllProjects, projectSlug, tenantSlug, availableSprintDefs, allProjects]
+    [apiFetch, isAllProjects, projectSlug, tenantSlug, availableSprintDefs]
   );
+
+  // Automatically hydrate cold-archived historical items when viewing completed sprints in Sprint Planning
+  useEffect(() => {
+    const activeKey = `${tenantSlug}:${projectSlug}`;
+    if (
+      activeTab === 'sprint' &&
+      !hideCompletedSprints &&
+      coldCount > 0 &&
+      !hasLoadedColdArchiveRef.current &&
+      autoColdArchiveAttemptKeyRef.current !== activeKey &&
+      !isLoadingColdArchive &&
+      itemsLoadedKey === activeKey
+    ) {
+      loadColdArchive();
+    }
+  }, [
+    activeTab,
+    hideCompletedSprints,
+    coldCount,
+    isLoadingColdArchive,
+    itemsLoadedKey,
+    tenantSlug,
+    projectSlug,
+    loadColdArchive,
+  ]);
 
   const pollDelta = useCallback(async () => {
     if (!lastSyncedAtRef.current || isPollingDeltaRef.current) return;
@@ -4724,6 +4752,9 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
                   handleUpdateItemSprint={handleUpdateItemSprint}
                   members={workspaceMembers.map((m) => ({ id: m.user_id, name: m.full_name }))}
                   onLazyLoadSprint={handleLazyLoadSprint}
+                  coldCount={coldCount}
+                  isLoadingColdArchive={isLoadingColdArchive}
+                  onLoadColdArchive={loadColdArchive}
                   tenantSlug={tenantSlug}
                   projectSlug={projectSlug}
                 />
