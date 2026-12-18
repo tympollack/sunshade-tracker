@@ -457,4 +457,188 @@ describe('Historical Sprint Aggregates & Lazy-Loading (TRK-24)', () => {
     expect(screen.queryByTestId('sprint-partial-lazy-banner-Sprint 2026-Q2')).toBeNull();
     expect(screen.queryByTestId('lazy-load-btn-Sprint 2026-Q2')).toBeNull();
   });
+
+  it('reconciles a legacy settings sprint and its backfilled relational UUID copy in the same project while keeping distinct project sprints separate', () => {
+    const legacyQ3Def: SprintDefinition = {
+      id: 'q3-legacy',
+      project_id: 'proj-a',
+      name: 'Sprint 2026-Q3',
+      status: 'completed',
+      is_active: false,
+      committed_points: 36,
+      metadata: {
+        summary: {
+          total_tasks: 12,
+          completed_tasks: 12,
+          committed_points: 36,
+          completed_points: 36,
+          velocity: 36,
+          closed_at: '2026-09-30T23:59:59.000Z',
+        },
+      },
+    };
+
+    const relationalQ3DefProjA: SprintDefinition = {
+      ...legacyQ3Def,
+      id: '11111111-1111-4111-8111-111111111111',
+    };
+
+    const relationalQ3DefProjB: SprintDefinition = {
+      id: '22222222-2222-4222-8222-222222222222',
+      project_id: 'proj-b',
+      name: 'Sprint 2026-Q3',
+      status: 'completed',
+      is_active: false,
+      committed_points: 20,
+      metadata: {
+        summary: {
+          total_tasks: 8,
+          completed_tasks: 8,
+          committed_points: 20,
+          completed_points: 20,
+          velocity: 20,
+          closed_at: '2026-09-30T23:59:59.000Z',
+        },
+      },
+    };
+
+    const projAItems = Array.from({ length: 12 }, (_, idx) => ({
+      id: `item-q3-a-${idx}`,
+      tenant_id: 't-1',
+      project_id: 'proj-a',
+      sprint_id: relationalQ3DefProjA.id,
+      item_type: 'task',
+      status: 'complete',
+      title: `Proj A Task ${idx + 1}`,
+      order_index: (idx + 1) * 1000,
+      created_at: '2026-08-01T00:00:00.000Z',
+      updated_at: '2026-09-30T00:00:00.000Z',
+      metadata: { sprint: 'Sprint 2026-Q3', sprint_id: relationalQ3DefProjA.id, story_points: 3 },
+    })) as any[];
+
+    const singleProjSettings: ProjectSettings = {
+      ...sampleSettings,
+      sprint_settings: {
+        // Legacy JSONB entry often omits project_id
+        sprints: [{ ...legacyQ3Def, project_id: undefined }],
+      },
+    };
+
+    const { rerender } = render(
+      <SprintViewContainer
+        items={projAItems}
+        projectSettings={singleProjSettings}
+        isReadOnly={false}
+        pointMode="granular"
+        handlePointModeChange={vi.fn()}
+        sprintViewMode="flat"
+        setSprintViewMode={vi.fn()}
+        handleToggleCollapseAllSprints={vi.fn()}
+        collapsedSprints={new Set()}
+        toggleSprintCollapse={vi.fn()}
+        handleToggleHideCompletedSprints={vi.fn()}
+        hideCompletedSprints={false}
+        hiddenCompletedSprintsCount={0}
+        statusFilterOptions={[]}
+        effectiveSprintStatuses={['not_started', 'in_progress', 'complete']}
+        setSprintSelectedStatuses={vi.fn()}
+        levelFilterOptions={[]}
+        effectiveSprintLevels={['story', 'task']}
+        setSprintSelectedLevels={vi.fn()}
+        sprintSortBy="order_index"
+        setSprintSortBy={vi.fn()}
+        setIsManageSprintsOpen={vi.fn()}
+        visibleSprints={['Sprint 2026-Q3']}
+        availableSprints={['Sprint 2026-Q3']}
+        availableSprintDefs={[relationalQ3DefProjA]}
+        allSprintDefs={[legacyQ3Def, relationalQ3DefProjA]}
+        filterSprintItems={(list) => list}
+        sprintComparator={() => 0}
+        selectedItemIds={new Set()}
+        handleToggleSelectItem={vi.fn()}
+        handleSelectAllInPool={vi.fn()}
+        activeSprintPopover={null}
+        setActiveSprintPopover={vi.fn()}
+        setEditingItem={vi.fn()}
+        getItemHierarchy={() => sampleSettings.hierarchy}
+        getItemStatuses={() => sampleSettings.statuses}
+        deviations={[]}
+        setFocusedDeviationId={vi.fn()}
+        setIsReconciliationModalOpen={vi.fn()}
+        isAllProjects={false}
+        allProjects={[{ id: 'proj-a', slug: 'proj-a', name: 'Proj A' }]}
+        projectSlug="proj-a"
+        handleUpdateStatus={vi.fn()}
+        handleUpdateItemSprint={vi.fn()}
+        onLazyLoadSprint={vi.fn()}
+        coldCount={0}
+      />
+    );
+
+    // Single-project: legacy + relational UUID reconcile to 12 items (not 24 or 36)
+    const singlePointsEl = screen.getByTestId('sprint-points-Sprint 2026-Q3');
+    expect(singlePointsEl.textContent).toContain('12 items');
+    expect(singlePointsEl.textContent).not.toContain('24 items');
+    expect(screen.queryByTestId('sprint-partial-lazy-banner-Sprint 2026-Q3')).toBeNull();
+    expect(screen.queryByTestId('lazy-load-btn-Sprint 2026-Q3')).toBeNull();
+
+    // Portfolio mode: Proj A (legacy + UUID = 12) + Proj B (UUID = 8) => 20 total items
+    rerender(
+      <SprintViewContainer
+        items={projAItems}
+        projectSettings={singleProjSettings}
+        isReadOnly={false}
+        pointMode="granular"
+        handlePointModeChange={vi.fn()}
+        sprintViewMode="flat"
+        setSprintViewMode={vi.fn()}
+        handleToggleCollapseAllSprints={vi.fn()}
+        collapsedSprints={new Set()}
+        toggleSprintCollapse={vi.fn()}
+        handleToggleHideCompletedSprints={vi.fn()}
+        hideCompletedSprints={false}
+        hiddenCompletedSprintsCount={0}
+        statusFilterOptions={[]}
+        effectiveSprintStatuses={['not_started', 'in_progress', 'complete']}
+        setSprintSelectedStatuses={vi.fn()}
+        levelFilterOptions={[]}
+        effectiveSprintLevels={['story', 'task']}
+        setSprintSelectedLevels={vi.fn()}
+        sprintSortBy="order_index"
+        setSprintSortBy={vi.fn()}
+        setIsManageSprintsOpen={vi.fn()}
+        visibleSprints={['Sprint 2026-Q3']}
+        availableSprints={['Sprint 2026-Q3']}
+        availableSprintDefs={[relationalQ3DefProjA, relationalQ3DefProjB]}
+        allSprintDefs={[legacyQ3Def, relationalQ3DefProjA, relationalQ3DefProjB]}
+        filterSprintItems={(list) => list}
+        sprintComparator={() => 0}
+        selectedItemIds={new Set()}
+        handleToggleSelectItem={vi.fn()}
+        handleSelectAllInPool={vi.fn()}
+        activeSprintPopover={null}
+        setActiveSprintPopover={vi.fn()}
+        setEditingItem={vi.fn()}
+        getItemHierarchy={() => sampleSettings.hierarchy}
+        getItemStatuses={() => sampleSettings.statuses}
+        deviations={[]}
+        setFocusedDeviationId={vi.fn()}
+        setIsReconciliationModalOpen={vi.fn()}
+        isAllProjects={true}
+        allProjects={[
+          { id: 'proj-a', slug: 'proj-a', name: 'Proj A', settings: { ...sampleSettings, sprint_settings: { sprints: [{ ...legacyQ3Def, project_id: undefined }] } } },
+          { id: 'proj-b', slug: 'proj-b', name: 'Proj B' },
+        ]}
+        handleUpdateStatus={vi.fn()}
+        handleUpdateItemSprint={vi.fn()}
+        onLazyLoadSprint={vi.fn()}
+        coldCount={0}
+      />
+    );
+
+    const portfolioPointsEl = screen.getByTestId('sprint-points-Sprint 2026-Q3');
+    expect(portfolioPointsEl.textContent).toContain('20 items');
+    expect(portfolioPointsEl.textContent).not.toContain('32 items');
+    expect(screen.getByTestId('lazy-load-btn-Sprint 2026-Q3').textContent).toContain('Load 8 Archived Items');
+  });
 });
