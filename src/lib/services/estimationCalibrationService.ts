@@ -1,4 +1,9 @@
 import { supabaseAdmin } from '@/lib/db';
+import { fetchAllRows } from './postgrest-pagination';
+import {
+  COMPLETION_STATUSES as DEFAULT_COMPLETION_STATUSES,
+  resolveProjectCompletionStatuses,
+} from './valueLedgerService';
 
 export interface CalibratedWorkItem {
   id: string;
@@ -72,17 +77,6 @@ export interface CalibrationTelemetryOptions {
   simulatedRatio?: number;
 }
 
-const DEFAULT_COMPLETION_STATUSES = new Set([
-  'complete',
-  'completed',
-  'done',
-  'closed',
-  'resolved',
-  'shipped',
-  'approved',
-  'published',
-]);
-
 /**
  * Core backend aggregation service calculating telemetric estimation calibration.
  * Compares planned envelopes (points * velocity ratio) against actual effort (time logs & cycle times).
@@ -128,8 +122,11 @@ export async function getEstimationCalibrationTelemetry(
   if (typeof projectQuery.is === 'function') {
     projectQuery = projectQuery.is('deleted_at', null);
   }
+  if (typeof projectQuery.order === 'function') {
+    projectQuery = projectQuery.order('id', { ascending: true });
+  }
 
-  const { data: projects, error: projErr } = await projectQuery;
+  const { data: projects, error: projErr } = await fetchAllRows(projectQuery);
   if (projErr) {
     throw new Error(`Failed to load projects for workspace: ${projErr.message}`);
   }
@@ -140,26 +137,16 @@ export async function getEstimationCalibrationTelemetry(
 
   for (const proj of projectList) {
     projectMap.set(proj.id, proj);
-    const completionSet = new Set<string>(DEFAULT_COMPLETION_STATUSES);
-    const statuses: Array<{ id?: string; label?: string }> = proj.settings?.statuses || [];
-    for (const s of statuses) {
-      const id = String(s.id || '').toLowerCase();
-      const label = String(s.label || '').toLowerCase();
-      if (DEFAULT_COMPLETION_STATUSES.has(id) || DEFAULT_COMPLETION_STATUSES.has(label)) {
-        completionSet.add(id);
-      }
-    }
-    if (statuses.length > 0) {
-      const last = statuses[statuses.length - 1];
-      if (last?.id) completionSet.add(String(last.id).toLowerCase());
-    }
-    projectCompletionMap.set(proj.id, completionSet);
+    projectCompletionMap.set(proj.id, resolveProjectCompletionStatuses(proj.settings));
   }
 
-  // 3. Resolve reporting window
+  // 3. Resolve reporting window in UTC
   const now = new Date();
-  const startDate = options?.startDate || new Date(now.getFullYear(), now.getMonth(), 1).toISOString();
-  const endDate = options?.endDate || new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999).toISOString();
+  const startDate =
+    options?.startDate || new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
+  const endDate =
+    options?.endDate ||
+    new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0, 23, 59, 59, 999)).toISOString();
   const startMs = new Date(startDate).getTime();
   const endMs = new Date(endDate).getTime();
 
@@ -215,38 +202,54 @@ export async function getEstimationCalibrationTelemetry(
     return allowed.has(rawStatus);
   });
 
-  // Query audit logs for status transition timestamps (in_progress & complete)
+  // Query audit logs for status transition timestamps (in_progress & complete) in bounded chunks & pages
   const candidateIds = completedCandidates.map((c: any) => c.id);
+  const candidateById = new Map<string, any>(
+    completedCandidates.map((c: any) => [c.id, c])
+  );
   const auditCompletionMap = new Map<string, number>();
   const auditInProgressMap = new Map<string, number>();
 
   if (candidateIds.length > 0) {
     try {
-      let auditQuery: any = service
-        .from('audit_logs')
-        .select('item_id, changed_fields, created_at')
-        .eq('tenant_id', tenant.id)
-        .in('item_id', candidateIds)
-        .order('created_at', { ascending: false });
+      const AUDIT_CHUNK_SIZE = 200;
+      for (let i = 0; i < candidateIds.length; i += AUDIT_CHUNK_SIZE) {
+        const chunk = candidateIds.slice(i, i + AUDIT_CHUNK_SIZE);
+        let auditQuery: any = service
+          .from('audit_logs')
+          .select('item_id, changed_fields, created_at')
+          .eq('tenant_id', tenant.id)
+          .in('item_id', chunk);
 
-      const { data: logs } = await auditQuery;
-      if (Array.isArray(logs)) {
+        if (typeof auditQuery.order === 'function') {
+          auditQuery = auditQuery.order('created_at', { ascending: false });
+        }
+
+        const { data: logs, error: auditErr } = await fetchAllRows(auditQuery);
+        if (auditErr || !Array.isArray(logs)) continue;
+
         for (const log of logs) {
           const afterStatus = String(log.changed_fields?.status?.after || '').toLowerCase().trim();
-          const item = completedCandidates.find((c: any) => c.id === log.item_id);
+          const item = candidateById.get(log.item_id);
           const allowed = (item?.project_id && projectCompletionMap.get(item.project_id)) || DEFAULT_COMPLETION_STATUSES;
           const logTime = log.created_at ? new Date(log.created_at).getTime() : 0;
 
-          if (allowed.has(afterStatus) && !auditCompletionMap.has(log.item_id) && logTime > 0) {
-            auditCompletionMap.set(log.item_id, logTime);
+          if (allowed.has(afterStatus) && !isNaN(logTime) && logTime > 0) {
+            const prevComp = auditCompletionMap.get(log.item_id);
+            if (prevComp === undefined || logTime > prevComp) {
+              auditCompletionMap.set(log.item_id, logTime);
+            }
           }
 
           if (
             (afterStatus === 'in_progress' || afterStatus === 'doing' || afterStatus === 'active') &&
-            !auditInProgressMap.has(log.item_id) &&
+            !isNaN(logTime) &&
             logTime > 0
           ) {
-            auditInProgressMap.set(log.item_id, logTime);
+            const prevProg = auditInProgressMap.get(log.item_id);
+            if (prevProg === undefined || logTime > prevProg) {
+              auditInProgressMap.set(log.item_id, logTime);
+            }
           }
         }
       }
@@ -256,12 +259,17 @@ export async function getEstimationCalibrationTelemetry(
   }
 
   function resolveItemCompletionTimestamp(item: any): number | null {
-    if (item.metadata?.completed_at) {
-      const ms = new Date(item.metadata.completed_at).getTime();
+    const explicitCompletedAt = item.metadata?.completed_at || item.completed_at;
+    if (explicitCompletedAt) {
+      const ms = new Date(explicitCompletedAt).getTime();
       if (!isNaN(ms)) return ms;
     }
     if (auditCompletionMap.has(item.id)) {
       return auditCompletionMap.get(item.id)!;
+    }
+    if (item.metadata?.stage_entered_at) {
+      const ms = new Date(item.metadata.stage_entered_at).getTime();
+      if (!isNaN(ms)) return ms;
     }
     if (item.created_at) {
       const ms = new Date(item.created_at).getTime();
