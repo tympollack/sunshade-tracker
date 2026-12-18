@@ -1,9 +1,11 @@
 import { supabaseAdmin } from '@/lib/db';
 import { fetchAllRows } from './postgrest-pagination';
 import {
+  COMPLETION_STATUSES as DEFAULT_COMPLETION_STATUSES,
   computeEfficiencyMetrics,
   EfficiencyMetricsPayload,
   hasVerifiableArtifactProof,
+  resolveProjectCompletionStatuses,
 } from './valueLedgerService';
 
 export interface GetEfficiencyOptions {
@@ -12,17 +14,6 @@ export interface GetEfficiencyOptions {
   period?: 'monthly' | 'all-time' | 'month' | 'quarter' | 'year' | 'week' | 'weekly' | 'custom';
   periodMultiplier?: number;
 }
-
-const DEFAULT_COMPLETION_STATUSES = new Set([
-  'complete',
-  'completed',
-  'done',
-  'closed',
-  'resolved',
-  'shipped',
-  'approved',
-  'published',
-]);
 
 const AUDIT_QUERY_CHUNK_SIZE = 200;
 
@@ -77,63 +68,10 @@ export async function getTenantEfficiencyMetrics(
 
   const projectList = projects || [];
 
-  // Build project-specific completion status lookup map
+  // Build project-specific completion status lookup map via shared resolver
   const projectCompletionMap = new Map<string, Set<string>>();
   for (const proj of projectList) {
-    const completionSet = new Set<string>(DEFAULT_COMPLETION_STATUSES);
-
-    const configuredCompletedBuckets = [
-      ...(Array.isArray(proj.settings?.completed_statuses) ? proj.settings.completed_statuses : []),
-      ...(Array.isArray(proj.settings?.sprint_metrics?.completed_statuses)
-        ? proj.settings.sprint_metrics.completed_statuses
-        : []),
-    ];
-    for (const s of configuredCompletedBuckets) {
-      if (typeof s === 'string' && s.trim()) {
-        completionSet.add(s.trim().toLowerCase());
-      }
-    }
-
-    const statuses: Array<{
-      id?: string;
-      label?: string;
-      is_completed?: boolean;
-      lifecycle_category?: string;
-    }> = Array.isArray(proj.settings?.statuses) ? proj.settings.statuses : [];
-
-    for (const s of statuses) {
-      const id = String(s?.id || '').trim().toLowerCase();
-      const label = String(s?.label || '').trim().toLowerCase();
-      const lifecycle = String(s?.lifecycle_category || '').trim().toLowerCase();
-
-      if (s?.is_completed === false || (lifecycle && lifecycle !== 'terminal')) {
-        if (id) completionSet.delete(id);
-        continue;
-      }
-
-      if (
-        s?.is_completed === true ||
-        lifecycle === 'terminal' ||
-        DEFAULT_COMPLETION_STATUSES.has(id) ||
-        DEFAULT_COMPLETION_STATUSES.has(label)
-      ) {
-        if (id) completionSet.add(id);
-      }
-    }
-
-    // Legacy fallback: include the final column on the board unless explicitly marked non-terminal
-    if (statuses.length > 0) {
-      const last = statuses[statuses.length - 1];
-      const lastLifecycle = String(last?.lifecycle_category || '').trim().toLowerCase();
-      if (
-        last?.id &&
-        last.is_completed !== false &&
-        (!lastLifecycle || lastLifecycle === 'terminal')
-      ) {
-        completionSet.add(String(last.id).trim().toLowerCase());
-      }
-    }
-    projectCompletionMap.set(proj.id, completionSet);
+    projectCompletionMap.set(proj.id, resolveProjectCompletionStatuses(proj.settings));
   }
 
   // 3. Resolve reporting period window in UTC to prevent local-timezone boundary shifts

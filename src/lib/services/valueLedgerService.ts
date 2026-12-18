@@ -73,7 +73,84 @@ const DEFAULT_VELOCITY_FACTOR = '+18%';
 export const ECOSYSTEM_NOTE =
   'Built to eliminate busywork. Spend your reclaimed hours building, not managing administrative overhead.';
 
-export const COMPLETION_STATUSES = new Set(['complete', 'completed', 'done', 'closed', 'resolved']);
+export const COMPLETION_STATUSES = new Set([
+  'complete',
+  'completed',
+  'done',
+  'closed',
+  'resolved',
+  'shipped',
+  'published',
+]);
+
+/**
+ * Resolves the set of terminal completion status IDs for a project's workflow settings.
+ * Explicit `is_completed` / `lifecycle_category` flags and configured `completed_statuses`
+ * buckets take precedence; legacy final-column fallback applies only when no status
+ * explicitly opts into completion and the final column is not explicitly non-terminal.
+ * Note: `approved` is intentionally excluded from built-in defaults so pre-publish gates
+ * (e.g. Marketing template's Approved -> Published) do not inflate completed totals.
+ */
+export function resolveProjectCompletionStatuses(projectSettings?: any): Set<string> {
+  const completionSet = new Set<string>(COMPLETION_STATUSES);
+
+  const configuredCompletedBuckets = [
+    ...(Array.isArray(projectSettings?.completed_statuses)
+      ? projectSettings.completed_statuses
+      : []),
+    ...(Array.isArray(projectSettings?.sprint_metrics?.completed_statuses)
+      ? projectSettings.sprint_metrics.completed_statuses
+      : []),
+  ];
+  for (const s of configuredCompletedBuckets) {
+    if (typeof s === 'string' && s.trim()) {
+      completionSet.add(s.trim().toLowerCase());
+    }
+  }
+
+  const statuses: Array<{
+    id?: string;
+    label?: string;
+    is_completed?: boolean;
+    lifecycle_category?: string;
+  }> = Array.isArray(projectSettings?.statuses) ? projectSettings.statuses : [];
+
+  let hasExplicitTerminal = false;
+  for (const s of statuses) {
+    const id = String(s?.id || '').trim().toLowerCase();
+    const label = String(s?.label || '').trim().toLowerCase();
+    const lifecycle = String(s?.lifecycle_category || '').trim().toLowerCase();
+
+    if (s?.is_completed === false || (lifecycle && lifecycle !== 'terminal')) {
+      if (id) completionSet.delete(id);
+      continue;
+    }
+
+    if (s?.is_completed === true || lifecycle === 'terminal') {
+      hasExplicitTerminal = true;
+      if (id) completionSet.add(id);
+      continue;
+    }
+
+    if (COMPLETION_STATUSES.has(id) || COMPLETION_STATUSES.has(label)) {
+      if (id) completionSet.add(id);
+    }
+  }
+
+  if (statuses.length > 0 && !hasExplicitTerminal) {
+    const last = statuses[statuses.length - 1];
+    const lastLifecycle = String(last?.lifecycle_category || '').trim().toLowerCase();
+    if (
+      last?.id &&
+      last.is_completed !== false &&
+      (!lastLifecycle || lastLifecycle === 'terminal')
+    ) {
+      completionSet.add(String(last.id).trim().toLowerCase());
+    }
+  }
+
+  return completionSet;
+}
 
 export const GIT_COMMIT_SHA_REGEX = /^(commit-|sha-)?[0-9a-f]{3,40}$/i;
 export const PR_URL_REGEX = /^https?:\/\/[^\s/$.?#].[^\s]*(\/pull\/|\/merge_requests?\/|\/pull-requests?\/)\d+/i;

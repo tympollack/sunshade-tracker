@@ -1,5 +1,9 @@
 import { supabaseAdmin } from '@/lib/db';
 import { fetchAllRows } from './postgrest-pagination';
+import {
+  COMPLETION_STATUSES as DEFAULT_COMPLETION_STATUSES,
+  resolveProjectCompletionStatuses,
+} from './valueLedgerService';
 
 export interface CalibratedWorkItem {
   id: string;
@@ -73,17 +77,6 @@ export interface CalibrationTelemetryOptions {
   simulatedRatio?: number;
 }
 
-const DEFAULT_COMPLETION_STATUSES = new Set([
-  'complete',
-  'completed',
-  'done',
-  'closed',
-  'resolved',
-  'shipped',
-  'approved',
-  'published',
-]);
-
 /**
  * Core backend aggregation service calculating telemetric estimation calibration.
  * Compares planned envelopes (points * velocity ratio) against actual effort (time logs & cycle times).
@@ -129,8 +122,11 @@ export async function getEstimationCalibrationTelemetry(
   if (typeof projectQuery.is === 'function') {
     projectQuery = projectQuery.is('deleted_at', null);
   }
+  if (typeof projectQuery.order === 'function') {
+    projectQuery = projectQuery.order('id', { ascending: true });
+  }
 
-  const { data: projects, error: projErr } = await projectQuery;
+  const { data: projects, error: projErr } = await fetchAllRows(projectQuery);
   if (projErr) {
     throw new Error(`Failed to load projects for workspace: ${projErr.message}`);
   }
@@ -141,20 +137,7 @@ export async function getEstimationCalibrationTelemetry(
 
   for (const proj of projectList) {
     projectMap.set(proj.id, proj);
-    const completionSet = new Set<string>(DEFAULT_COMPLETION_STATUSES);
-    const statuses: Array<{ id?: string; label?: string }> = proj.settings?.statuses || [];
-    for (const s of statuses) {
-      const id = String(s.id || '').toLowerCase();
-      const label = String(s.label || '').toLowerCase();
-      if (DEFAULT_COMPLETION_STATUSES.has(id) || DEFAULT_COMPLETION_STATUSES.has(label)) {
-        completionSet.add(id);
-      }
-    }
-    if (statuses.length > 0) {
-      const last = statuses[statuses.length - 1];
-      if (last?.id) completionSet.add(String(last.id).toLowerCase());
-    }
-    projectCompletionMap.set(proj.id, completionSet);
+    projectCompletionMap.set(proj.id, resolveProjectCompletionStatuses(proj.settings));
   }
 
   // 3. Resolve reporting window in UTC

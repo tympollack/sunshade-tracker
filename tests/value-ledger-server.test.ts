@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, beforeEach, beforeAll, afterAll } from 'vitest';
 import { NextRequest } from 'next/server';
 import { getTenantEfficiencyMetrics } from '@/lib/services/valueLedgerServer';
+import { getEstimationCalibrationTelemetry } from '@/lib/services/estimationCalibrationService';
+import { SCHEMA_TEMPLATES } from '@/lib/schema-templates';
 import { GET as getEfficiencyRouteHandler } from '@/app/api/v1/tenants/efficiency/route';
 import { supabaseAdmin } from '@/lib/db';
 import { authenticate } from '@/lib/auth-guard';
@@ -741,5 +743,227 @@ describe('Value Ledger Server Aggregator & API Route', () => {
     expect(result.dateRange.startDate).toBe('2026-10-01T00:00:00.000Z');
     expect(result.dateRange.endDate).toBe('2026-10-31T23:59:59.999Z');
     expect(result.kpis.completedItemsCount).toBe(1);
+  });
+
+  it('excludes pre-publish "approved" deliverables in the Marketing template while counting "published" across both statement and calibration', async () => {
+    const marketingTemplate = SCHEMA_TEMPLATES.find((t) => t.id === 'marketing')!;
+    const marketingProject = {
+      id: 'proj-mkt',
+      slug: 'marketing-ops',
+      name: 'Marketing Ops',
+      settings: marketingTemplate.settings,
+    };
+
+    const items = [
+      {
+        id: 'mkt-approved',
+        project_id: 'proj-mkt',
+        parent_id: null,
+        external_ref_id: 'MKT-1',
+        item_type: 'deliverable',
+        title: 'Scheduled blog post',
+        status: 'approved',
+        created_at: '2026-10-10T10:00:00.000Z',
+        updated_at: '2026-10-10T10:00:00.000Z',
+        metadata: { story_points: 5 },
+      },
+      {
+        id: 'mkt-published',
+        project_id: 'proj-mkt',
+        parent_id: null,
+        external_ref_id: 'MKT-2',
+        item_type: 'deliverable',
+        title: 'Published blog post',
+        status: 'published',
+        created_at: '2026-10-12T10:00:00.000Z',
+        updated_at: '2026-10-12T10:00:00.000Z',
+        metadata: { story_points: 3 },
+      },
+    ];
+
+    (supabaseAdmin.from as any).mockImplementation((table: string) => {
+      if (table === 'tenants') {
+        return {
+          select: () => ({
+            eq: () => ({
+              is: () => ({
+                maybeSingle: async () => ({ data: mockTenant, error: null }),
+              }),
+            }),
+          }),
+        };
+      }
+      if (table === 'projects') {
+        return {
+          select: () => ({
+            eq: () => ({
+              is: () => Promise.resolve({ data: [marketingProject], error: null }),
+            }),
+          }),
+        };
+      }
+      if (table === 'work_items') {
+        return {
+          select: () => ({
+            eq: () => ({
+              is: () => Promise.resolve({ data: items, error: null }),
+            }),
+          }),
+        };
+      }
+      if (table === 'work_item_time_logs') {
+        return {
+          select: () => ({
+            eq: () => ({
+              in: () => Promise.resolve({ data: [], error: null }),
+            }),
+          }),
+        };
+      }
+      return {
+        select: () => ({
+          eq: () => ({
+            in: () => ({
+              order: () => Promise.resolve({ data: [], error: null }),
+            }),
+          }),
+        }),
+      };
+    });
+
+    const statement = await getTenantEfficiencyMetrics('pym-energy', {
+      startDate: '2026-10-01T00:00:00.000Z',
+      endDate: '2026-10-31T23:59:59.999Z',
+    });
+    const calibration = await getEstimationCalibrationTelemetry('pym-energy', {
+      startDate: '2026-10-01T00:00:00.000Z',
+      endDate: '2026-10-31T23:59:59.999Z',
+    });
+
+    expect(statement.kpis.completedItemsCount).toBe(1);
+    expect(calibration.totalItems).toBe(1);
+    expect(calibration.projects[0].items.map((i) => i.externalRefId)).toEqual(['MKT-2']);
+  });
+
+  it('aligns statement summary and calibration on custom terminal statuses before a non-terminal final column', async () => {
+    const customWorkflowProject = {
+      id: 'proj-deploy',
+      slug: 'deploy-flow',
+      name: 'Deploy Flow',
+      settings: {
+        statuses: [
+          { id: 'todo', label: 'To Do', lifecycle_category: 'unstarted' },
+          { id: 'deployed', label: 'Deployed', lifecycle_category: 'terminal' },
+          { id: 'follow_up', label: 'Follow-up', is_completed: false },
+        ],
+      },
+    };
+
+    const items = [
+      {
+        id: 'dep-1',
+        project_id: 'proj-deploy',
+        parent_id: null,
+        external_ref_id: 'DEP-1',
+        item_type: 'task',
+        title: 'Deploy service',
+        status: 'deployed',
+        created_at: '2026-09-01T10:00:00.000Z',
+        updated_at: '2026-10-15T10:00:00.000Z',
+        metadata: { story_points: 5 },
+      },
+      {
+        id: 'dep-2',
+        project_id: 'proj-deploy',
+        parent_id: null,
+        external_ref_id: 'DEP-2',
+        item_type: 'task',
+        title: 'Follow up ticket',
+        status: 'follow_up',
+        created_at: '2026-10-15T10:00:00.000Z',
+        updated_at: '2026-10-15T10:00:00.000Z',
+        metadata: { story_points: 2 },
+      },
+    ];
+
+    const auditLogs = [
+      {
+        item_id: 'dep-1',
+        changed_fields: { status: { before: 'todo', after: 'deployed' } },
+        created_at: '2026-10-15T10:00:00.000Z',
+      },
+      {
+        item_id: 'dep-2',
+        changed_fields: { status: { before: 'deployed', after: 'follow_up' } },
+        created_at: '2026-10-15T12:00:00.000Z',
+      },
+    ];
+
+    (supabaseAdmin.from as any).mockImplementation((table: string) => {
+      if (table === 'tenants') {
+        return {
+          select: () => ({
+            eq: () => ({
+              is: () => ({
+                maybeSingle: async () => ({ data: mockTenant, error: null }),
+              }),
+            }),
+          }),
+        };
+      }
+      if (table === 'projects') {
+        return {
+          select: () => ({
+            eq: () => ({
+              is: () => Promise.resolve({ data: [customWorkflowProject], error: null }),
+            }),
+          }),
+        };
+      }
+      if (table === 'work_items') {
+        return {
+          select: () => ({
+            eq: () => ({
+              is: () => Promise.resolve({ data: items, error: null }),
+            }),
+          }),
+        };
+      }
+      if (table === 'audit_logs') {
+        return {
+          select: () => ({
+            eq: () => ({
+              in: () => ({
+                order: () => Promise.resolve({ data: auditLogs, error: null }),
+              }),
+            }),
+          }),
+        };
+      }
+      if (table === 'work_item_time_logs') {
+        return {
+          select: () => ({
+            eq: () => ({
+              in: () => Promise.resolve({ data: [], error: null }),
+            }),
+          }),
+        };
+      }
+      return { select: () => ({ eq: () => ({ is: () => Promise.resolve({ data: [], error: null }) }) }) };
+    });
+
+    const statement = await getTenantEfficiencyMetrics('pym-energy', {
+      startDate: '2026-10-01T00:00:00.000Z',
+      endDate: '2026-10-31T23:59:59.999Z',
+    });
+    const calibration = await getEstimationCalibrationTelemetry('pym-energy', {
+      startDate: '2026-10-01T00:00:00.000Z',
+      endDate: '2026-10-31T23:59:59.999Z',
+    });
+
+    expect(statement.kpis.completedItemsCount).toBe(1);
+    expect(calibration.totalItems).toBe(1);
+    expect(calibration.totalPoints).toBe(5);
+    expect(calibration.projects[0].items.map((i) => i.externalRefId)).toEqual(['DEP-1']);
   });
 });
