@@ -641,4 +641,113 @@ describe('Historical Sprint Aggregates & Lazy-Loading (TRK-24)', () => {
     expect(portfolioPointsEl.textContent).not.toContain('32 items');
     expect(screen.getByTestId('lazy-load-btn-Sprint 2026-Q3').textContent).toContain('Load 8 Archived Items');
   });
+
+  it('deduplicates a settings-only UUID sprint passed both unscoped and project-scoped in All Projects mode', () => {
+    const uuidId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const unscopedSettingsUuidSprint: SprintDefinition = {
+      id: uuidId,
+      name: 'Sprint 2026-Q1',
+      status: 'completed',
+      is_active: false,
+      committed_points: 24,
+      metadata: {
+        summary: {
+          total_tasks: 12,
+          completed_tasks: 12,
+          committed_points: 24,
+          completed_points: 24,
+          velocity: 24,
+          closed_at: '2026-03-31T23:59:59.000Z',
+        },
+      },
+    };
+    const scopedSettingsUuidSprint: SprintDefinition = {
+      ...unscopedSettingsUuidSprint,
+      project_id: 'proj-a',
+    };
+
+    const loadedItems = Array.from({ length: 12 }, (_, idx) => ({
+      id: `item-q1-a-${idx}`,
+      tenant_id: 't-1',
+      project_id: 'proj-a',
+      sprint_id: uuidId,
+      item_type: 'task',
+      status: 'complete',
+      title: `Q1 Task ${idx + 1}`,
+      order_index: (idx + 1) * 1000,
+      created_at: '2026-01-01T00:00:00.000Z',
+      updated_at: '2026-03-31T00:00:00.000Z',
+      metadata: { sprint: 'Sprint 2026-Q1', sprint_id: uuidId, story_points: 2 },
+    })) as any[];
+
+    render(
+      <SprintViewContainer
+        items={loadedItems}
+        projectSettings={{
+          ...sampleSettings,
+          sprint_settings: { sprints: [unscopedSettingsUuidSprint] },
+        }}
+        isReadOnly={false}
+        pointMode="granular"
+        handlePointModeChange={vi.fn()}
+        sprintViewMode="flat"
+        setSprintViewMode={vi.fn()}
+        handleToggleCollapseAllSprints={vi.fn()}
+        collapsedSprints={new Set()}
+        toggleSprintCollapse={vi.fn()}
+        handleToggleHideCompletedSprints={vi.fn()}
+        hideCompletedSprints={false}
+        hiddenCompletedSprintsCount={0}
+        statusFilterOptions={[]}
+        effectiveSprintStatuses={['not_started', 'in_progress', 'complete']}
+        setSprintSelectedStatuses={vi.fn()}
+        levelFilterOptions={[]}
+        effectiveSprintLevels={['story', 'task']}
+        setSprintSelectedLevels={vi.fn()}
+        sprintSortBy="order_index"
+        setSprintSortBy={vi.fn()}
+        setIsManageSprintsOpen={vi.fn()}
+        visibleSprints={['Sprint 2026-Q1']}
+        availableSprints={['Sprint 2026-Q1']}
+        availableSprintDefs={[unscopedSettingsUuidSprint]}
+        allSprintDefs={[scopedSettingsUuidSprint]}
+        filterSprintItems={(list) => list}
+        sprintComparator={() => 0}
+        selectedItemIds={new Set()}
+        handleToggleSelectItem={vi.fn()}
+        handleSelectAllInPool={vi.fn()}
+        activeSprintPopover={null}
+        setActiveSprintPopover={vi.fn()}
+        setEditingItem={vi.fn()}
+        getItemHierarchy={() => sampleSettings.hierarchy}
+        getItemStatuses={() => sampleSettings.statuses}
+        deviations={[]}
+        setFocusedDeviationId={vi.fn()}
+        setIsReconciliationModalOpen={vi.fn()}
+        isAllProjects={true}
+        allProjects={[
+          {
+            id: 'proj-a',
+            slug: 'proj-a',
+            name: 'Proj A',
+            settings: {
+              ...sampleSettings,
+              sprint_settings: { sprints: [unscopedSettingsUuidSprint] },
+            },
+          },
+        ]}
+        handleUpdateStatus={vi.fn()}
+        handleUpdateItemSprint={vi.fn()}
+        onLazyLoadSprint={vi.fn()}
+        coldCount={0}
+      />
+    );
+
+    const pointsEl = screen.getByTestId('sprint-points-Sprint 2026-Q1');
+    expect(pointsEl.textContent).toContain('12 items');
+    expect(pointsEl.textContent).not.toContain('24 items');
+    expect(screen.queryByTestId('sprint-frozen-badge-Sprint 2026-Q1')).toBeNull();
+    expect(screen.queryByTestId('sprint-partial-lazy-banner-Sprint 2026-Q1')).toBeNull();
+    expect(screen.queryByTestId('lazy-load-btn-Sprint 2026-Q1')).toBeNull();
+  });
 });

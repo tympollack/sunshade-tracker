@@ -119,15 +119,25 @@ function dedupeSummarizedSprintDefs(
   isAllProjects = false
 ): SprintDefinition[] {
   const summarized = defs.filter((d) => Boolean(d.metadata?.summary));
+  const projectScopedIds = new Set(
+    summarized
+      .filter((d) => Boolean(d.project_id) && Boolean(d.id) && d.id !== d.name)
+      .map((d) => d.id as string)
+  );
   const projectScopedNames = new Set(
     summarized.filter((d) => Boolean(d.project_id)).map((d) => d.name)
   );
   const byCanonicalKey = new Map<string, SprintDefinition>();
   for (const d of summarized) {
-    // Drop unscoped legacy settings overlays when a project-scoped summary exists
-    // for the same sprint name (e.g. merged portfolio settings alongside project defs).
-    if (isAllProjects && !d.project_id && !isRelationalSprintDef(d) && projectScopedNames.has(d.name)) {
-      continue;
+    // Drop unscoped copies (e.g. merged portfolio settings / availableSprintDefs)
+    // when a project-scoped definition for the same ID or legacy name is present.
+    if (isAllProjects && !d.project_id) {
+      if (d.id && d.id !== d.name && projectScopedIds.has(d.id)) {
+        continue;
+      }
+      if (!isRelationalSprintDef(d) && projectScopedNames.has(d.name)) {
+        continue;
+      }
     }
     // Reconcile legacy (settings) and relational (UUID) definitions of the same
     // project sprint by project + name; distinct project sprints stay separate.
