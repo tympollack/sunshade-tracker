@@ -107,16 +107,51 @@ export interface SprintViewContainerProps {
   projectSlug?: string;
 }
 
-function dedupeSummarizedSprintDefs(defs: SprintDefinition[]): SprintDefinition[] {
+const UUID_SPRINT_ID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isRelationalSprintDef(def: SprintDefinition): boolean {
+  return Boolean(def.id && def.id !== def.name && UUID_SPRINT_ID_REGEX.test(def.id));
+}
+
+function dedupeSummarizedSprintDefs(
+  defs: SprintDefinition[],
+  isAllProjects = false
+): SprintDefinition[] {
+  const summarized = defs.filter((d) => Boolean(d.metadata?.summary));
+  const projectScopedIds = new Set(
+    summarized
+      .filter((d) => Boolean(d.project_id) && Boolean(d.id) && d.id !== d.name)
+      .map((d) => d.id as string)
+  );
+  const projectScopedNames = new Set(
+    summarized.filter((d) => Boolean(d.project_id)).map((d) => d.name)
+  );
   const byCanonicalKey = new Map<string, SprintDefinition>();
-  for (const d of defs) {
-    if (!d.metadata?.summary) continue;
-    const key =
-      d.id && d.id !== d.name
-        ? `id:${d.id}`
-        : `scope:${d.project_id || 'workspace'}:${d.name}`;
+  for (const d of summarized) {
+    // Drop unscoped copies (e.g. merged portfolio settings / availableSprintDefs)
+    // when a project-scoped definition for the same ID or legacy name is present.
+    if (isAllProjects && !d.project_id) {
+      if (d.id && d.id !== d.name && projectScopedIds.has(d.id)) {
+        continue;
+      }
+      if (!isRelationalSprintDef(d) && projectScopedNames.has(d.name)) {
+        continue;
+      }
+    }
+    // Reconcile legacy (settings) and relational (UUID) definitions of the same
+    // project sprint by project + name; distinct project sprints stay separate.
+    const key = isAllProjects
+      ? `scope:${d.project_id || 'workspace'}:${d.name}`
+      : `name:${d.name}`;
     const existing = byCanonicalKey.get(key);
-    if (!existing || (!existing.project_id && d.project_id)) {
+    if (
+      !existing ||
+      (isRelationalSprintDef(d) && !isRelationalSprintDef(existing)) ||
+      (isRelationalSprintDef(d) === isRelationalSprintDef(existing) &&
+        !existing.project_id &&
+        d.project_id)
+    ) {
       byCanonicalKey.set(key, d);
     }
   }
@@ -327,7 +362,7 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
             allKnownSprintIds,
           })
         ).length;
-        const defsWithSummary = dedupeSummarizedSprintDefs(matchingDefs);
+        const defsWithSummary = dedupeSummarizedSprintDefs(matchingDefs, isAllProjects);
         const totalTasks =
           defsWithSummary.length > 0
             ? defsWithSummary.reduce((sum, d) => sum + (d.metadata?.summary?.total_tasks || 0), 0)
@@ -342,20 +377,30 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
   };
 
   const allKnownSprintDefs = React.useMemo(() => {
+    const currentProjectId = !isAllProjects
+      ? allProjects.find((p) => p.slug === projectSlug)?.id
+      : undefined;
     const combined: SprintDefinition[] = [
       ...allSprintDefs,
       ...availableSprintDefs,
-      ...(projectSettings.sprint_settings?.sprints || []),
     ];
     if (isAllProjects) {
-      for (const proj of allProjects) {
-        for (const s of proj.settings?.sprint_settings?.sprints || []) {
-          combined.push({ ...s, project_id: s.project_id || proj.id });
+      if (allProjects.length > 0) {
+        for (const proj of allProjects) {
+          for (const s of proj.settings?.sprint_settings?.sprints || []) {
+            combined.push({ ...s, project_id: s.project_id || proj.id });
+          }
         }
+      } else {
+        combined.push(...(projectSettings.sprint_settings?.sprints || []));
+      }
+    } else {
+      for (const s of projectSettings.sprint_settings?.sprints || []) {
+        combined.push(currentProjectId ? { ...s, project_id: s.project_id || currentProjectId } : s);
       }
     }
     return combined;
-  }, [allSprintDefs, availableSprintDefs, projectSettings.sprint_settings?.sprints, isAllProjects, allProjects]);
+  }, [allSprintDefs, availableSprintDefs, projectSettings.sprint_settings?.sprints, isAllProjects, allProjects, projectSlug]);
 
   const allKnownSprintIds = React.useMemo(() => {
     const ids = new Set<string>();
@@ -758,7 +803,7 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
           const hasAnyCompletedDef = matchingDefs.some(
             (d) => getEffectiveSprintStatus(d) === 'completed'
           );
-          const defsWithSummary = dedupeSummarizedSprintDefs(matchingDefs);
+          const defsWithSummary = dedupeSummarizedSprintDefs(matchingDefs, isAllProjects);
           const summary =
             defsWithSummary.length === 0
               ? undefined

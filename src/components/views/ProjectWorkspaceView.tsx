@@ -182,6 +182,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   const lastSyncedAtRef = useRef<string | null>(initialCache?.latestAt || null);
   const isPollingDeltaRef = useRef(false);
   const hasLoadedColdArchiveRef = useRef(false);
+  const autoColdArchiveAttemptKeyRef = useRef<string | null>(null);
   const projectSettingsRef = useRef<ProjectSettings>(initialCache?.settings || DEFAULT_PROJECT_SETTINGS);
 
   const setItems: React.Dispatch<React.SetStateAction<WorkItem[]>> = useCallback(
@@ -1321,6 +1322,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     setDismissedBoardDeviationBanner(false);
     lastSprintInitializedProjectRef.current = null;
     hasLoadedColdArchiveRef.current = false;
+    autoColdArchiveAttemptKeyRef.current = null;
     lastSyncedAtRef.current = null;
   }, [projectSlug]);
 
@@ -1668,6 +1670,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   const loadColdArchive = useCallback(async () => {
     if (isLoadingColdArchive) return;
     setIsLoadingColdArchive(true);
+    autoColdArchiveAttemptKeyRef.current = `${tenantSlug}:${projectSlug}`;
     try {
       const url = isAllProjects
         ? `/api/v1/items?all_projects=true&tenant_slug=${tenantSlug}&include_cold_archive=true&include_archived=true`
@@ -1684,6 +1687,9 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
           lastSyncedAtRef.current = data.latest_at;
         }
       }
+    } catch (err) {
+      // Preserve coldCount so the manual load button remains available for retry.
+      console.error('Failed to load cold archive:', err);
     } finally {
       setIsLoadingColdArchive(false);
     }
@@ -1727,6 +1733,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       !hideCompletedSprints &&
       coldCount > 0 &&
       !hasLoadedColdArchiveRef.current &&
+      autoColdArchiveAttemptKeyRef.current !== activeKey &&
       !isLoadingColdArchive &&
       itemsLoadedKey === activeKey
     ) {
