@@ -107,6 +107,22 @@ export interface SprintViewContainerProps {
   projectSlug?: string;
 }
 
+function dedupeSummarizedSprintDefs(defs: SprintDefinition[]): SprintDefinition[] {
+  const byCanonicalKey = new Map<string, SprintDefinition>();
+  for (const d of defs) {
+    if (!d.metadata?.summary) continue;
+    const key =
+      d.id && d.id !== d.name
+        ? `id:${d.id}`
+        : `scope:${d.project_id || 'workspace'}:${d.name}`;
+    const existing = byCanonicalKey.get(key);
+    if (!existing || (!existing.project_id && d.project_id)) {
+      byCanonicalKey.set(key, d);
+    }
+  }
+  return Array.from(byCanonicalKey.values());
+}
+
 export function SprintViewContainer(props: SprintViewContainerProps) {
   const {
     items,
@@ -311,7 +327,7 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
             allKnownSprintIds,
           })
         ).length;
-        const defsWithSummary = matchingDefs.filter((d) => Boolean(d.metadata?.summary));
+        const defsWithSummary = dedupeSummarizedSprintDefs(matchingDefs);
         const totalTasks =
           defsWithSummary.length > 0
             ? defsWithSummary.reduce((sum, d) => sum + (d.metadata?.summary?.total_tasks || 0), 0)
@@ -742,7 +758,7 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
           const hasAnyCompletedDef = matchingDefs.some(
             (d) => getEffectiveSprintStatus(d) === 'completed'
           );
-          const defsWithSummary = matchingDefs.filter((d) => Boolean(d.metadata?.summary));
+          const defsWithSummary = dedupeSummarizedSprintDefs(matchingDefs);
           const summary =
             defsWithSummary.length === 0
               ? undefined

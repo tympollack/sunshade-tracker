@@ -375,4 +375,86 @@ describe('Historical Sprint Aggregates & Lazy-Loading (TRK-24)', () => {
     });
     expect(onLazyLoadSprint).toHaveBeenCalledWith('Sprint 2026-Q4');
   });
+
+  it('deduplicates identical sprint summaries passed through both allSprintDefs and availableSprintDefs', async () => {
+    const onLazyLoadSprint = vi.fn().mockResolvedValue(undefined);
+    const toggleSprintCollapse = vi.fn();
+
+    const sprintItems = Array.from({ length: 12 }, (_, idx) => ({
+      id: `item-q2-${idx}`,
+      tenant_id: 't-1',
+      project_id: 'proj-a',
+      sprint_id: 'sprint-2026-q2',
+      item_type: 'task',
+      status: 'complete',
+      title: `Task ${idx + 1}`,
+      order_index: (idx + 1) * 1000,
+      created_at: '2026-06-01T00:00:00.000Z',
+      updated_at: '2026-06-30T00:00:00.000Z',
+      metadata: { sprint: 'Sprint 2026-Q2', sprint_id: 'sprint-2026-q2', story_points: 3 },
+    })) as any[];
+
+    const q2Def: SprintDefinition = {
+      ...completedSprintWithFrozenSummary,
+      project_id: 'proj-a',
+    };
+
+    render(
+      <SprintViewContainer
+        items={sprintItems}
+        projectSettings={sampleSettings}
+        isReadOnly={false}
+        pointMode="granular"
+        handlePointModeChange={vi.fn()}
+        sprintViewMode="flat"
+        setSprintViewMode={vi.fn()}
+        handleToggleCollapseAllSprints={vi.fn()}
+        collapsedSprints={new Set()} // Expanded with all 12 items loaded
+        toggleSprintCollapse={toggleSprintCollapse}
+        handleToggleHideCompletedSprints={vi.fn()}
+        hideCompletedSprints={false}
+        hiddenCompletedSprintsCount={0}
+        statusFilterOptions={[]}
+        effectiveSprintStatuses={['not_started', 'in_progress', 'complete']}
+        setSprintSelectedStatuses={vi.fn()}
+        levelFilterOptions={[]}
+        effectiveSprintLevels={['story', 'task']}
+        setSprintSelectedLevels={vi.fn()}
+        sprintSortBy="order_index"
+        setSprintSortBy={vi.fn()}
+        setIsManageSprintsOpen={vi.fn()}
+        visibleSprints={['Sprint 2026-Q2']}
+        availableSprints={['Sprint 2026-Q2']}
+        availableSprintDefs={[q2Def]}
+        allSprintDefs={[q2Def]}
+        filterSprintItems={(list) => list}
+        sprintComparator={() => 0}
+        selectedItemIds={new Set()}
+        handleToggleSelectItem={vi.fn()}
+        handleSelectAllInPool={vi.fn()}
+        activeSprintPopover={null}
+        setActiveSprintPopover={vi.fn()}
+        setEditingItem={vi.fn()}
+        getItemHierarchy={() => sampleSettings.hierarchy}
+        getItemStatuses={() => sampleSettings.statuses}
+        deviations={[]}
+        setFocusedDeviationId={vi.fn()}
+        setIsReconciliationModalOpen={vi.fn()}
+        isAllProjects={true}
+        allProjects={[{ id: 'proj-a', slug: 'proj-a', name: 'Proj A' }]}
+        handleUpdateStatus={vi.fn()}
+        handleUpdateItemSprint={vi.fn()}
+        onLazyLoadSprint={onLazyLoadSprint}
+        coldCount={0}
+      />
+    );
+
+    // Must count 12 items (not 24) and hide the partial lazy-load prompt + (Frozen) badge
+    const pointsEl = screen.getByTestId('sprint-points-Sprint 2026-Q2');
+    expect(pointsEl.textContent).toContain('12 items');
+    expect(pointsEl.textContent).not.toContain('24 items');
+    expect(screen.queryByTestId('sprint-frozen-badge-Sprint 2026-Q2')).toBeNull();
+    expect(screen.queryByTestId('sprint-partial-lazy-banner-Sprint 2026-Q2')).toBeNull();
+    expect(screen.queryByTestId('lazy-load-btn-Sprint 2026-Q2')).toBeNull();
+  });
 });
