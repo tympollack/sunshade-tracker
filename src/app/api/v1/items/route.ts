@@ -79,14 +79,28 @@ async function fetchAllRows<T = any>(queryBuilder: any): Promise<{ data: T[]; er
 /**
  * Resolves a sprint target string (either UUID or name) to a Set of matching
  * identifiers across relational tracker.sprints and project settings.
+ * In portfolio mode (`!projectId`), expands resolved sprint names across all
+ * sibling projects so shared sprint names (e.g. "Sprint 2026-Q3") load all projects' items.
  */
 async function resolveSprintIdentifiers(
   tenantId: string,
   targetSprint: string,
   projectId?: string,
-  projectSettings?: any
+  projectSettingsOrList?: any
 ): Promise<Set<string>> {
   const ids = new Set<string>([targetSprint]);
+  const resolvedNames = new Set<string>();
+  const settingsList: any[] = Array.isArray(projectSettingsOrList)
+    ? projectSettingsOrList
+    : projectSettingsOrList
+    ? [projectSettingsOrList]
+    : [];
+
+  const isTargetUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(targetSprint);
+  if (!isTargetUuid) {
+    resolvedNames.add(targetSprint);
+  }
+
   try {
     const sprintTable = supabaseAdmin.from('sprints');
     if (sprintTable && typeof sprintTable.select === 'function') {
@@ -94,37 +108,73 @@ async function resolveSprintIdentifiers(
       if (projectId && typeof query.eq === 'function') {
         query = query.eq('project_id', projectId);
       }
-      if (typeof query.or === 'function') {
-        const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(targetSprint);
-        if (isUuid) {
-          query = query.or(`id.eq.${targetSprint},name.eq."${targetSprint.replace(/"/g, '\\"')}"`);
-        } else {
-          // Double-quote PostgREST string literal to allow punctuated names (e.g. "Sprint (Q4)") while escaping internal quotes
-          const escaped = targetSprint.replace(/"/g, '\\"');
-          query = query.or(`id.eq."${escaped}",name.eq."${escaped}"`);
-        }
+      if (isTargetUuid && typeof query.or === 'function') {
+        const escaped = targetSprint.replace(/"/g, '\\"');
+        query = query.or(`id.eq.${targetSprint},name.eq."${escaped}"`);
+      } else if (!isTargetUuid && typeof query.eq === 'function') {
+        query = query.eq('name', targetSprint);
       }
       const res = await query;
       if (Array.isArray(res?.data)) {
         res.data.forEach((r: any) => {
           if (r.id) ids.add(String(r.id));
-          if (r.name) ids.add(String(r.name));
+          if (r.name) {
+            ids.add(String(r.name));
+            resolvedNames.add(String(r.name));
+          }
         });
+      }
+
+      // In portfolio mode, if the target was a single project's sprint UUID, resolve sibling projects' sprints sharing the same name
+      if (!projectId && isTargetUuid && resolvedNames.size > 0) {
+        for (const sName of Array.from(resolvedNames)) {
+          let siblingQuery: any = sprintTable.select('id, name').eq('tenant_id', tenantId);
+          if (typeof siblingQuery.eq === 'function') {
+            siblingQuery = siblingQuery.eq('name', sName);
+            const siblingRes = await siblingQuery;
+            if (Array.isArray(siblingRes?.data)) {
+              siblingRes.data.forEach((r: any) => {
+                if (r.id) ids.add(String(r.id));
+                if (r.name) ids.add(String(r.name));
+              });
+            }
+          }
+        }
       }
     }
   } catch {
     // Non-fatal, check project settings sprints
   }
 
-  // Check project settings sprint definitions
-  const settingsSprints = projectSettings?.sprint_settings?.sprints;
-  if (Array.isArray(settingsSprints)) {
+  // Check project settings sprint definitions (first pass to discover matching names, second pass to expand across portfolio)
+  for (const settings of settingsList) {
+    const settingsSprints = settings?.sprint_settings?.sprints;
+    if (!Array.isArray(settingsSprints)) continue;
     settingsSprints.forEach((s: any) => {
       if (s.id === targetSprint || s.name === targetSprint) {
         if (s.id) ids.add(String(s.id));
-        if (s.name) ids.add(String(s.name));
+        if (s.name) {
+          ids.add(String(s.name));
+          resolvedNames.add(String(s.name));
+        }
       }
     });
+  }
+
+  if (resolvedNames.size > 0) {
+    for (const settings of settingsList) {
+      const settingsSprints = settings?.sprint_settings?.sprints;
+      if (!Array.isArray(settingsSprints)) continue;
+      settingsSprints.forEach((s: any) => {
+        if (
+          (s.name && resolvedNames.has(String(s.name))) ||
+          (s.id && ids.has(String(s.id)))
+        ) {
+          if (s.id) ids.add(String(s.id));
+          if (s.name) ids.add(String(s.name));
+        }
+      });
+    }
   }
 
   return ids;
@@ -132,10 +182,12 @@ async function resolveSprintIdentifiers(
 
 function isItemInTargetSprint(it: WorkItem, targetSet: Set<string>): boolean {
   const sprintName = it.metadata?.sprint;
-  const sprintId = it.metadata?.sprint_id;
+  const metaSprintId = it.metadata?.sprint_id;
+  const topSprintId = it.sprint_id;
   return Boolean(
-    (sprintName && targetSet.has(sprintName)) ||
-    (sprintId && targetSet.has(sprintId))
+    (sprintName && targetSet.has(String(sprintName))) ||
+    (metaSprintId && targetSet.has(String(metaSprintId))) ||
+    (topSprintId && targetSet.has(String(topSprintId)))
   );
 }
 
@@ -290,6 +342,7 @@ export async function GET(req: NextRequest) {
     // Build project completion sets for workspace projects to support custom completion statuses
     const projectCompletionMap = new Map<string, Set<string>>();
     const activeSprintsByProject = new Map<string, Set<string>>();
+    const tenantProjectSettingsList: any[] = [];
     let earliestActiveSprintStartMs: number | null = null;
 
     try {
@@ -302,6 +355,7 @@ export async function GET(req: NextRequest) {
         const { data: tenantProjects } = await projsQuery;
         if (Array.isArray(tenantProjects)) {
           tenantProjects.forEach((p: any) => {
+            if (p.settings) tenantProjectSettingsList.push(p.settings);
             projectCompletionMap.set(p.id, getCompletedStatusSet(p.settings?.statuses));
             const settingsSprints = p.settings?.sprint_settings?.sprints;
             if (Array.isArray(settingsSprints)) {
@@ -371,13 +425,13 @@ export async function GET(req: NextRequest) {
       if (!isItemCompleted(it.status, completionSet)) return false;
 
       const sprintName = it.metadata?.sprint;
-      const sprintId = it.metadata?.sprint_id;
+      const sprintId = it.sprint_id || it.metadata?.sprint_id;
       if (sprintName || sprintId) {
         const activeSet = it.project_id ? activeSprintsByProject.get(it.project_id) : undefined;
         const isActive = Boolean(
           activeSet && (
             (sprintName && activeSet.has(sprintName)) ||
-            (sprintId && activeSet.has(sprintId))
+            (sprintId && activeSet.has(String(sprintId)))
           )
         );
         return !isActive;
@@ -485,7 +539,12 @@ export async function GET(req: NextRequest) {
     const isTargetingSprint = Boolean(targetSprint);
     let targetSprintSet = new Set<string>();
     if (isTargetingSprint) {
-      targetSprintSet = await resolveSprintIdentifiers(authCtx.tenant.id, targetSprint!);
+      targetSprintSet = await resolveSprintIdentifiers(
+        authCtx.tenant.id,
+        targetSprint!,
+        undefined,
+        tenantProjectSettingsList
+      );
       allPortfolioItems = allPortfolioItems.filter((it) => isItemInTargetSprint(it, targetSprintSet));
     }
 
@@ -716,11 +775,11 @@ export async function GET(req: NextRequest) {
   const isProjectItemCold = (it: WorkItem): boolean => {
     if (!isItemCompleted(it.status, projectCompletedStatuses)) return false;
     const sprintName = it.metadata?.sprint;
-    const sprintId = it.metadata?.sprint_id;
+    const sprintId = it.sprint_id || it.metadata?.sprint_id;
     if (sprintName || sprintId) {
       const isActive = Boolean(
         (sprintName && activeSprints.has(sprintName)) ||
-        (sprintId && activeSprints.has(sprintId))
+        (sprintId && activeSprints.has(String(sprintId)))
       );
       return !isActive;
     }

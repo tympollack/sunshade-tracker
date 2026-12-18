@@ -100,8 +100,27 @@ export interface SprintViewContainerProps {
   availableSprintDefs?: SprintDefinition[];
   allSprintDefs?: SprintDefinition[];
   onLazyLoadSprint?: (sprintIdentifier: string) => Promise<void>;
+  coldCount?: number;
+  isLoadingColdArchive?: boolean;
+  onLoadColdArchive?: () => Promise<void> | void;
   tenantSlug?: string;
   projectSlug?: string;
+}
+
+function dedupeSummarizedSprintDefs(defs: SprintDefinition[]): SprintDefinition[] {
+  const byCanonicalKey = new Map<string, SprintDefinition>();
+  for (const d of defs) {
+    if (!d.metadata?.summary) continue;
+    const key =
+      d.id && d.id !== d.name
+        ? `id:${d.id}`
+        : `scope:${d.project_id || 'workspace'}:${d.name}`;
+    const existing = byCanonicalKey.get(key);
+    if (!existing || (!existing.project_id && d.project_id)) {
+      byCanonicalKey.set(key, d);
+    }
+  }
+  return Array.from(byCanonicalKey.values());
 }
 
 export function SprintViewContainer(props: SprintViewContainerProps) {
@@ -156,6 +175,9 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
     handleUpdateItemSprint,
     members = [],
     onLazyLoadSprint,
+    coldCount = 0,
+    isLoadingColdArchive = false,
+    onLoadColdArchive,
     tenantSlug = 'default',
     projectSlug = 'default',
   } = props;
@@ -177,6 +199,7 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
   );
 
   const [loadingSprints, setLoadingSprints] = React.useState<Set<string>>(new Set());
+  const [lazyLoadedSprints, setLazyLoadedSprints] = React.useState<Set<string>>(new Set());
   const [headerHeights, setHeaderHeights] = React.useState<Map<string, number>>(() => new Map());
   const [dividerHeights, setDividerHeights] = React.useState<Map<string, number>>(() => new Map());
   const headerObserversRef = React.useRef<Map<string, ResizeObserver>>(new Map());
@@ -269,11 +292,14 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
     return laneKey === 'lane:backlog' ? 62 : 98;
   };
 
-  const handleLazyLoadSprint = async (sprintIdentifier: string) => {
+  const handleLazyLoadSprint = async (sprintIdentifier: string, sprintLaneName?: string) => {
     if (!onLazyLoadSprint || loadingSprints.has(sprintIdentifier)) return;
     setLoadingSprints((prev) => new Set(prev).add(sprintIdentifier));
     try {
       await onLazyLoadSprint(sprintIdentifier);
+      if (sprintLaneName) {
+        setLazyLoadedSprints((prev) => new Set(prev).add(sprintLaneName));
+      }
     } finally {
       setLoadingSprints((prev) => {
         const next = new Set(prev);
@@ -287,17 +313,29 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
     const isCurrentlyCollapsed = collapsedSprints.has(name);
     toggleSprintCollapse(name);
     if (isCurrentlyCollapsed && onLazyLoadSprint) {
+      const matchingDefs = allKnownSprintDefs.filter((s) => s.name === name || s.id === name);
       const def =
-        availableSprintDefs.find((s: any) => s.name === name || s.id === name) ||
-        projectSettings.sprint_settings?.sprints?.find((s: any) => s.name === name || s.id === name);
-      if (def?.status === 'completed') {
-        const loadedCount = items.filter(
-          (it) => it.metadata?.sprint === name || it.metadata?.sprint_id === name || (def && it.metadata?.sprint_id === def.id)
+        matchingDefs.find((s) => getEffectiveSprintStatus(s) === 'completed') ||
+        matchingDefs[0];
+      const hasCompletedStatus = matchingDefs.some((s) => getEffectiveSprintStatus(s) === 'completed');
+      if (hasCompletedStatus) {
+        const loadedCount = items.filter((it) =>
+          doesItemBelongToSprintLane({
+            item: it,
+            sprintName: name,
+            matchingDefs,
+            allKnownSprintIds,
+          })
         ).length;
-        const totalTasks = def.metadata?.summary?.total_tasks;
-        const hasUnloaded = totalTasks !== undefined ? loadedCount < totalTasks : loadedCount === 0;
-        if (hasUnloaded) {
-          handleLazyLoadSprint(def.id || name);
+        const defsWithSummary = dedupeSummarizedSprintDefs(matchingDefs);
+        const totalTasks =
+          defsWithSummary.length > 0
+            ? defsWithSummary.reduce((sum, d) => sum + (d.metadata?.summary?.total_tasks || 0), 0)
+            : undefined;
+        const hasSummaryUnloaded = totalTasks !== undefined && loadedCount < totalTasks;
+        const hasColdPotentiallyUnloaded = coldCount > 0 && !lazyLoadedSprints.has(name);
+        if (hasSummaryUnloaded || loadedCount === 0 || hasColdPotentiallyUnloaded) {
+          handleLazyLoadSprint(isAllProjects ? name : (def?.id || name), name);
         }
       }
     }
@@ -667,6 +705,27 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
         </div>
       ) : (
       <div className="space-y-6">
+        {coldCount > 0 && onLoadColdArchive && (
+          <div
+            data-testid="sprint-cold-archive-banner"
+            className="px-4 py-2.5 rounded-xl bg-slate-900/70 border border-slate-800/90 flex flex-wrap items-center justify-between gap-2 text-xs"
+          >
+            <span className="text-slate-400">
+              {coldCount} historical completed {coldCount === 1 ? 'item is' : 'items are'} cold-archived for initial load speed.
+            </span>
+            <button
+              type="button"
+              onClick={() => onLoadColdArchive()}
+              disabled={isLoadingColdArchive}
+              data-testid="sprint-load-cold-archive-btn"
+              className="px-3 py-1.5 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 text-emerald-300 font-medium transition-colors cursor-pointer disabled:opacity-50"
+            >
+              {isLoadingColdArchive
+                ? 'Loading archived sprint items...'
+                : `Load All Archived Items (${coldCount})`}
+            </button>
+          </div>
+        )}
         {visibleSprints.length === 0 && availableSprints.length > 0 && (
           <div
             className="p-8 text-center rounded-xl border border-dashed border-slate-800 bg-slate-900/30 text-slate-400 text-sm"
@@ -696,24 +755,65 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
           const isCompletedSprint =
             matchingDefs.length > 0 &&
             matchingDefs.every((d) => getEffectiveSprintStatus(d) === 'completed');
-          const summary = sprintDef?.metadata?.summary;
-          const hasUnloadedTasks = Boolean(isCompletedSprint && summary && summary.total_tasks > rawSprintItems.length);
-          const isUsingFrozenSummary = (rawSprintItems.length === 0 || hasUnloadedTasks) && Boolean(summary);
+          const hasAnyCompletedDef = matchingDefs.some(
+            (d) => getEffectiveSprintStatus(d) === 'completed'
+          );
+          const defsWithSummary = dedupeSummarizedSprintDefs(matchingDefs);
+          const summary =
+            defsWithSummary.length === 0
+              ? undefined
+              : defsWithSummary.length === 1
+              ? defsWithSummary[0].metadata!.summary!
+              : defsWithSummary.reduce(
+                  (acc, d) => {
+                    const s = d.metadata!.summary!;
+                    return {
+                      total_tasks: acc.total_tasks + (s.total_tasks || 0),
+                      completed_tasks: acc.completed_tasks + (s.completed_tasks || 0),
+                      committed_points: acc.committed_points + (s.committed_points || 0),
+                      committed_macro_points:
+                        acc.committed_macro_points +
+                        (s.committed_macro_points ?? s.committed_points ?? 0),
+                      completed_points: acc.completed_points + (s.completed_points || 0),
+                      velocity: acc.velocity + (s.velocity || 0),
+                      closed_at: acc.closed_at || s.closed_at,
+                    };
+                  },
+                  {
+                    total_tasks: 0,
+                    completed_tasks: 0,
+                    committed_points: 0,
+                    committed_macro_points: 0,
+                    completed_points: 0,
+                    velocity: 0,
+                    closed_at: '',
+                  }
+                );
+          const hasUnloadedTasks = Boolean(
+            hasAnyCompletedDef &&
+              ((summary && summary.total_tasks > rawSprintItems.length) ||
+                (coldCount > 0 && !lazyLoadedSprints.has(sprintName)))
+          );
+          const isUsingFrozenSummary =
+            Boolean(summary) &&
+            (rawSprintItems.length === 0 ||
+              (isCompletedSprint && (summary?.total_tasks || 0) > rawSprintItems.length));
+          const lazyLoadTargetId = isAllProjects ? sprintName : (sprintDef?.id || sprintName);
 
           const leafPoints = calculateSprintLeafPoints(sprintItems, projectSettings);
           const macroPoints = calculateSprintMacroPoints(sprintItems, projectSettings);
           const calculatedPoints = pointMode === 'macro' ? macroPoints : leafPoints;
-          const totalPoints = isUsingFrozenSummary
+          const totalPoints = isUsingFrozenSummary && summary
             ? (pointMode === 'macro' ? (summary.committed_macro_points ?? summary.committed_points) : summary.committed_points) || 0
             : calculatedPoints;
-          const displayItemsCount = isUsingFrozenSummary
+          const displayItemsCount = isUsingFrozenSummary && summary
             ? (summary.total_tasks || 0)
             : sprintItems.length;
 
           const completedItems = sprintItems.filter((it) =>
             isItemCompleted(it.status, completionSet)
           );
-          const progressPct = isUsingFrozenSummary
+          const progressPct = isUsingFrozenSummary && summary
             ? (summary.total_tasks > 0 ? Math.round((summary.completed_tasks / summary.total_tasks) * 100) : 100)
             : sprintItems.length > 0
             ? Math.round((completedItems.length / sprintItems.length) * 100)
@@ -836,7 +936,7 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
 
                 <div className="flex items-center shrink-0">
                   {(() => {
-                    const segs = isUsingFrozenSummary
+                    const segs = isUsingFrozenSummary && summary
                       ? [
                           {
                             id: 'completed',
@@ -886,7 +986,7 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
                     />
                   )}
                   {sprintItems.length === 0 ? (
-                    isUsingFrozenSummary ? (
+                    (isUsingFrozenSummary || (hasAnyCompletedDef && coldCount > 0 && !lazyLoadedSprints.has(sprintName))) ? (
                       <div
                         className="p-6 text-center text-xs text-slate-400 flex flex-col items-center justify-center space-y-2.5"
                         data-testid={`sprint-lazy-card-${sprintName}`}
@@ -897,15 +997,17 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
                         {onLazyLoadSprint && (
                           <button
                             type="button"
-                            onClick={() => handleLazyLoadSprint(sprintDef?.id || sprintName)}
-                            disabled={loadingSprints.has(sprintDef?.id || sprintName)}
+                            onClick={() => handleLazyLoadSprint(lazyLoadTargetId, sprintName)}
+                            disabled={loadingSprints.has(lazyLoadTargetId)}
                             className="px-3 py-1.5 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 text-emerald-300 font-medium text-xs transition-colors cursor-pointer disabled:opacity-50 flex items-center space-x-1.5"
                             data-testid={`lazy-load-btn-${sprintName}`}
                           >
-                            {loadingSprints.has(sprintDef?.id || sprintName) ? (
+                            {loadingSprints.has(lazyLoadTargetId) ? (
                               <span>Loading items...</span>
-                            ) : (
+                            ) : summary?.total_tasks ? (
                               <span>Load {summary.total_tasks} Work Items</span>
+                            ) : (
+                              <span>Load Archived Sprint Items</span>
                             )}
                           </button>
                         )}
@@ -983,19 +1085,23 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
                       data-testid={`sprint-partial-lazy-banner-${sprintName}`}
                     >
                       <span className="text-slate-400">
-                        Showing {sprintItems.length} active work items ({summary.total_tasks - rawSprintItems.length} completed items archived).
+                        {summary && summary.total_tasks > rawSprintItems.length
+                          ? `Showing ${sprintItems.length} active work items (${summary.total_tasks - rawSprintItems.length} completed items archived).`
+                          : `Showing ${sprintItems.length} loaded items (completed items may be cold-archived).`}
                       </span>
                       <button
                         type="button"
-                        onClick={() => handleLazyLoadSprint(sprintDef?.id || sprintName)}
-                        disabled={loadingSprints.has(sprintDef?.id || sprintName)}
+                        onClick={() => handleLazyLoadSprint(lazyLoadTargetId, sprintName)}
+                        disabled={loadingSprints.has(lazyLoadTargetId)}
                         className="px-2.5 py-1 rounded bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 text-emerald-300 font-medium text-xs transition-colors cursor-pointer disabled:opacity-50 flex items-center space-x-1.5"
                         data-testid={`lazy-load-btn-${sprintName}`}
                       >
-                        {loadingSprints.has(sprintDef?.id || sprintName) ? (
+                        {loadingSprints.has(lazyLoadTargetId) ? (
                           <span>Loading items...</span>
-                        ) : (
+                        ) : summary && summary.total_tasks > rawSprintItems.length ? (
                           <span>Load {summary.total_tasks - rawSprintItems.length} Archived Items</span>
+                        ) : (
+                          <span>Load Archived Items</span>
                         )}
                       </button>
                     </div>

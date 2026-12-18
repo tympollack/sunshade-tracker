@@ -216,4 +216,245 @@ describe('Historical Sprint Aggregates & Lazy-Loading (TRK-24)', () => {
     expect(toggleSprintCollapse).toHaveBeenCalledWith('Sprint 2026-Q2');
     expect(onLazyLoadSprint).toHaveBeenCalledWith('sprint-2026-q2');
   });
+
+  it('shows cold-archive controls and loads remaining items for partial historical sprints without metadata.summary in All Projects mode', async () => {
+    const onLazyLoadSprint = vi.fn().mockResolvedValue(undefined);
+    const onLoadColdArchive = vi.fn().mockResolvedValue(undefined);
+    const toggleSprintCollapse = vi.fn();
+
+    const q3PartialItem: any = {
+      id: 'item-q3-1',
+      tenant_id: 't-1',
+      project_id: 'proj-a',
+      sprint_id: 'q3-proj-a',
+      item_type: 'task',
+      status: 'in_progress',
+      title: 'Incomplete Q3 item',
+      order_index: 1000,
+      created_at: '2026-08-01T00:00:00.000Z',
+      updated_at: '2026-08-01T00:00:00.000Z',
+      metadata: { sprint: 'Sprint 2026-Q3', sprint_id: 'q3-proj-a', story_points: 2 },
+    };
+
+    const q3Defs: SprintDefinition[] = [
+      { id: 'q3-proj-a', project_id: 'proj-a', name: 'Sprint 2026-Q3', status: 'completed', is_active: false },
+      { id: 'q3-proj-b', project_id: 'proj-b', name: 'Sprint 2026-Q3', status: 'completed', is_active: false },
+    ];
+
+    const { rerender } = render(
+      <SprintViewContainer
+        items={[q3PartialItem]}
+        projectSettings={sampleSettings}
+        isReadOnly={false}
+        pointMode="granular"
+        handlePointModeChange={vi.fn()}
+        sprintViewMode="flat"
+        setSprintViewMode={vi.fn()}
+        handleToggleCollapseAllSprints={vi.fn()}
+        collapsedSprints={new Set(['Sprint 2026-Q3'])}
+        toggleSprintCollapse={toggleSprintCollapse}
+        handleToggleHideCompletedSprints={vi.fn()}
+        hideCompletedSprints={false}
+        hiddenCompletedSprintsCount={0}
+        statusFilterOptions={[]}
+        effectiveSprintStatuses={['not_started', 'in_progress', 'complete']}
+        setSprintSelectedStatuses={vi.fn()}
+        levelFilterOptions={[]}
+        effectiveSprintLevels={['story', 'task']}
+        setSprintSelectedLevels={vi.fn()}
+        sprintSortBy="order_index"
+        setSprintSortBy={vi.fn()}
+        setIsManageSprintsOpen={vi.fn()}
+        visibleSprints={['Sprint 2026-Q3']}
+        availableSprints={['Sprint 2026-Q3']}
+        availableSprintDefs={q3Defs}
+        allSprintDefs={q3Defs}
+        filterSprintItems={(list) => list}
+        sprintComparator={() => 0}
+        selectedItemIds={new Set()}
+        handleToggleSelectItem={vi.fn()}
+        handleSelectAllInPool={vi.fn()}
+        activeSprintPopover={null}
+        setActiveSprintPopover={vi.fn()}
+        setEditingItem={vi.fn()}
+        getItemHierarchy={() => sampleSettings.hierarchy}
+        getItemStatuses={() => sampleSettings.statuses}
+        deviations={[]}
+        setFocusedDeviationId={vi.fn()}
+        setIsReconciliationModalOpen={vi.fn()}
+        isAllProjects={true}
+        allProjects={[
+          { id: 'proj-a', slug: 'proj-a', name: 'Proj A' },
+          { id: 'proj-b', slug: 'proj-b', name: 'Proj B' },
+        ]}
+        handleUpdateStatus={vi.fn()}
+        handleUpdateItemSprint={vi.fn()}
+        onLazyLoadSprint={onLazyLoadSprint}
+        coldCount={42}
+        onLoadColdArchive={onLoadColdArchive}
+      />
+    );
+
+    // Top cold-archive banner is visible and works in Sprint Planning
+    const topLoadBtn = screen.getByTestId('sprint-load-cold-archive-btn');
+    expect(topLoadBtn.textContent).toContain('Load All Archived Items (42)');
+    await act(async () => {
+      fireEvent.click(topLoadBtn);
+    });
+    expect(onLoadColdArchive).toHaveBeenCalledTimes(1);
+
+    // Expanding partial Sprint 2026-Q3 triggers portfolio-wide lazy load by sprint name
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('collapse-toggle-Sprint 2026-Q3'));
+    });
+    expect(onLazyLoadSprint).toHaveBeenCalledWith('Sprint 2026-Q3');
+
+    // Fresh expanded sprint with partial items and coldCount > 0 renders per-sprint Load button
+    rerender(
+      <SprintViewContainer
+        items={[q3PartialItem]}
+        projectSettings={sampleSettings}
+        isReadOnly={false}
+        pointMode="granular"
+        handlePointModeChange={vi.fn()}
+        sprintViewMode="flat"
+        setSprintViewMode={vi.fn()}
+        handleToggleCollapseAllSprints={vi.fn()}
+        collapsedSprints={new Set()}
+        toggleSprintCollapse={toggleSprintCollapse}
+        handleToggleHideCompletedSprints={vi.fn()}
+        hideCompletedSprints={false}
+        hiddenCompletedSprintsCount={0}
+        statusFilterOptions={[]}
+        effectiveSprintStatuses={['not_started', 'in_progress', 'complete']}
+        setSprintSelectedStatuses={vi.fn()}
+        levelFilterOptions={[]}
+        effectiveSprintLevels={['story', 'task']}
+        setSprintSelectedLevels={vi.fn()}
+        sprintSortBy="order_index"
+        setSprintSortBy={vi.fn()}
+        setIsManageSprintsOpen={vi.fn()}
+        visibleSprints={['Sprint 2026-Q4']}
+        availableSprints={['Sprint 2026-Q4']}
+        availableSprintDefs={[
+          { id: 'q4-proj-a', project_id: 'proj-a', name: 'Sprint 2026-Q4', status: 'completed', is_active: false },
+        ]}
+        allSprintDefs={[
+          { id: 'q4-proj-a', project_id: 'proj-a', name: 'Sprint 2026-Q4', status: 'completed', is_active: false },
+        ]}
+        filterSprintItems={() => [q3PartialItem]}
+        sprintComparator={() => 0}
+        selectedItemIds={new Set()}
+        handleToggleSelectItem={vi.fn()}
+        handleSelectAllInPool={vi.fn()}
+        activeSprintPopover={null}
+        setActiveSprintPopover={vi.fn()}
+        setEditingItem={vi.fn()}
+        getItemHierarchy={() => sampleSettings.hierarchy}
+        getItemStatuses={() => sampleSettings.statuses}
+        deviations={[]}
+        setFocusedDeviationId={vi.fn()}
+        setIsReconciliationModalOpen={vi.fn()}
+        isAllProjects={true}
+        allProjects={[
+          { id: 'proj-a', slug: 'proj-a', name: 'Proj A' },
+          { id: 'proj-b', slug: 'proj-b', name: 'Proj B' },
+        ]}
+        handleUpdateStatus={vi.fn()}
+        handleUpdateItemSprint={vi.fn()}
+        onLazyLoadSprint={onLazyLoadSprint}
+        coldCount={42}
+        onLoadColdArchive={onLoadColdArchive}
+      />
+    );
+
+    expect(screen.getByTestId('sprint-partial-lazy-banner-Sprint 2026-Q4')).toBeDefined();
+    const partialLoadBtn = screen.getByTestId('lazy-load-btn-Sprint 2026-Q4');
+    await act(async () => {
+      fireEvent.click(partialLoadBtn);
+    });
+    expect(onLazyLoadSprint).toHaveBeenCalledWith('Sprint 2026-Q4');
+  });
+
+  it('deduplicates identical sprint summaries passed through both allSprintDefs and availableSprintDefs', async () => {
+    const onLazyLoadSprint = vi.fn().mockResolvedValue(undefined);
+    const toggleSprintCollapse = vi.fn();
+
+    const sprintItems = Array.from({ length: 12 }, (_, idx) => ({
+      id: `item-q2-${idx}`,
+      tenant_id: 't-1',
+      project_id: 'proj-a',
+      sprint_id: 'sprint-2026-q2',
+      item_type: 'task',
+      status: 'complete',
+      title: `Task ${idx + 1}`,
+      order_index: (idx + 1) * 1000,
+      created_at: '2026-06-01T00:00:00.000Z',
+      updated_at: '2026-06-30T00:00:00.000Z',
+      metadata: { sprint: 'Sprint 2026-Q2', sprint_id: 'sprint-2026-q2', story_points: 3 },
+    })) as any[];
+
+    const q2Def: SprintDefinition = {
+      ...completedSprintWithFrozenSummary,
+      project_id: 'proj-a',
+    };
+
+    render(
+      <SprintViewContainer
+        items={sprintItems}
+        projectSettings={sampleSettings}
+        isReadOnly={false}
+        pointMode="granular"
+        handlePointModeChange={vi.fn()}
+        sprintViewMode="flat"
+        setSprintViewMode={vi.fn()}
+        handleToggleCollapseAllSprints={vi.fn()}
+        collapsedSprints={new Set()} // Expanded with all 12 items loaded
+        toggleSprintCollapse={toggleSprintCollapse}
+        handleToggleHideCompletedSprints={vi.fn()}
+        hideCompletedSprints={false}
+        hiddenCompletedSprintsCount={0}
+        statusFilterOptions={[]}
+        effectiveSprintStatuses={['not_started', 'in_progress', 'complete']}
+        setSprintSelectedStatuses={vi.fn()}
+        levelFilterOptions={[]}
+        effectiveSprintLevels={['story', 'task']}
+        setSprintSelectedLevels={vi.fn()}
+        sprintSortBy="order_index"
+        setSprintSortBy={vi.fn()}
+        setIsManageSprintsOpen={vi.fn()}
+        visibleSprints={['Sprint 2026-Q2']}
+        availableSprints={['Sprint 2026-Q2']}
+        availableSprintDefs={[q2Def]}
+        allSprintDefs={[q2Def]}
+        filterSprintItems={(list) => list}
+        sprintComparator={() => 0}
+        selectedItemIds={new Set()}
+        handleToggleSelectItem={vi.fn()}
+        handleSelectAllInPool={vi.fn()}
+        activeSprintPopover={null}
+        setActiveSprintPopover={vi.fn()}
+        setEditingItem={vi.fn()}
+        getItemHierarchy={() => sampleSettings.hierarchy}
+        getItemStatuses={() => sampleSettings.statuses}
+        deviations={[]}
+        setFocusedDeviationId={vi.fn()}
+        setIsReconciliationModalOpen={vi.fn()}
+        isAllProjects={true}
+        allProjects={[{ id: 'proj-a', slug: 'proj-a', name: 'Proj A' }]}
+        handleUpdateStatus={vi.fn()}
+        handleUpdateItemSprint={vi.fn()}
+        onLazyLoadSprint={onLazyLoadSprint}
+        coldCount={0}
+      />
+    );
+
+    // Must count 12 items (not 24) and hide the partial lazy-load prompt + (Frozen) badge
+    const pointsEl = screen.getByTestId('sprint-points-Sprint 2026-Q2');
+    expect(pointsEl.textContent).toContain('12 items');
+    expect(pointsEl.textContent).not.toContain('24 items');
+    expect(screen.queryByTestId('sprint-frozen-badge-Sprint 2026-Q2')).toBeNull();
+    expect(screen.queryByTestId('sprint-partial-lazy-banner-Sprint 2026-Q2')).toBeNull();
+    expect(screen.queryByTestId('lazy-load-btn-Sprint 2026-Q2')).toBeNull();
+  });
 });
