@@ -1323,6 +1323,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     lastSprintInitializedProjectRef.current = null;
     hasLoadedColdArchiveRef.current = false;
     autoColdArchiveAttemptKeyRef.current = null;
+    setColdCount(0);
     lastSyncedAtRef.current = null;
   }, [projectSlug]);
 
@@ -1476,7 +1477,8 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     try {
       let targetProjectId: string | undefined = undefined;
 
-      const coldQuery = hasLoadedColdArchiveRef.current ? '&include_cold_archive=true&include_archived=true' : '';
+      const requestedCold = hasLoadedColdArchiveRef.current;
+      const coldQuery = requestedCold ? '&include_cold_archive=true&include_archived=true' : '';
       const itemsUrl = isAllProjects
         ? `/api/v1/items?all_projects=true&tenant_slug=${tenantSlug}${coldQuery}`
         : `/api/v1/items?project_slug=${projectSlug}&tenant_slug=${tenantSlug}${coldQuery}`;
@@ -1606,16 +1608,22 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       // 3. Process Work Items
       if (itemsRes.ok) {
         const iData = await itemsRes.json();
-        setItems(iData.items || []);
+        const nextItems = iData.items || [];
+        const preserveColdFromRace = !requestedCold && hasLoadedColdArchiveRef.current;
+        if (preserveColdFromRace) {
+          setItems((prev) => mergeColdArchive(prev, nextItems));
+        } else {
+          setItems(nextItems);
+        }
         setItemsLoadedKey(activeKey);
         if (iData.latest_at) {
           lastSyncedAtRef.current = iData.latest_at;
         }
-        if (projectSlug && projectSlug !== 'all') {
+        if (projectSlug && projectSlug !== 'all' && !preserveColdFromRace) {
           setProjectCache(
             projectSlug,
             {
-              items: iData.items || [],
+              items: nextItems,
               settings: projectSettingsRef.current || DEFAULT_PROJECT_SETTINGS,
               latestAt: iData.latest_at || new Date().toISOString(),
               tenantSlug,
@@ -1626,7 +1634,9 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
             tenantSlug
           );
         }
-        if (typeof iData.cold_count === 'number') {
+        if (preserveColdFromRace) {
+          setColdCount(0);
+        } else if (typeof iData.cold_count === 'number') {
           setColdCount(iData.cold_count);
         }
       } else if (itemsRes.status === 401) {
@@ -1757,11 +1767,12 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     try {
       const syncedAt = lastSyncedAtRef.current;
       const targetId = currentProjectId || allProjectsRef.current.find((p) => p.slug === projectSlug)?.id;
+      const coldQuery = hasLoadedColdArchiveRef.current ? '&include_cold_archive=true&include_archived=true' : '';
       const url = isAllProjects
-        ? `/api/v1/items?all_projects=true&tenant_slug=${tenantSlug}&updated_since=${encodeURIComponent(syncedAt)}`
+        ? `/api/v1/items?all_projects=true&tenant_slug=${tenantSlug}&updated_since=${encodeURIComponent(syncedAt)}${coldQuery}`
         : targetId
-        ? `/api/v1/items?project_id=${targetId}&tenant_slug=${tenantSlug}&updated_since=${encodeURIComponent(syncedAt)}`
-        : `/api/v1/items?project_slug=${projectSlug}&tenant_slug=${tenantSlug}&updated_since=${encodeURIComponent(syncedAt)}`;
+        ? `/api/v1/items?project_id=${targetId}&tenant_slug=${tenantSlug}&updated_since=${encodeURIComponent(syncedAt)}${coldQuery}`
+        : `/api/v1/items?project_slug=${projectSlug}&tenant_slug=${tenantSlug}&updated_since=${encodeURIComponent(syncedAt)}${coldQuery}`;
 
       const res = await fetch(url, {
         credentials: 'include',

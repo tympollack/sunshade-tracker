@@ -95,6 +95,8 @@ export function useProjectItems(options: UseProjectItemsOptions = {}): UseProjec
 
   const lastSyncedAtRef = useRef<string | null>(cachedEntry?.latestAt || null);
   const isFetchingRef = useRef(false);
+  const hasLoadedColdArchiveRef = useRef(false);
+  const prevCacheKeyRef = useRef<string | undefined>(cacheKey);
 
   // Synchronize state updates to the client project cache immediately
   const setItems: React.Dispatch<React.SetStateAction<WorkItem[]>> = useCallback(
@@ -154,37 +156,64 @@ export function useProjectItems(options: UseProjectItemsOptions = {}): UseProjec
       setError(null);
 
       try {
-        const url = buildBaseUrl(false);
+        const requestedCold = hasLoadedColdArchiveRef.current;
+        const url = buildBaseUrl(requestedCold);
         const headers: Record<string, string> = {};
         if (tenantSlug) headers['x-tenant-slug'] = tenantSlug;
         const res = await fetch(url, { credentials: 'include', headers });
         if (res.ok) {
           const data = await res.json();
           const fetchedItems = data.items || [];
-          _setItems(fetchedItems);
+          const preserveColdFromRace = !requestedCold && hasLoadedColdArchiveRef.current;
           const latest = data.latest_at || new Date().toISOString();
           lastSyncedAtRef.current = latest;
           setLastSyncedAt(latest);
 
-          if (cacheKey) {
-            const cur = getProjectCache(cacheKey, tenantSlug);
-            setProjectCache(
-              cacheKey,
-              {
-                items: fetchedItems,
-                settings: cur?.settings || DEFAULT_PROJECT_SETTINGS,
-                latestAt: latest,
-                tenantSlug,
-                isPartial: false,
-                hasSchema: cur?.hasSchema ?? false,
-              },
-              projectId && projectSlug ? (cacheKey === projectId ? projectSlug : projectId) : undefined,
-              tenantSlug
-            );
-          }
+          if (preserveColdFromRace) {
+            _setItems((prev) => {
+              const next = mergeColdArchive(prev, fetchedItems);
+              if (cacheKey) {
+                const cur = getProjectCache(cacheKey, tenantSlug);
+                setProjectCache(
+                  cacheKey,
+                  {
+                    items: next,
+                    settings: cur?.settings || DEFAULT_PROJECT_SETTINGS,
+                    latestAt: latest,
+                    tenantSlug,
+                    isPartial: false,
+                    hasSchema: cur?.hasSchema ?? false,
+                  },
+                  projectId && projectSlug ? (cacheKey === projectId ? projectSlug : projectId) : undefined,
+                  tenantSlug
+                );
+              }
+              return next;
+            });
+            setColdCount(0);
+          } else {
+            _setItems(fetchedItems);
 
-          if (typeof data.cold_count === 'number') {
-            setColdCount(data.cold_count);
+            if (cacheKey) {
+              const cur = getProjectCache(cacheKey, tenantSlug);
+              setProjectCache(
+                cacheKey,
+                {
+                  items: fetchedItems,
+                  settings: cur?.settings || DEFAULT_PROJECT_SETTINGS,
+                  latestAt: latest,
+                  tenantSlug,
+                  isPartial: false,
+                  hasSchema: cur?.hasSchema ?? false,
+                },
+                projectId && projectSlug ? (cacheKey === projectId ? projectSlug : projectId) : undefined,
+                tenantSlug
+              );
+            }
+
+            if (typeof data.cold_count === 'number') {
+              setColdCount(data.cold_count);
+            }
           }
         } else {
           const err = await res.json().catch(() => ({}));
@@ -210,6 +239,7 @@ export function useProjectItems(options: UseProjectItemsOptions = {}): UseProjec
         const data = await res.json();
         if (Array.isArray(data.items)) {
           setItems((prev) => mergeColdArchive(prev, data.items));
+          hasLoadedColdArchiveRef.current = true;
           setColdCount(0);
         }
         if (data.latest_at) {
@@ -228,7 +258,7 @@ export function useProjectItems(options: UseProjectItemsOptions = {}): UseProjec
 
     try {
       const syncedAt = lastSyncedAtRef.current;
-      const url = buildBaseUrl(false, syncedAt);
+      const url = buildBaseUrl(hasLoadedColdArchiveRef.current, syncedAt);
 
       const headers: Record<string, string> = {
         'If-Modified-Since': syncedAt,
@@ -286,6 +316,12 @@ export function useProjectItems(options: UseProjectItemsOptions = {}): UseProjec
   // Initial load / project switch
   useEffect(() => {
     if (!cacheKey) return;
+
+    if (prevCacheKeyRef.current !== cacheKey) {
+      prevCacheKeyRef.current = cacheKey;
+      hasLoadedColdArchiveRef.current = false;
+      setColdCount(0);
+    }
 
     const entry = getProjectCache(cacheKey, tenantSlug);
     if (entry) {
