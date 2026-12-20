@@ -766,6 +766,16 @@ describe('PR #184 Review Fixes', () => {
 
     expect(isItemImmutableDueToCompletedSprint(childInActiveWorkspaceQ4, settings, sprintDefs)).toBe(false);
     expect(isItemImmutableDueToCompletedSprint(childInCompletedProjectQ4, settings, sprintDefs)).toBe(true);
+    // Direct selection honors the lock helper: active-sprint completed item is mutable, completed-sprint item is locked
+    expect(
+      expandMutableSprintMoveItems(
+        [childInActiveWorkspaceQ4, childInCompletedProjectQ4],
+        [parentStory, childInActiveWorkspaceQ4, childInCompletedProjectQ4],
+        () => settings,
+        sprintDefs
+      ).map((it) => it.id)
+    ).toEqual(['task-active-ws']);
+    // Blanket parent cascade skips terminal descendants regardless of sprint status (BUG-TRK-CASCADE-MOVE-SKIP-TERMINAL-DESCENDANTS)
     expect(
       expandMutableSprintMoveItems(
         [parentStory],
@@ -773,7 +783,7 @@ describe('PR #184 Review Fixes', () => {
         () => settings,
         sprintDefs
       ).map((it) => it.id)
-    ).toEqual(['story-open', 'task-active-ws']);
+    ).toEqual(['story-open']);
 
     // Server PATCH also distinguishes workspace active Q4 from project completed Q4
     vi.spyOn(authGuard, 'authenticate').mockResolvedValue({
@@ -865,8 +875,8 @@ describe('PR #184 Review Fixes', () => {
     expect(res.status).toBe(200);
     const body = await res.json();
 
-    expect(updatedIds).toEqual([parentStory.id, childInActiveWorkspaceQ4.id]);
-    expect(body.cascaded_items.map((it: any) => it.id)).toEqual([childInActiveWorkspaceQ4.id]);
+    expect(updatedIds).toEqual([parentStory.id]);
+    expect(body.cascaded_items).toEqual([]);
   });
 
   it('PR-185 Comment 5: honors nonterminal overrides on done and custom terminal statuses across lock helper, planner, and server cascade', async () => {
@@ -1040,5 +1050,196 @@ describe('PR #184 Review Fixes', () => {
 
     expect(updatedIds).toEqual([openParent.id, nonTerminalDoneChild.id]);
     expect(body.cascaded_items.map((it: any) => it.id)).toEqual([nonTerminalDoneChild.id]);
+  });
+
+  it('BUG-TRK-CASCADE-MOVE-SKIP-TERMINAL-DESCENDANTS: PATCH /api/v1/items skips terminal descendants in active/planned sprints while cascading open descendants and grandchildren', async () => {
+    const activeSprintId = '33333333-3333-4333-8333-333333333333';
+    const plannedSprintId = '44444444-4444-4444-8444-444444444444';
+    const settings: ProjectSettings = {
+      schema_version: '1.0',
+      hierarchy: [
+        { type: 'epic', label: 'Epic', level: 1, allowed_parents: [] },
+        { type: 'story', label: 'Story', level: 2, allowed_parents: ['epic'] },
+        { type: 'task', label: 'Task', level: 3, allowed_parents: ['story', 'epic'] },
+      ],
+      statuses: [
+        { id: 'not_started', label: 'Not Started', color: '#94a3b8', order: 1, is_completed: false },
+        { id: 'in_progress', label: 'In Progress', color: '#38bdf8', order: 2, is_completed: false },
+        { id: 'complete', label: 'Complete', color: '#22c55e', order: 3, is_completed: true },
+      ],
+      custom_fields: [],
+      sprint_settings: {
+        sprints: [
+          { id: activeSprintId, name: 'Sprint 2026-Q4', status: 'active' },
+          { id: plannedSprintId, name: 'Sprint 2027-Q1', status: 'planned' },
+        ],
+      },
+    };
+
+    const parentEpic: WorkItem = {
+      id: 'epic-root',
+      tenant_id: 'tenant-1',
+      project_id: 'proj-1',
+      parent_id: null,
+      title: 'Root Epic',
+      item_type: 'epic',
+      status: 'in_progress',
+      order_index: 1000,
+      sprint_id: activeSprintId,
+      metadata: { sprint: 'Sprint 2026-Q4', sprint_id: activeSprintId },
+      created_at: '',
+      updated_at: '',
+    };
+    const completedChildInActive: WorkItem = {
+      id: 'story-done-active',
+      tenant_id: 'tenant-1',
+      project_id: 'proj-1',
+      parent_id: 'epic-root',
+      title: 'Completed Story in Active Sprint',
+      item_type: 'story',
+      status: 'complete',
+      order_index: 2000,
+      sprint_id: activeSprintId,
+      metadata: { sprint: 'Sprint 2026-Q4', sprint_id: activeSprintId },
+      created_at: '',
+      updated_at: '',
+    };
+    const openGrandchild: WorkItem = {
+      id: 'task-open-grandchild',
+      tenant_id: 'tenant-1',
+      project_id: 'proj-1',
+      parent_id: 'story-done-active',
+      title: 'Open Grandchild Task',
+      item_type: 'task',
+      status: 'not_started',
+      order_index: 3000,
+      sprint_id: activeSprintId,
+      metadata: { sprint: 'Sprint 2026-Q4', sprint_id: activeSprintId },
+      created_at: '',
+      updated_at: '',
+    };
+    const openChild: WorkItem = {
+      id: 'task-open-child',
+      tenant_id: 'tenant-1',
+      project_id: 'proj-1',
+      parent_id: 'epic-root',
+      title: 'Open Child Task',
+      item_type: 'task',
+      status: 'not_started',
+      order_index: 4000,
+      sprint_id: activeSprintId,
+      metadata: { sprint: 'Sprint 2026-Q4', sprint_id: activeSprintId },
+      created_at: '',
+      updated_at: '',
+    };
+
+    const allRows = [parentEpic, completedChildInActive, openGrandchild, openChild];
+
+    vi.spyOn(authGuard, 'authenticate').mockResolvedValue({
+      errorResponse: null as any,
+      context: {
+        tenant: { id: 'tenant-1', slug: 'sunshade' } as any,
+        userId: 'user-1',
+        userName: 'Tester',
+        role: 'admin',
+      },
+    });
+    const updatedIds: string[] = [];
+
+    (supabaseAdmin.from as any).mockImplementation((table: string) => {
+      if (table === 'tenants') {
+        return {
+          select: vi.fn().mockReturnValue({
+            eq: vi.fn().mockReturnValue({
+              single: vi.fn().mockResolvedValue({ data: { id: 'tenant-1', slug: 'sunshade' }, error: null }),
+              maybeSingle: vi.fn().mockResolvedValue({ data: { id: 'tenant-1', slug: 'sunshade' }, error: null }),
+            }),
+          }),
+        };
+      }
+      if (table === 'projects') {
+        return {
+          select: vi.fn().mockReturnValue({
+            eq: vi.fn().mockImplementation(() => {
+              const pObj = { id: 'proj-1', settings };
+              return {
+                single: vi.fn().mockResolvedValue({ data: pObj, error: null }),
+                is: vi.fn().mockResolvedValue({ data: [pObj], error: null }),
+              };
+            }),
+          }),
+        };
+      }
+      if (table === 'sprints') {
+        const sprintRows = settings.sprint_settings!.sprints!;
+        const b: any = {
+          eq: vi.fn().mockImplementation(() => b),
+          or: vi.fn().mockImplementation(() => b),
+          maybeSingle: vi.fn().mockResolvedValue({ data: sprintRows[1], error: null }),
+          single: vi.fn().mockResolvedValue({ data: sprintRows[1], error: null }),
+          then: (resolve: any) => Promise.resolve({ data: sprintRows, error: null }).then(resolve),
+        };
+        return { select: vi.fn().mockReturnValue(b) };
+      }
+      if (table === 'work_items') {
+        return {
+          select: vi.fn().mockReturnValue({
+            eq: vi.fn((col: string, val: string) => {
+              if (col === 'id' && val === parentEpic.id) {
+                return {
+                  eq: vi.fn().mockReturnValue({
+                    single: vi.fn().mockResolvedValue({ data: parentEpic, error: null }),
+                  }),
+                };
+              }
+              if (col === 'tenant_id') {
+                return Promise.resolve({ data: allRows, error: null });
+              }
+              return { single: vi.fn().mockResolvedValue({ data: null, error: null }) };
+            }),
+          }),
+          update: vi.fn((patch: any) => ({
+            eq: vi.fn((_col: string, idVal: string) => {
+              updatedIds.push(idVal);
+              return {
+                eq: vi.fn().mockReturnValue({
+                  select: vi.fn().mockImplementation(() => {
+                    const base = allRows.find((it) => it.id === idVal);
+                    const updatedRow = { ...base, ...patch };
+                    return {
+                      single: vi.fn().mockResolvedValue({ data: updatedRow, error: null }),
+                      then: (resolve: any) =>
+                        Promise.resolve({ data: [updatedRow], error: null }).then(resolve),
+                    };
+                  }),
+                }),
+              };
+            }),
+          })),
+        };
+      }
+      return { select: vi.fn().mockReturnValue({ data: [], error: null }) };
+    });
+
+    const req = new NextRequest('http://localhost:3000/api/v1/items', {
+      method: 'PATCH',
+      body: JSON.stringify({
+        id: parentEpic.id,
+        sprint_id: plannedSprintId,
+        metadata: { sprint: 'Sprint 2027-Q1', sprint_id: plannedSprintId },
+      }),
+    });
+    const res = await itemsPatchHandler(req);
+    const body = await res.json();
+    expect(res.status, JSON.stringify(body)).toBe(200);
+
+    expect(updatedIds).toContain(parentEpic.id);
+    expect(updatedIds).toContain(openChild.id);
+    expect(updatedIds).toContain(openGrandchild.id);
+    expect(updatedIds).not.toContain(completedChildInActive.id);
+    expect(body.cascaded_items.map((it: any) => it.id).sort()).toEqual([
+      openChild.id,
+      openGrandchild.id,
+    ]);
   });
 });

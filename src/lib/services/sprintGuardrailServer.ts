@@ -2,6 +2,7 @@ import { supabaseAdmin } from '@/lib/db';
 import { WorkItem, SprintDefinition } from '@/types/tracker';
 import {
   calculateSprintLeafPoints,
+  isItemCompletedInSettings,
   isItemImmutableDueToCompletedSprint,
 } from '@/lib/sprint-utils';
 import {
@@ -217,10 +218,11 @@ export async function validateSprintIntake(
     const sprintDefsForLock = sprintData ? [sprintData as SprintDefinition] : undefined;
 
     if (allDescendants.length > 0) {
-      // Exclude descendants already in the target sprint or locked in completed sprints
+      // Exclude descendants already in the target sprint, in terminal status, or locked in completed sprints
       const enteringDescendants = allDescendants.filter(
         (d) =>
           !isItemInTargetSprint(d) &&
+          !isItemCompletedInSettings(d.status, projectSettings) &&
           !isItemImmutableDueToCompletedSprint(d, projectSettings, sprintDefsForLock)
       );
 
@@ -271,6 +273,7 @@ export async function validateSprintIntake(
           if (
             desc?.id &&
             isItemInTargetSprint(desc) &&
+            !isItemCompletedInSettings(desc.status, projectSettings) &&
             !isItemImmutableDueToCompletedSprint(desc, projectSettings, sprintDefsForLock)
           ) {
             ejectedMap.set(desc.id, desc);

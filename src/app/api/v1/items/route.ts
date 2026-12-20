@@ -19,6 +19,7 @@ import {
   isItemImmutableDueToCompletedSprint,
   getCompletedStatusSet,
   isItemCompleted,
+  isItemCompletedInSettings,
   getEffectiveSprintStatus,
 } from '@/lib/sprint-utils';
 import { getDescendantIds } from '@/lib/tree';
@@ -1920,6 +1921,7 @@ export async function PATCH(req: NextRequest) {
       const mutableDescendants = (tenantItems || []).filter(
         (it: any) =>
           descendantIds.includes(it.id) &&
+          !isItemCompletedInSettings(it.status, effectiveProjectSettings) &&
           !isItemImmutableDueToCompletedSprint(it, effectiveProjectSettings, resolvedAvailableSprints)
       );
       const allEnteringItems = [
@@ -2275,7 +2277,10 @@ export async function PATCH(req: NextRequest) {
               }
             }
           }
-          if (!isItemImmutableDueToCompletedSprint(it as any, descSettings, resolvedAvailableSprints)) {
+          if (
+            !isItemCompletedInSettings(it.status, descSettings) &&
+            !isItemImmutableDueToCompletedSprint(it as any, descSettings, resolvedAvailableSprints)
+          ) {
             descendantsToUpdate.push({ item: it, settings: descSettings });
           }
         }
