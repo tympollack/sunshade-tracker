@@ -633,6 +633,8 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   const [itemsLoadedKey, setItemsLoadedKey] = useState<string | null>(() =>
     !isOverviewSlug && initialCache ? `${tenantSlug}:${projectSlug}` : null
   );
+  const itemsLoadedKeyRef = useRef<string | null>(itemsLoadedKey);
+  itemsLoadedKeyRef.current = itemsLoadedKey;
   const fetchSeqRef = useRef(0);
 
   // Purge client project cache if active session tenant changes to prevent cross-account leaks
@@ -660,14 +662,17 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       projectSettingsRef.current = cached.settings;
       lastSyncedAtRef.current = cached.latestAt;
       setLoading(false);
-      setItemsLoadedKey(`${tenantSlug}:${projectSlug}`);
+      const cachedKey = `${tenantSlug}:${projectSlug}`;
+      itemsLoadedKeyRef.current = cachedKey;
+      setItemsLoadedKey(cachedKey);
       if (!cached.isPartial && cached.hasSchema) {
-        setSchemaLoadedKey(`${tenantSlug}:${projectSlug}`);
+        setSchemaLoadedKey(cachedKey);
       } else {
         setSchemaLoadedKey(null);
       }
     } else {
       setLoading(true);
+      itemsLoadedKeyRef.current = null;
       setItemsLoadedKey(null);
       setSchemaLoadedKey(null);
     }
@@ -1469,7 +1474,9 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     const seq = ++fetchSeqRef.current;
     const activeKey = `${tenantSlug}:${projectSlug}`;
     const cached = !isOverviewSlug ? getProjectCache(projectSlug, tenantSlug) : undefined;
-    if (!cached || isAllProjects) {
+    // Keep the already-loaded table mounted during same-project refetches (including All Projects mode)
+    const alreadyLoadedSameProject = itemsLoadedKeyRef.current === activeKey;
+    if (!alreadyLoadedSameProject && (!cached || isAllProjects)) {
       setLoading(true);
     }
     setIsRefreshing(true);
@@ -1615,6 +1622,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         } else {
           setItems(nextItems);
         }
+        itemsLoadedKeyRef.current = activeKey;
         setItemsLoadedKey(activeKey);
         if (iData.latest_at) {
           lastSyncedAtRef.current = iData.latest_at;
