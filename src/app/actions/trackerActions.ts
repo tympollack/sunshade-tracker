@@ -1139,7 +1139,7 @@ export async function atomicSprintSwapAction(params: {
       // Non-critical fallback for legacy environments
     }
 
-    const { isItemImmutableDueToCompletedSprint } = await import('@/lib/sprint-utils');
+    const { isItemCompletedInSettings, isItemImmutableDueToCompletedSprint } = await import('@/lib/sprint-utils');
 
     const getDescendantIds = (root: any): string[] => {
       const rootId = typeof root === 'string' ? root : root?.id;
@@ -1160,7 +1160,10 @@ export async function atomicSprintSwapAction(params: {
 
           if (matches) {
             visited.add(it.id);
-            if (!isItemImmutableDueToCompletedSprint(it as any, swapProjectSettings, swapSprintDefs)) {
+            if (
+              !isItemCompletedInSettings(it.status, swapProjectSettings) &&
+              !isItemImmutableDueToCompletedSprint(it as any, swapProjectSettings, swapSprintDefs)
+            ) {
               result.push(it.id);
             }
             collect(it.id, it.external_ref_id);

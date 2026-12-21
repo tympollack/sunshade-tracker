@@ -178,6 +178,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   const itemsRef = useRef<WorkItem[]>(items);
   itemsRef.current = items;
   const [coldCount, setColdCount] = useState<number>(0);
+  const [coldBacklogCount, setColdBacklogCount] = useState<number>(0);
   const [isLoadingColdArchive, setIsLoadingColdArchive] = useState(false);
   const lastSyncedAtRef = useRef<string | null>(initialCache?.latestAt || null);
   const isPollingDeltaRef = useRef(false);
@@ -633,6 +634,8 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   const [itemsLoadedKey, setItemsLoadedKey] = useState<string | null>(() =>
     !isOverviewSlug && initialCache ? `${tenantSlug}:${projectSlug}` : null
   );
+  const itemsLoadedKeyRef = useRef<string | null>(itemsLoadedKey);
+  itemsLoadedKeyRef.current = itemsLoadedKey;
   const fetchSeqRef = useRef(0);
 
   // Purge client project cache if active session tenant changes to prevent cross-account leaks
@@ -660,14 +663,17 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       projectSettingsRef.current = cached.settings;
       lastSyncedAtRef.current = cached.latestAt;
       setLoading(false);
-      setItemsLoadedKey(`${tenantSlug}:${projectSlug}`);
+      const cachedKey = `${tenantSlug}:${projectSlug}`;
+      itemsLoadedKeyRef.current = cachedKey;
+      setItemsLoadedKey(cachedKey);
       if (!cached.isPartial && cached.hasSchema) {
-        setSchemaLoadedKey(`${tenantSlug}:${projectSlug}`);
+        setSchemaLoadedKey(cachedKey);
       } else {
         setSchemaLoadedKey(null);
       }
     } else {
       setLoading(true);
+      itemsLoadedKeyRef.current = null;
       setItemsLoadedKey(null);
       setSchemaLoadedKey(null);
     }
@@ -1323,6 +1329,8 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     lastSprintInitializedProjectRef.current = null;
     hasLoadedColdArchiveRef.current = false;
     autoColdArchiveAttemptKeyRef.current = null;
+    setColdCount(0);
+    setColdBacklogCount(0);
     lastSyncedAtRef.current = null;
   }, [projectSlug]);
 
@@ -1468,7 +1476,9 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     const seq = ++fetchSeqRef.current;
     const activeKey = `${tenantSlug}:${projectSlug}`;
     const cached = !isOverviewSlug ? getProjectCache(projectSlug, tenantSlug) : undefined;
-    if (!cached || isAllProjects) {
+    // Keep the already-loaded table mounted during same-project refetches (including All Projects mode)
+    const alreadyLoadedSameProject = itemsLoadedKeyRef.current === activeKey;
+    if (!alreadyLoadedSameProject && (!cached || isAllProjects)) {
       setLoading(true);
     }
     setIsRefreshing(true);
@@ -1476,7 +1486,8 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     try {
       let targetProjectId: string | undefined = undefined;
 
-      const coldQuery = hasLoadedColdArchiveRef.current ? '&include_cold_archive=true&include_archived=true' : '';
+      const requestedCold = hasLoadedColdArchiveRef.current;
+      const coldQuery = requestedCold ? '&include_cold_archive=true&include_archived=true' : '';
       const itemsUrl = isAllProjects
         ? `/api/v1/items?all_projects=true&tenant_slug=${tenantSlug}${coldQuery}`
         : `/api/v1/items?project_slug=${projectSlug}&tenant_slug=${tenantSlug}${coldQuery}`;
@@ -1606,16 +1617,23 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       // 3. Process Work Items
       if (itemsRes.ok) {
         const iData = await itemsRes.json();
-        setItems(iData.items || []);
+        const nextItems = iData.items || [];
+        const preserveColdFromRace = !requestedCold && hasLoadedColdArchiveRef.current;
+        if (preserveColdFromRace) {
+          setItems((prev) => mergeColdArchive(prev, nextItems));
+        } else {
+          setItems(nextItems);
+        }
+        itemsLoadedKeyRef.current = activeKey;
         setItemsLoadedKey(activeKey);
         if (iData.latest_at) {
           lastSyncedAtRef.current = iData.latest_at;
         }
-        if (projectSlug && projectSlug !== 'all') {
+        if (projectSlug && projectSlug !== 'all' && !preserveColdFromRace) {
           setProjectCache(
             projectSlug,
             {
-              items: iData.items || [],
+              items: nextItems,
               settings: projectSettingsRef.current || DEFAULT_PROJECT_SETTINGS,
               latestAt: iData.latest_at || new Date().toISOString(),
               tenantSlug,
@@ -1626,8 +1644,16 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
             tenantSlug
           );
         }
-        if (typeof iData.cold_count === 'number') {
-          setColdCount(iData.cold_count);
+        if (preserveColdFromRace) {
+          setColdCount(0);
+          setColdBacklogCount(0);
+        } else {
+          if (typeof iData.cold_count === 'number') {
+            setColdCount(iData.cold_count);
+          }
+          if (typeof iData.cold_backlog_count === 'number') {
+            setColdBacklogCount(iData.cold_backlog_count);
+          }
         }
       } else if (itemsRes.status === 401) {
         setFetchError('Session expired. Please sign in again.');
@@ -1681,6 +1707,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         if (Array.isArray(data.items)) {
           setItems((prev) => mergeColdArchive(prev, data.items));
           setColdCount(0);
+          setColdBacklogCount(0);
           hasLoadedColdArchiveRef.current = true;
         }
         if (data.latest_at) {
@@ -1757,11 +1784,12 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     try {
       const syncedAt = lastSyncedAtRef.current;
       const targetId = currentProjectId || allProjectsRef.current.find((p) => p.slug === projectSlug)?.id;
+      const coldQuery = hasLoadedColdArchiveRef.current ? '&include_cold_archive=true&include_archived=true' : '';
       const url = isAllProjects
-        ? `/api/v1/items?all_projects=true&tenant_slug=${tenantSlug}&updated_since=${encodeURIComponent(syncedAt)}`
+        ? `/api/v1/items?all_projects=true&tenant_slug=${tenantSlug}&updated_since=${encodeURIComponent(syncedAt)}${coldQuery}`
         : targetId
-        ? `/api/v1/items?project_id=${targetId}&tenant_slug=${tenantSlug}&updated_since=${encodeURIComponent(syncedAt)}`
-        : `/api/v1/items?project_slug=${projectSlug}&tenant_slug=${tenantSlug}&updated_since=${encodeURIComponent(syncedAt)}`;
+        ? `/api/v1/items?project_id=${targetId}&tenant_slug=${tenantSlug}&updated_since=${encodeURIComponent(syncedAt)}${coldQuery}`
+        : `/api/v1/items?project_slug=${projectSlug}&tenant_slug=${tenantSlug}&updated_since=${encodeURIComponent(syncedAt)}${coldQuery}`;
 
       const res = await fetch(url, {
         credentials: 'include',
@@ -4753,6 +4781,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
                   members={workspaceMembers.map((m) => ({ id: m.user_id, name: m.full_name }))}
                   onLazyLoadSprint={handleLazyLoadSprint}
                   coldCount={coldCount}
+                  coldBacklogCount={coldBacklogCount}
                   isLoadingColdArchive={isLoadingColdArchive}
                   onLoadColdArchive={loadColdArchive}
                   tenantSlug={tenantSlug}

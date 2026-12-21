@@ -101,6 +101,7 @@ export interface SprintViewContainerProps {
   allSprintDefs?: SprintDefinition[];
   onLazyLoadSprint?: (sprintIdentifier: string) => Promise<void>;
   coldCount?: number;
+  coldBacklogCount?: number;
   isLoadingColdArchive?: boolean;
   onLoadColdArchive?: () => Promise<void> | void;
   tenantSlug?: string;
@@ -211,6 +212,7 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
     members = [],
     onLazyLoadSprint,
     coldCount = 0,
+    coldBacklogCount = 0,
     isLoadingColdArchive = false,
     onLoadColdArchive,
     tenantSlug = 'default',
@@ -750,7 +752,7 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
         </div>
       ) : (
       <div className="space-y-6">
-        {coldCount > 0 && onLoadColdArchive && (
+        {!hideCompletedSprints && coldCount > 0 && onLoadColdArchive && (
           <div
             data-testid="sprint-cold-archive-banner"
             className="px-4 py-2.5 rounded-xl bg-slate-900/70 border border-slate-800/90 flex flex-wrap items-center justify-between gap-2 text-xs"
@@ -1321,6 +1323,27 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
                         </React.Fragment>
                       );
                     })
+                  )}
+                  {hideCompletedSprints && coldBacklogCount > 0 && onLoadColdArchive && (
+                    <div
+                      className="p-3.5 bg-slate-900/60 border-t border-slate-800/80 text-center text-xs text-slate-400 flex flex-wrap items-center justify-between gap-2 px-6"
+                      data-testid="backlog-cold-archive-banner"
+                    >
+                      <span className="text-slate-400">
+                        {coldBacklogCount} completed backlog {coldBacklogCount === 1 ? 'item is' : 'items are'} cold-archived for initial load speed.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => onLoadColdArchive()}
+                        disabled={isLoadingColdArchive}
+                        data-testid="backlog-load-cold-archive-btn"
+                        className="px-2.5 py-1 rounded bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 text-emerald-300 font-medium text-xs transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        {isLoadingColdArchive
+                          ? 'Loading archived backlog items...'
+                          : `Load Archived Backlog Items (${coldBacklogCount})`}
+                      </button>
+                    </div>
                   )}
                 </div>
                 </div>

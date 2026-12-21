@@ -7,6 +7,7 @@ import {
 import { getDescendantIds } from '@/lib/tree';
 import {
   calculateSprintLeafPoints,
+  isItemCompletedInSettings,
   isItemImmutableDueToCompletedSprint,
 } from '@/lib/sprint-utils';
 import {
@@ -75,7 +76,11 @@ export function expandMutableSprintMoveItems(
     addIfMutable(item);
     const descendantIds = getDescendantIds(allItems, item.id);
     for (const dId of descendantIds) {
-      addIfMutable(byId.get(dId));
+      const desc = byId.get(dId);
+      if (!desc || seen.has(desc.id)) continue;
+      // Skip terminal-status descendants during blanket parent sprint cascade moves
+      if (isItemCompletedInSettings(desc.status, getProjectSettings(desc))) continue;
+      addIfMutable(desc);
     }
   }
 

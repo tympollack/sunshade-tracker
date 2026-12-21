@@ -233,6 +233,92 @@ describe('Delta Synchronization & Cold Archive Partitioning Suite', () => {
       expect(result.current.coldCount).toBe(0);
     });
 
+    it('preserves include_cold_archive=true on refetch and delta polls after cold archive is loaded', async () => {
+      const serverLatestAt = '2026-10-15T02:30:00.000Z';
+      const nextLatestAt = '2026-10-15T02:35:00.000Z';
+      const mockFetch = vi
+        .fn()
+        // 1. initial fetch (cold archive excluded)
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({
+            items: [activeItem],
+            latest_at: serverLatestAt,
+            cold_count: 1,
+            is_delta: false,
+          }),
+        })
+        // 2. loadColdArchive
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({
+            items: [activeItem, coldArchivedItem],
+            latest_at: serverLatestAt,
+            cold_count: 0,
+            is_delta: false,
+          }),
+        })
+        // 3. refetch
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({
+            items: [activeItem, coldArchivedItem],
+            latest_at: nextLatestAt,
+            cold_count: 0,
+            is_delta: false,
+          }),
+        })
+        // 4. pollDelta
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            items: [coldArchivedItem],
+            deleted_ids: [],
+            latest_at: nextLatestAt,
+            is_delta: true,
+          }),
+        });
+      global.fetch = mockFetch;
+
+      const { result } = renderHook(() =>
+        useProjectItems({
+          projectId: 'proj-1',
+          tenantSlug: 'sunshade',
+          autoPoll: false,
+        })
+      );
+
+      await act(async () => {
+        await vi.runAllTimersAsync();
+      });
+      await act(async () => {
+        await result.current.loadColdArchive();
+      });
+      await act(async () => {
+        await result.current.refetch();
+      });
+      expect(mockFetch).toHaveBeenLastCalledWith(
+        '/api/v1/items?tenant_slug=sunshade&project_id=proj-1&include_cold_archive=true',
+        { credentials: 'include', headers: { 'x-tenant-slug': 'sunshade' } }
+      );
+      expect(result.current.items).toHaveLength(2);
+      expect(result.current.coldCount).toBe(0);
+
+      await act(async () => {
+        await result.current.pollDelta();
+      });
+      expect(mockFetch).toHaveBeenLastCalledWith(
+        expect.stringContaining('include_cold_archive=true'),
+        expect.anything()
+      );
+      expect(mockFetch).toHaveBeenLastCalledWith(
+        expect.stringContaining('updated_since='),
+        expect.anything()
+      );
+      expect(result.current.items).toHaveLength(2);
+    });
+
     it('performs delta sync every 2 minutes with If-Modified-Since and handles 304 without state mutations', async () => {
       const serverLatestAt = '2026-10-15T02:30:00.000Z';
       const mockFetch = vi

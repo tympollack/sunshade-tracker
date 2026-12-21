@@ -1058,6 +1058,10 @@ describe('Work Items REST Endpoint (/api/v1/items)', () => {
         return {
           select: vi.fn(() => ({
             eq: vi.fn(() => ({
+              or: vi.fn().mockResolvedValue({
+                data: [{ id: sprintUuid, name: 'Sprint 2026-Q3' }],
+                error: null,
+              }),
               eq: vi.fn(() => ({
                 or: vi.fn().mockResolvedValue({
                   data: [{ id: sprintUuid, name: 'Sprint 2026-Q3' }],
@@ -1158,6 +1162,7 @@ describe('Work Items REST Endpoint (/api/v1/items)', () => {
         return {
           select: vi.fn(() => ({
             eq: vi.fn(() => ({
+              or: vi.fn().mockResolvedValue({ data: [], error: null }),
               eq: vi.fn(() => ({
                 or: vi.fn().mockResolvedValue({ data: [], error: null }),
               })),
@@ -1543,5 +1548,444 @@ describe('Work Items REST Endpoint (/api/v1/items)', () => {
       'task-q3-proj-b',
       'task-q3-proj-c',
     ]);
+  });
+
+  it('BUG-TRK-COLD-STORAGE-FUTURE-SPRINT-BOUNDARY: keeps completed items in planned/unplanned sprints out of cold storage while still partitioning completed sprints and preserving 14-day cutoff', async () => {
+    const oldDate = new Date(Date.now() - 120 * 24 * 60 * 60 * 1000).toISOString();
+    const plannedSprintUuid = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const completedSprintUuid = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+
+    const projectWithFutureSprint = {
+      ...mockProject,
+      settings: {
+        ...mockProject.settings,
+        sprint_settings: {
+          sprints: [
+            { id: 's-settings-planned', name: 'Sprint 2027-Q2', status: 'planned' },
+            { id: completedSprintUuid, name: 'Sprint 2026-Q2', status: 'completed' },
+          ],
+        },
+      },
+    };
+
+    const items = [
+      {
+        id: 'task-planned-rel-done',
+        project_id: mockProject.id,
+        status: 'complete',
+        updated_at: oldDate,
+        deleted_at: null,
+        sprint_id: plannedSprintUuid,
+        metadata: { sprint: 'Sprint 2027-Q1', sprint_id: plannedSprintUuid },
+      },
+      {
+        id: 'task-planned-settings-done',
+        project_id: mockProject.id,
+        status: 'complete',
+        updated_at: oldDate,
+        deleted_at: null,
+        metadata: { sprint: 'Sprint 2027-Q2' },
+      },
+      {
+        id: 'task-completed-sprint-done',
+        project_id: mockProject.id,
+        status: 'complete',
+        updated_at: oldDate,
+        deleted_at: null,
+        sprint_id: completedSprintUuid,
+        metadata: { sprint: 'Sprint 2026-Q2', sprint_id: completedSprintUuid },
+      },
+      {
+        id: 'task-unassigned-old-done',
+        project_id: mockProject.id,
+        status: 'complete',
+        updated_at: oldDate,
+        deleted_at: null,
+        metadata: {},
+      },
+    ];
+
+    const fromMock = vi.mocked(supabaseAdmin.from);
+    fromMock.mockImplementation((table: string) => {
+      if (table === 'tenants') {
+        return {
+          select: vi.fn(() => ({
+            eq: vi.fn(() => ({
+              single: vi.fn().mockResolvedValue({ data: mockTenant, error: null }),
+            })),
+          })),
+        } as any;
+      }
+      if (table === 'projects') {
+        const qb: any = {
+          select: vi.fn(() => qb),
+          eq: vi.fn(() => qb),
+          is: vi.fn(() => Promise.resolve({ data: [projectWithFutureSprint], error: null })),
+          single: vi.fn().mockResolvedValue({ data: projectWithFutureSprint, error: null }),
+        };
+        return qb as any;
+      }
+      if (table === 'sprints') {
+        const qb: any = {
+          select: vi.fn(() => qb),
+          eq: vi.fn(() => qb),
+          or: vi.fn((expr: string) => {
+            expect(expr.includes('project_id.is.null') || expr.includes('status.eq.completed')).toBe(true);
+            return Promise.resolve({
+              data: [
+                {
+                  id: plannedSprintUuid,
+                  name: 'Sprint 2027-Q1',
+                  project_id: mockProject.id,
+                  status: 'planned',
+                  is_active: false,
+                  created_at: oldDate,
+                },
+                {
+                  id: completedSprintUuid,
+                  name: 'Sprint 2026-Q2',
+                  project_id: mockProject.id,
+                  status: 'completed',
+                  is_active: true, // Stale flag must not override completed status
+                  created_at: oldDate,
+                },
+              ],
+              error: null,
+            });
+          }),
+        };
+        return qb as any;
+      }
+      if (table === 'work_items') {
+        let isTouchQuery = false;
+        const queryBuilder: any = {
+          select: vi.fn((fields: string) => {
+            if (fields === 'updated_at') isTouchQuery = true;
+            return queryBuilder;
+          }),
+          eq: vi.fn(() => queryBuilder),
+          is: vi.fn(() => queryBuilder),
+          order: vi.fn(() => {
+            if (isTouchQuery) return queryBuilder;
+            return Promise.resolve({ data: items, error: null });
+          }),
+          limit: vi.fn(() => queryBuilder),
+          single: vi.fn().mockResolvedValue({ data: { updated_at: oldDate }, error: null }),
+          maybeSingle: vi.fn().mockResolvedValue({ data: { updated_at: oldDate }, error: null }),
+        };
+        return queryBuilder as any;
+      }
+      return {} as any;
+    });
+
+    // Single-project mode
+    const projReq = new NextRequest('http://localhost:3000/api/v1/items?project_slug=portfolio', {
+      headers: { Authorization: 'Bearer tk_live_sunshade_master_key' },
+    });
+    const projRes = await getItemsHandler(projReq);
+    expect(projRes.status).toBe(200);
+    const projJson = await projRes.json();
+    expect(projJson.items.map((i: any) => i.id)).toEqual([
+      'task-planned-rel-done',
+      'task-planned-settings-done',
+    ]);
+    expect(projJson.cold_count).toBe(2);
+
+    // Portfolio mode
+    const allReq = new NextRequest('http://localhost:3000/api/v1/items?all_projects=true', {
+      headers: { Authorization: 'Bearer tk_live_sunshade_master_key' },
+    });
+    const allRes = await getItemsHandler(allReq);
+    expect(allRes.status).toBe(200);
+    const allJson = await allRes.json();
+    expect(allJson.items.map((i: any) => i.id)).toEqual([
+      'task-planned-rel-done',
+      'task-planned-settings-done',
+    ]);
+    expect(allJson.cold_count).toBe(2);
+  });
+
+  it('PR-209 BUG_0003/0004/0005: retains workspace planned sprints, overrides stale settings with closed relational sprints, and separates cold_backlog_count', async () => {
+    const oldDate = new Date(Date.now() - 120 * 24 * 60 * 60 * 1000).toISOString();
+    const wsPlannedId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const closedRelId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+
+    const projWithStaleSettings = {
+      ...mockProject,
+      settings: {
+        ...mockProject.settings,
+        sprint_settings: {
+          sprints: [
+            // Stale copy says 'planned', relational row below says 'completed'
+            { id: closedRelId, name: 'Sprint Closed In DB', status: 'planned' },
+          ],
+        },
+      },
+    };
+
+    const items = [
+      {
+        id: 'task-ws-planned-done',
+        project_id: mockProject.id,
+        status: 'complete',
+        updated_at: oldDate,
+        deleted_at: null,
+        sprint_id: wsPlannedId,
+        metadata: { sprint: 'April Planning', sprint_id: wsPlannedId },
+      },
+      {
+        id: 'task-ws-planned-name-only',
+        project_id: mockProject.id,
+        status: 'complete',
+        updated_at: oldDate,
+        deleted_at: null,
+        metadata: { sprint: 'April Planning' },
+      },
+      {
+        id: 'task-stale-settings-closed',
+        project_id: mockProject.id,
+        status: 'complete',
+        updated_at: oldDate,
+        deleted_at: null,
+        sprint_id: closedRelId,
+        metadata: { sprint: 'Sprint Closed In DB', sprint_id: closedRelId },
+      },
+      {
+        id: 'task-stale-settings-name-only',
+        project_id: mockProject.id,
+        status: 'complete',
+        updated_at: oldDate,
+        deleted_at: null,
+        metadata: { sprint: 'Sprint Closed In DB' },
+      },
+      {
+        id: 'task-cold-backlog-done',
+        project_id: mockProject.id,
+        status: 'complete',
+        updated_at: oldDate,
+        deleted_at: null,
+        metadata: {},
+      },
+    ];
+
+    const fromMock = vi.mocked(supabaseAdmin.from);
+    fromMock.mockImplementation((table: string) => {
+      if (table === 'tenants') {
+        return {
+          select: vi.fn(() => ({
+            eq: vi.fn(() => ({
+              single: vi.fn().mockResolvedValue({ data: mockTenant, error: null }),
+            })),
+          })),
+        } as any;
+      }
+      if (table === 'projects') {
+        const qb: any = {
+          select: vi.fn(() => qb),
+          eq: vi.fn(() => qb),
+          is: vi.fn(() => Promise.resolve({ data: [projWithStaleSettings], error: null })),
+          single: vi.fn().mockResolvedValue({ data: projWithStaleSettings, error: null }),
+        };
+        return qb as any;
+      }
+      if (table === 'sprints') {
+        const qb: any = {
+          select: vi.fn(() => qb),
+          eq: vi.fn(() => qb),
+          or: vi.fn().mockResolvedValue({
+            data: [
+              {
+                id: wsPlannedId,
+                name: 'April Planning',
+                project_id: null,
+                status: 'planned',
+                is_active: false,
+                created_at: oldDate,
+              },
+              {
+                id: closedRelId,
+                name: 'Sprint Closed In DB',
+                project_id: mockProject.id,
+                status: 'completed',
+                is_active: false,
+                created_at: oldDate,
+              },
+            ],
+            error: null,
+          }),
+        };
+        return qb as any;
+      }
+      if (table === 'work_items') {
+        let isTouchQuery = false;
+        const queryBuilder: any = {
+          select: vi.fn((fields: string) => {
+            if (fields === 'updated_at') isTouchQuery = true;
+            return queryBuilder;
+          }),
+          eq: vi.fn(() => queryBuilder),
+          is: vi.fn(() => queryBuilder),
+          order: vi.fn(() => {
+            if (isTouchQuery) return queryBuilder;
+            return Promise.resolve({ data: items, error: null });
+          }),
+          limit: vi.fn(() => queryBuilder),
+          single: vi.fn().mockResolvedValue({ data: { updated_at: oldDate }, error: null }),
+          maybeSingle: vi.fn().mockResolvedValue({ data: { updated_at: oldDate }, error: null }),
+        };
+        return queryBuilder as any;
+      }
+      return {} as any;
+    });
+
+    // Single-project mode
+    const projRes = await getItemsHandler(
+      new NextRequest('http://localhost:3000/api/v1/items?project_slug=portfolio', {
+        headers: { Authorization: 'Bearer tk_live_sunshade_master_key' },
+      })
+    );
+    expect(projRes.status).toBe(200);
+    const projJson = await projRes.json();
+    expect(projJson.items.map((i: any) => i.id)).toEqual([
+      'task-ws-planned-done',
+      'task-ws-planned-name-only',
+    ]);
+    expect(projJson.cold_count).toBe(3);
+    expect(projJson.cold_backlog_count).toBe(1);
+
+    // Portfolio mode
+    const allRes = await getItemsHandler(
+      new NextRequest('http://localhost:3000/api/v1/items?all_projects=true', {
+        headers: { Authorization: 'Bearer tk_live_sunshade_master_key' },
+      })
+    );
+    expect(allRes.status).toBe(200);
+    const allJson = await allRes.json();
+    expect(allJson.items.map((i: any) => i.id)).toEqual([
+      'task-ws-planned-done',
+      'task-ws-planned-name-only',
+    ]);
+    expect(allJson.cold_count).toBe(3);
+    expect(allJson.cold_backlog_count).toBe(1);
+  });
+
+  it('PR-210 BUG_0002: retains legacy completed items whose metadata.sprint stores a sprint ID differing from its name', async () => {
+    const oldDate = new Date(Date.now() - 120 * 24 * 60 * 60 * 1000).toISOString();
+    const closedRelId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+    const projWithLegacyId = {
+      ...mockProject,
+      settings: {
+        ...mockProject.settings,
+        sprint_settings: {
+          sprints: [
+            { id: 'q3-legacy', name: 'Sprint Q3', status: 'active' },
+            { id: closedRelId, name: 'Closed Legacy', status: 'planned' }, // stale
+          ],
+        },
+      },
+    };
+
+    const items = [
+      {
+        id: 'task-legacy-active-id',
+        project_id: mockProject.id,
+        status: 'complete',
+        updated_at: oldDate,
+        deleted_at: null,
+        metadata: { sprint: 'q3-legacy' }, // ID stored in metadata.sprint only
+      },
+      {
+        id: 'task-legacy-closed-id',
+        project_id: mockProject.id,
+        status: 'complete',
+        updated_at: oldDate,
+        deleted_at: null,
+        metadata: { sprint: closedRelId }, // relational row overrides stale settings
+      },
+    ];
+
+    const fromMock = vi.mocked(supabaseAdmin.from);
+    fromMock.mockImplementation((table: string) => {
+      if (table === 'tenants') {
+        return {
+          select: vi.fn(() => ({
+            eq: vi.fn(() => ({
+              single: vi.fn().mockResolvedValue({ data: mockTenant, error: null }),
+            })),
+          })),
+        } as any;
+      }
+      if (table === 'projects') {
+        const qb: any = {
+          select: vi.fn(() => qb),
+          eq: vi.fn(() => qb),
+          is: vi.fn(() => Promise.resolve({ data: [projWithLegacyId], error: null })),
+          single: vi.fn().mockResolvedValue({ data: projWithLegacyId, error: null }),
+        };
+        return qb as any;
+      }
+      if (table === 'sprints') {
+        const qb: any = {
+          select: vi.fn(() => qb),
+          eq: vi.fn(() => qb),
+          or: vi.fn().mockResolvedValue({
+            data: [
+              {
+                id: closedRelId,
+                name: 'Closed Legacy',
+                project_id: mockProject.id,
+                status: 'completed',
+                is_active: false,
+                created_at: oldDate,
+              },
+            ],
+            error: null,
+          }),
+        };
+        return qb as any;
+      }
+      if (table === 'work_items') {
+        let isTouchQuery = false;
+        const queryBuilder: any = {
+          select: vi.fn((fields: string) => {
+            if (fields === 'updated_at') isTouchQuery = true;
+            return queryBuilder;
+          }),
+          eq: vi.fn(() => queryBuilder),
+          is: vi.fn(() => queryBuilder),
+          order: vi.fn(() => {
+            if (isTouchQuery) return queryBuilder;
+            return Promise.resolve({ data: items, error: null });
+          }),
+          limit: vi.fn(() => queryBuilder),
+          single: vi.fn().mockResolvedValue({ data: { updated_at: oldDate }, error: null }),
+          maybeSingle: vi.fn().mockResolvedValue({ data: { updated_at: oldDate }, error: null }),
+        };
+        return queryBuilder as any;
+      }
+      return {} as any;
+    });
+
+    // Single-project mode
+    const projRes = await getItemsHandler(
+      new NextRequest('http://localhost:3000/api/v1/items?project_slug=portfolio', {
+        headers: { Authorization: 'Bearer tk_live_sunshade_master_key' },
+      })
+    );
+    expect(projRes.status).toBe(200);
+    const projJson = await projRes.json();
+    expect(projJson.items.map((i: any) => i.id)).toEqual(['task-legacy-active-id']);
+    expect(projJson.cold_count).toBe(1);
+
+    // Portfolio mode
+    const allRes = await getItemsHandler(
+      new NextRequest('http://localhost:3000/api/v1/items?all_projects=true', {
+        headers: { Authorization: 'Bearer tk_live_sunshade_master_key' },
+      })
+    );
+    expect(allRes.status).toBe(200);
+    const allJson = await allRes.json();
+    expect(allJson.items.map((i: any) => i.id)).toEqual(['task-legacy-active-id']);
+    expect(allJson.cold_count).toBe(1);
   });
 });
