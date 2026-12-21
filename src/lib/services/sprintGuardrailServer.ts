@@ -1,7 +1,7 @@
 import { supabaseAdmin } from '@/lib/db';
 import { WorkItem, SprintDefinition } from '@/types/tracker';
 import {
-  calculateSprintLeafPoints,
+  getItemWorkMetric,
   isItemCompletedInSettings,
   isItemImmutableDueToCompletedSprint,
 } from '@/lib/sprint-utils';
@@ -228,24 +228,41 @@ export async function validateSprintIntake(
 
       enteringItemsForProjection = [incomingItem as WorkItem, ...enteringDescendants];
 
-      let subtreeLeafPoints = 0;
-      if (enteringDescendants.length > 0) {
-        subtreeLeafPoints = calculateSprintLeafPoints(
-          enteringItemsForProjection,
-          metricKey || projectSettings
-        );
-      } else {
-        // All child descendants already belong to the sprint; parent move adds 0 net points
-        subtreeLeafPoints = 0;
+      // Determine entering leaf points across the union of already-assigned sprint items
+      // and entering items so a direct child already in the target sprint keeps its parent
+      // from being counted as a leaf (even when an entering grandchild is also moving).
+      // Keep original unmutated estimates on enteringItemsForProjection for capacity projection.
+      const resultParentIds = new Set<string>();
+      for (const it of [...(currentSprintItems || []), ...enteringItemsForProjection]) {
+        const pid = it?.parent_id ? String(it.parent_id).trim() : '';
+        if (
+          pid &&
+          pid.toLowerCase() !== 'null' &&
+          pid.toLowerCase() !== 'undefined' &&
+          pid !== it.id
+        ) {
+          resultParentIds.add(pid);
+        }
       }
+
+      const enteringLeafPoints = enteringItemsForProjection
+        .filter((it) => {
+          if (it.id && resultParentIds.has(String(it.id))) return false;
+          if (it.external_ref_id && resultParentIds.has(String(it.external_ref_id))) return false;
+          return true;
+        })
+        .reduce(
+          (sum, it) => sum + getItemWorkMetric(it, metricKey || projectSettings),
+          0
+        );
 
       const effectiveKey = metricKey || 'story_points';
       validatedIncomingItem = {
         ...incomingItem,
         metadata: {
           ...(incomingItem.metadata || {}),
-          story_points: subtreeLeafPoints,
-          [effectiveKey]: subtreeLeafPoints,
+          story_points: enteringLeafPoints,
+          [effectiveKey]: enteringLeafPoints,
         },
       };
     } else {

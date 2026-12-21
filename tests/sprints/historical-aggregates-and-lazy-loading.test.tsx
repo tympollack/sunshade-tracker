@@ -813,4 +813,71 @@ describe('Historical Sprint Aggregates & Lazy-Loading (TRK-24)', () => {
       'Load All Archived Items (12)'
     );
   });
+
+  it('PR-209 BUG_0005: offers backlog-specific cold-archive load control when completed sprints are hidden and coldBacklogCount > 0', () => {
+    const onLoadColdArchive = vi.fn();
+    const baseProps = {
+      items: [],
+      projectSettings: sampleSettings,
+      isReadOnly: false,
+      pointMode: 'granular' as const,
+      handlePointModeChange: vi.fn(),
+      sprintViewMode: 'flat' as const,
+      setSprintViewMode: vi.fn(),
+      handleToggleCollapseAllSprints: vi.fn(),
+      collapsedSprints: new Set<string>(),
+      toggleSprintCollapse: vi.fn(),
+      handleToggleHideCompletedSprints: vi.fn(),
+      hiddenCompletedSprintsCount: 1,
+      statusFilterOptions: [],
+      effectiveSprintStatuses: ['not_started', 'in_progress', 'complete'],
+      setSprintSelectedStatuses: vi.fn(),
+      levelFilterOptions: [],
+      effectiveSprintLevels: ['story', 'task'],
+      setSprintSelectedLevels: vi.fn(),
+      sprintSortBy: 'order_index' as const,
+      setSprintSortBy: vi.fn(),
+      setIsManageSprintsOpen: vi.fn(),
+      visibleSprints: ['Sprint 2026-Q4'],
+      availableSprints: ['Sprint 2026-Q4', 'Sprint 2026-Q1'],
+      availableSprintDefs: [],
+      allSprintDefs: [],
+      filterSprintItems: (list: any[]) => list,
+      sprintComparator: () => 0,
+      selectedItemIds: new Set<string>(),
+      handleToggleSelectItem: vi.fn(),
+      handleSelectAllInPool: vi.fn(),
+      activeSprintPopover: null,
+      setActiveSprintPopover: vi.fn(),
+      setEditingItem: vi.fn(),
+      getItemHierarchy: () => sampleSettings.hierarchy,
+      getItemStatuses: () => sampleSettings.statuses,
+      deviations: [],
+      setFocusedDeviationId: vi.fn(),
+      setIsReconciliationModalOpen: vi.fn(),
+      isAllProjects: false,
+      allProjects: [],
+      handleUpdateStatus: vi.fn(),
+      handleUpdateItemSprint: vi.fn(),
+      coldCount: 12,
+      coldBacklogCount: 2,
+      onLoadColdArchive,
+    };
+
+    const { rerender } = render(
+      <SprintViewContainer {...baseProps} hideCompletedSprints={true} />
+    );
+    // Top historical sprint disclaimer stays hidden
+    expect(screen.queryByTestId('sprint-cold-archive-banner')).toBeNull();
+    // Backlog-specific control remains available and clickable
+    const backlogBtn = screen.getByTestId('backlog-load-cold-archive-btn');
+    expect(backlogBtn.textContent).toContain('Load Archived Backlog Items (2)');
+    fireEvent.click(backlogBtn);
+    expect(onLoadColdArchive).toHaveBeenCalledTimes(1);
+
+    // When completed sprints are shown, only the top banner renders (no duplicate)
+    rerender(<SprintViewContainer {...baseProps} hideCompletedSprints={false} />);
+    expect(screen.getByTestId('sprint-cold-archive-banner')).toBeInTheDocument();
+    expect(screen.queryByTestId('backlog-cold-archive-banner')).toBeNull();
+  });
 });
