@@ -927,4 +927,125 @@ describe('TASK-TRK-SCOPE-INVARIANTS: Sprint Scope Invariants & Guardrails', () =
       expect(res.valid).toBe(true);
     });
   });
+
+  describe('PR-209 BUG_0002: late-sprint cap for parent with only terminal descendants outside target', () => {
+    it('retains parent own estimate when excluded terminal descendants remain in backlog, and zeroes only when a direct child is in the target sprint', async () => {
+      const activeSprint = {
+        id: 'sprint-late-cap',
+        name: 'Sprint Late Cap',
+        status: 'active',
+        is_active: true,
+        started_at: '2026-10-01T00:00:00Z',
+        ends_at: '2026-10-11T00:00:00Z',
+        committed_points: 20,
+      };
+      const mockTenant = { id: 't-1', slug: 'sunshade' };
+      const mockProjects = [
+        {
+          id: 'p-1',
+          settings: {
+            statuses: [
+              { id: 'not_started', label: 'Not Started', is_completed: false },
+              { id: 'complete', label: 'Complete', is_completed: true },
+            ],
+            sprint_metrics: {
+              runway_cutoff: 0.6,
+              late_inflow_cap: 5,
+              enforce_late_inflow_caps: true,
+              enforce_zero_sum: true,
+              allowed_late_types: ['story', 'task'],
+              completed_statuses: ['complete'],
+            },
+          },
+        },
+      ];
+
+      const parentBacklogOnly = {
+        id: 'story-8pt-backlog',
+        project_id: 'p-1',
+        item_type: 'story',
+        status: 'not_started',
+        metadata: { story_points: 8, added_mid_sprint: true },
+      };
+      const completedChildInBacklog = {
+        id: 'task-done-backlog',
+        project_id: 'p-1',
+        parent_id: 'story-8pt-backlog',
+        item_type: 'task',
+        status: 'complete',
+        metadata: { story_points: 8 },
+      };
+
+      const parentWithChildInTarget = {
+        id: 'story-8pt-offset',
+        project_id: 'p-1',
+        item_type: 'story',
+        status: 'not_started',
+        metadata: { story_points: 8, added_mid_sprint: true },
+      };
+      const openChildInTarget = {
+        id: 'task-open-target',
+        project_id: 'p-1',
+        parent_id: 'story-8pt-offset',
+        item_type: 'task',
+        status: 'not_started',
+        sprint_id: activeSprint.id,
+        metadata: { sprint: activeSprint.name, sprint_id: activeSprint.id, story_points: 8 },
+      };
+
+      const allItems = [
+        parentBacklogOnly,
+        completedChildInBacklog,
+        parentWithChildInTarget,
+        openChildInTarget,
+      ];
+
+      (supabaseAdmin.from as any).mockImplementation((table: string) => {
+        if (table === 'tenants') {
+          return {
+            select: vi.fn().mockReturnThis(),
+            eq: vi.fn().mockReturnThis(),
+            is: vi.fn().mockReturnThis(),
+            maybeSingle: vi.fn().mockResolvedValue({ data: mockTenant, error: null }),
+          };
+        }
+        if (table === 'sprints') {
+          return {
+            select: vi.fn().mockReturnThis(),
+            eq: vi.fn().mockReturnThis(),
+            or: vi.fn().mockReturnThis(),
+            maybeSingle: vi.fn().mockResolvedValue({ data: activeSprint, error: null }),
+          };
+        }
+        if (table === 'projects') {
+          return {
+            select: vi.fn().mockReturnThis(),
+            eq: vi.fn().mockReturnThis(),
+            is: vi.fn().mockResolvedValue({ data: mockProjects, error: null }),
+          };
+        }
+        if (table === 'work_items') {
+          return {
+            select: vi.fn().mockReturnThis(),
+            eq: vi.fn().mockReturnThis(),
+            is: vi.fn().mockResolvedValue({ data: allItems, error: null }),
+          };
+        }
+        return {};
+      });
+
+      // 8pt parent whose only child is completed in the backlog must be rejected by 5pt late-sprint cap
+      await expect(
+        validateSprintIntake('sunshade', 'Sprint Late Cap', parentBacklogOnly, {
+          now: '2026-10-09T00:00:00Z', // 80% elapsed
+        })
+      ).rejects.toThrow(SprintGuardrailError);
+
+      // 8pt parent whose direct child is already in the target sprint adds 0 net leaf points and passes
+      const offsetRes = await validateSprintIntake('sunshade', 'Sprint Late Cap', parentWithChildInTarget, {
+        now: '2026-10-09T00:00:00Z',
+      });
+      expect(offsetRes.valid).toBe(true);
+    });
+  });
 });

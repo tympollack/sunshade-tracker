@@ -1242,4 +1242,187 @@ describe('PR #184 Review Fixes', () => {
       openGrandchild.id,
     ]);
   });
+
+  it('PR-209 BUG_0001: PATCH /api/v1/items does not double-count grandchild points when a completed middle child stays behind', async () => {
+    const targetActiveSprintId = '55555555-5555-4555-8555-555555555555';
+    const settings: ProjectSettings = {
+      schema_version: '1.0',
+      hierarchy: [
+        { type: 'epic', label: 'Epic', level: 1, allowed_parents: [] },
+        { type: 'story', label: 'Story', level: 2, allowed_parents: ['epic'] },
+        { type: 'task', label: 'Task', level: 3, allowed_parents: ['story', 'epic'] },
+      ],
+      statuses: [
+        { id: 'not_started', label: 'Not Started', color: '#94a3b8', order: 1, is_completed: false },
+        { id: 'in_progress', label: 'In Progress', color: '#38bdf8', order: 2, is_completed: false },
+        { id: 'complete', label: 'Complete', color: '#22c55e', order: 3, is_completed: true },
+      ],
+      custom_fields: [],
+      sprint_metrics: {
+        enforce_zero_sum: true,
+        unstarted_statuses: ['not_started'],
+        completed_statuses: ['complete'],
+      },
+      sprint_settings: {
+        sprints: [
+          {
+            id: targetActiveSprintId,
+            name: 'Sprint Cap 5',
+            status: 'active',
+            committed_points: 5,
+          },
+        ],
+      },
+    };
+
+    const zeroPointEpic: WorkItem = {
+      id: 'epic-zero',
+      tenant_id: 'tenant-1',
+      project_id: 'proj-1',
+      parent_id: null,
+      title: 'Zero-point Epic',
+      item_type: 'epic',
+      status: 'in_progress',
+      order_index: 1000,
+      metadata: { story_points: 0 },
+      created_at: '',
+      updated_at: '',
+    };
+    const completedMiddleChild: WorkItem = {
+      id: 'story-done-mid',
+      tenant_id: 'tenant-1',
+      project_id: 'proj-1',
+      parent_id: 'epic-zero',
+      title: 'Completed Middle Story',
+      item_type: 'story',
+      status: 'complete',
+      order_index: 2000,
+      metadata: { story_points: 2 },
+      created_at: '',
+      updated_at: '',
+    };
+    const openGrandchild3pt: WorkItem = {
+      id: 'task-open-3pt',
+      tenant_id: 'tenant-1',
+      project_id: 'proj-1',
+      parent_id: 'story-done-mid',
+      title: 'Open 3pt Grandchild',
+      item_type: 'task',
+      status: 'not_started',
+      order_index: 3000,
+      metadata: { story_points: 3 },
+      created_at: '',
+      updated_at: '',
+    };
+    const allRows = [zeroPointEpic, completedMiddleChild, openGrandchild3pt];
+
+    vi.spyOn(authGuard, 'authenticate').mockResolvedValue({
+      errorResponse: null as any,
+      context: {
+        tenant: { id: 'tenant-1', slug: 'sunshade' } as any,
+        userId: 'user-1',
+        userName: 'Tester',
+        role: 'admin',
+      },
+    });
+    const updatedIds: string[] = [];
+
+    (supabaseAdmin.from as any).mockImplementation((table: string) => {
+      if (table === 'tenants') {
+        return {
+          select: vi.fn().mockReturnValue({
+            eq: vi.fn().mockReturnValue({
+              single: vi.fn().mockResolvedValue({ data: { id: 'tenant-1', slug: 'sunshade' }, error: null }),
+              maybeSingle: vi.fn().mockResolvedValue({ data: { id: 'tenant-1', slug: 'sunshade' }, error: null }),
+            }),
+          }),
+        };
+      }
+      if (table === 'projects') {
+        return {
+          select: vi.fn().mockReturnValue({
+            eq: vi.fn().mockImplementation(() => {
+              const pObj = { id: 'proj-1', settings };
+              return {
+                single: vi.fn().mockResolvedValue({ data: pObj, error: null }),
+                is: vi.fn().mockResolvedValue({ data: [pObj], error: null }),
+              };
+            }),
+          }),
+        };
+      }
+      if (table === 'sprints') {
+        const sprintRow = settings.sprint_settings!.sprints![0];
+        const b: any = {
+          eq: vi.fn().mockImplementation(() => b),
+          or: vi.fn().mockImplementation(() => b),
+          maybeSingle: vi.fn().mockResolvedValue({ data: sprintRow, error: null }),
+          single: vi.fn().mockResolvedValue({ data: sprintRow, error: null }),
+          then: (resolve: any) => Promise.resolve({ data: [sprintRow], error: null }).then(resolve),
+        };
+        return { select: vi.fn().mockReturnValue(b) };
+      }
+      if (table === 'work_items') {
+        return {
+          select: vi.fn().mockReturnValue({
+            eq: vi.fn((col: string, val: string) => {
+              if (col === 'id' && val === zeroPointEpic.id) {
+                return {
+                  eq: vi.fn().mockReturnValue({
+                    single: vi.fn().mockResolvedValue({ data: zeroPointEpic, error: null }),
+                  }),
+                };
+              }
+              if (col === 'tenant_id') {
+                return {
+                  is: vi.fn().mockResolvedValue({ data: allRows, error: null }),
+                  then: (resolve: any) => Promise.resolve({ data: allRows, error: null }).then(resolve),
+                };
+              }
+              return { single: vi.fn().mockResolvedValue({ data: null, error: null }) };
+            }),
+          }),
+          update: vi.fn((patch: any) => ({
+            eq: vi.fn((_col: string, idVal: string) => {
+              updatedIds.push(idVal);
+              return {
+                eq: vi.fn().mockReturnValue({
+                  select: vi.fn().mockImplementation(() => {
+                    const base = allRows.find((it) => it.id === idVal);
+                    const updatedRow = { ...base, ...patch };
+                    return {
+                      single: vi.fn().mockResolvedValue({ data: updatedRow, error: null }),
+                      then: (resolve: any) =>
+                        Promise.resolve({ data: [updatedRow], error: null }).then(resolve),
+                    };
+                  }),
+                }),
+              };
+            }),
+          })),
+        };
+      }
+      return { select: vi.fn().mockReturnValue({ data: [], error: null }) };
+    });
+
+    // Actual moving leaf points = 3, commitment = 5.
+    // Previously double-counted as 3 (synthetic root) + 3 (grandchild) = 6 -> 409 SCOPE_OVERFLOW.
+    const req = new NextRequest('http://localhost:3000/api/v1/items', {
+      method: 'PATCH',
+      body: JSON.stringify({
+        id: zeroPointEpic.id,
+        sprint_id: targetActiveSprintId,
+        metadata: {
+          sprint: 'Sprint Cap 5',
+          sprint_id: targetActiveSprintId,
+          added_mid_sprint: true,
+        },
+      }),
+    });
+    const res = await itemsPatchHandler(req);
+    const body = await res.json();
+    expect(res.status, JSON.stringify(body)).toBe(200);
+    expect(updatedIds).toEqual([zeroPointEpic.id, openGrandchild3pt.id]);
+    expect(body.cascaded_items.map((it: any) => it.id)).toEqual([openGrandchild3pt.id]);
+  });
 });

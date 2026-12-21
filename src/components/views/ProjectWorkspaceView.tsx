@@ -178,6 +178,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   const itemsRef = useRef<WorkItem[]>(items);
   itemsRef.current = items;
   const [coldCount, setColdCount] = useState<number>(0);
+  const [coldBacklogCount, setColdBacklogCount] = useState<number>(0);
   const [isLoadingColdArchive, setIsLoadingColdArchive] = useState(false);
   const lastSyncedAtRef = useRef<string | null>(initialCache?.latestAt || null);
   const isPollingDeltaRef = useRef(false);
@@ -1329,6 +1330,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     hasLoadedColdArchiveRef.current = false;
     autoColdArchiveAttemptKeyRef.current = null;
     setColdCount(0);
+    setColdBacklogCount(0);
     lastSyncedAtRef.current = null;
   }, [projectSlug]);
 
@@ -1644,8 +1646,14 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         }
         if (preserveColdFromRace) {
           setColdCount(0);
-        } else if (typeof iData.cold_count === 'number') {
-          setColdCount(iData.cold_count);
+          setColdBacklogCount(0);
+        } else {
+          if (typeof iData.cold_count === 'number') {
+            setColdCount(iData.cold_count);
+          }
+          if (typeof iData.cold_backlog_count === 'number') {
+            setColdBacklogCount(iData.cold_backlog_count);
+          }
         }
       } else if (itemsRes.status === 401) {
         setFetchError('Session expired. Please sign in again.');
@@ -1699,6 +1707,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         if (Array.isArray(data.items)) {
           setItems((prev) => mergeColdArchive(prev, data.items));
           setColdCount(0);
+          setColdBacklogCount(0);
           hasLoadedColdArchiveRef.current = true;
         }
         if (data.latest_at) {
@@ -4772,6 +4781,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
                   members={workspaceMembers.map((m) => ({ id: m.user_id, name: m.full_name }))}
                   onLazyLoadSprint={handleLazyLoadSprint}
                   coldCount={coldCount}
+                  coldBacklogCount={coldBacklogCount}
                   isLoadingColdArchive={isLoadingColdArchive}
                   onLoadColdArchive={loadColdArchive}
                   tenantSlug={tenantSlug}

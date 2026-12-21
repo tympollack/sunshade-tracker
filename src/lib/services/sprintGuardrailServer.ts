@@ -226,28 +226,34 @@ export async function validateSprintIntake(
           !isItemImmutableDueToCompletedSprint(d, projectSettings, sprintDefsForLock)
       );
 
+      // A parent's own estimate is offset to 0 only when at least one direct child already
+      // resides in the target sprint (so getSprintLeafItems will no longer count the parent as a leaf).
+      // Excluded terminal/locked descendants staying outside the target sprint must NOT zero out the parent.
+      const hasDirectChildInTargetSprint = allDescendants.some(
+        (d) =>
+          isItemInTargetSprint(d) &&
+          ((incomingItem.id && d.parent_id === incomingItem.id) ||
+            Boolean(incomingItem.external_ref_id && d.parent_id === incomingItem.external_ref_id))
+      );
+
       enteringItemsForProjection = [incomingItem as WorkItem, ...enteringDescendants];
 
-      let subtreeLeafPoints = 0;
-      if (enteringDescendants.length > 0) {
-        subtreeLeafPoints = calculateSprintLeafPoints(
-          enteringItemsForProjection,
-          metricKey || projectSettings
-        );
-      } else {
-        // All child descendants already belong to the sprint; parent move adds 0 net points
-        subtreeLeafPoints = 0;
-      }
+      if (enteringDescendants.length > 0 || hasDirectChildInTargetSprint) {
+        const subtreeLeafPoints =
+          enteringDescendants.length > 0
+            ? calculateSprintLeafPoints(enteringItemsForProjection, metricKey || projectSettings)
+            : 0;
 
-      const effectiveKey = metricKey || 'story_points';
-      validatedIncomingItem = {
-        ...incomingItem,
-        metadata: {
-          ...(incomingItem.metadata || {}),
-          story_points: subtreeLeafPoints,
-          [effectiveKey]: subtreeLeafPoints,
-        },
-      };
+        const effectiveKey = metricKey || 'story_points';
+        validatedIncomingItem = {
+          ...incomingItem,
+          metadata: {
+            ...(incomingItem.metadata || {}),
+            story_points: subtreeLeafPoints,
+            [effectiveKey]: subtreeLeafPoints,
+          },
+        };
+      }
     } else {
       enteringItemsForProjection = [incomingItem as WorkItem];
     }

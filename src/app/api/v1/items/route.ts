@@ -193,6 +193,135 @@ function isItemInTargetSprint(it: WorkItem, targetSet: Set<string>): boolean {
   );
 }
 
+const isBacklogWorkItem = (it: WorkItem): boolean =>
+  !it.sprint_id &&
+  (!it.metadata?.sprint ||
+    String(it.metadata.sprint).trim().toLowerCase() === 'unplanned' ||
+    String(it.metadata.sprint).trim() === '');
+
+interface SprintRetentionScope {
+  projectRelationalById: Map<string, string>;
+  projectRelationalByName: Map<string, string>;
+  workspaceRelationalById: Map<string, string>;
+  workspaceRelationalByName: Map<string, string>;
+  settingsById: Map<string, string>;
+  settingsByName: Map<string, string>;
+  hasActiveSprint: boolean;
+  earliestActiveStartMs: number | null;
+}
+
+function buildSprintRetentionScope(
+  projectId: string | undefined,
+  relationalRows: any[],
+  settingsSprints: any[]
+): SprintRetentionScope {
+  const projectRelationalById = new Map<string, string>();
+  const projectRelationalByName = new Map<string, string>();
+  const workspaceRelationalById = new Map<string, string>();
+  const workspaceRelationalByName = new Map<string, string>();
+  const settingsById = new Map<string, string>();
+  const settingsByName = new Map<string, string>();
+  let hasActiveSprint = false;
+  let earliestActiveStartMs: number | null = null;
+
+  const trackActive = (s: any) => {
+    hasActiveSprint = true;
+    const rawDate = s.started_at || s.start_date || s.created_at;
+    if (rawDate) {
+      const sTime = new Date(rawDate).getTime();
+      if (!isNaN(sTime) && (earliestActiveStartMs === null || sTime < earliestActiveStartMs)) {
+        earliestActiveStartMs = sTime;
+      }
+    }
+  };
+
+  for (const s of relationalRows) {
+    if (!s) continue;
+    const effectiveStatus = getEffectiveSprintStatus(s);
+    const idStr = s.id ? String(s.id) : '';
+    const nameStr = s.name ? String(s.name) : '';
+    const isWorkspace = !s.project_id;
+    const matchesProject = Boolean(projectId && s.project_id === projectId);
+    if (!isWorkspace && !matchesProject) continue;
+
+    if (matchesProject) {
+      if (idStr) projectRelationalById.set(idStr, effectiveStatus);
+      if (nameStr) projectRelationalByName.set(nameStr, effectiveStatus);
+    } else if (isWorkspace) {
+      if (idStr) workspaceRelationalById.set(idStr, effectiveStatus);
+      if (nameStr) workspaceRelationalByName.set(nameStr, effectiveStatus);
+    }
+    if (effectiveStatus === 'active') {
+      trackActive(s);
+    }
+  }
+
+  for (const s of settingsSprints) {
+    if (!s) continue;
+    const idStr = s.id ? String(s.id) : '';
+    const nameStr = s.name ? String(s.name) : '';
+    // Relational sprint rows are authoritative over potentially stale settings copies
+    if (idStr && (projectRelationalById.has(idStr) || workspaceRelationalById.has(idStr))) {
+      continue;
+    }
+    const effectiveStatus = getEffectiveSprintStatus(s);
+    if (idStr) settingsById.set(idStr, effectiveStatus);
+    if (nameStr) settingsByName.set(nameStr, effectiveStatus);
+    if (
+      effectiveStatus === 'active' &&
+      !(nameStr && projectRelationalByName.get(nameStr) === 'completed')
+    ) {
+      trackActive(s);
+    }
+  }
+
+  return {
+    projectRelationalById,
+    projectRelationalByName,
+    workspaceRelationalById,
+    workspaceRelationalByName,
+    settingsById,
+    settingsByName,
+    hasActiveSprint,
+    earliestActiveStartMs,
+  };
+}
+
+function isSprintRetainedInScope(
+  scope: SprintRetentionScope | undefined,
+  sprintId?: string | null,
+  sprintName?: string | null
+): boolean {
+  if (!scope) return false;
+  // 1. Resolve by sprint ID first (project relational -> workspace relational -> settings fallback)
+  if (sprintId) {
+    const idStr = String(sprintId);
+    if (scope.projectRelationalById.has(idStr)) {
+      return scope.projectRelationalById.get(idStr) !== 'completed';
+    }
+    if (scope.workspaceRelationalById.has(idStr)) {
+      return scope.workspaceRelationalById.get(idStr) !== 'completed';
+    }
+    if (scope.settingsById.has(idStr)) {
+      return scope.settingsById.get(idStr) !== 'completed';
+    }
+  }
+  // 2. Fallback to name (project relational -> settings fallback -> workspace relational)
+  if (sprintName) {
+    const nameStr = String(sprintName);
+    if (scope.projectRelationalByName.has(nameStr)) {
+      return scope.projectRelationalByName.get(nameStr) !== 'completed';
+    }
+    if (scope.settingsByName.has(nameStr)) {
+      return scope.settingsByName.get(nameStr) !== 'completed';
+    }
+    if (scope.workspaceRelationalByName.has(nameStr)) {
+      return scope.workspaceRelationalByName.get(nameStr) !== 'completed';
+    }
+  }
+  return false;
+}
+
 export async function GET(req: NextRequest) {
   const auth = await authenticate(req);
   if (auth.errorResponse) return auth.errorResponse;
@@ -341,14 +470,14 @@ export async function GET(req: NextRequest) {
       'Cache-Control': 'private, no-cache',
     };
 
-    // Build project completion sets for workspace projects to support custom completion statuses
+    // Build project completion sets and authoritative sprint retention scopes.
+    // Relational sprint rows (including completed and workspace-wide rows) take precedence
+    // over potentially stale project settings copies.
     const projectCompletionMap = new Map<string, Set<string>>();
-    // Retain completed items belonging to any non-completed sprint (active, planned, or unplanned).
-    // Only completed/closed sprints have their completed items cold-partitioned.
-    const retainedSprintsByProject = new Map<string, Set<string>>();
+    const settingsSprintsByProject = new Map<string, any[]>();
+    const tenantProjectIds: string[] = [];
     const tenantProjectSettingsList: any[] = [];
-    let hasActivePortfolioSprint = false;
-    let earliestActiveSprintStartMs: number | null = null;
+    let relationalSprintRows: any[] = [];
 
     try {
       const projTable = supabaseAdmin.from('projects');
@@ -360,22 +489,12 @@ export async function GET(req: NextRequest) {
         const { data: tenantProjects } = await projsQuery;
         if (Array.isArray(tenantProjects)) {
           tenantProjects.forEach((p: any) => {
+            if (p.id) tenantProjectIds.push(p.id);
             if (p.settings) tenantProjectSettingsList.push(p.settings);
             projectCompletionMap.set(p.id, getCompletedStatusSet(p.settings?.statuses));
             const settingsSprints = p.settings?.sprint_settings?.sprints;
             if (Array.isArray(settingsSprints)) {
-              const projSet = retainedSprintsByProject.get(p.id) || new Set<string>();
-              settingsSprints.forEach((s: any) => {
-                const effectiveStatus = getEffectiveSprintStatus(s);
-                if (effectiveStatus !== 'completed') {
-                  if (s.id) projSet.add(String(s.id));
-                  if (s.name) projSet.add(String(s.name));
-                  if (effectiveStatus === 'active') {
-                    hasActivePortfolioSprint = true;
-                  }
-                }
-              });
-              retainedSprintsByProject.set(p.id, projSet);
+              settingsSprintsByProject.set(p.id, settingsSprints);
             }
           });
         }
@@ -393,35 +512,38 @@ export async function GET(req: NextRequest) {
 
         if (typeof sprintQuery.or === 'function') {
           sprintQuery = sprintQuery.or(
-            'status.eq.active,status.eq.planned,status.eq.unplanned,status.is.null,is_active.eq.true'
+            'status.eq.active,status.eq.planned,status.eq.unplanned,status.eq.completed,status.is.null,is_active.eq.true'
           );
         }
 
-        const { data: nonCompletedSprintRows } = await sprintQuery;
-        if (nonCompletedSprintRows && Array.isArray(nonCompletedSprintRows)) {
-          nonCompletedSprintRows.forEach((s: any) => {
-            const effectiveStatus = getEffectiveSprintStatus(s);
-            if (effectiveStatus === 'completed') return;
-            if (s.project_id) {
-              const projSet = retainedSprintsByProject.get(s.project_id) || new Set<string>();
-              if (s.id) projSet.add(String(s.id));
-              if (s.name) projSet.add(String(s.name));
-              retainedSprintsByProject.set(s.project_id, projSet);
-            }
-            if (effectiveStatus === 'active') {
-              hasActivePortfolioSprint = true;
-              const sTime = s.started_at ? new Date(s.started_at).getTime() : new Date(s.created_at).getTime();
-              if (!isNaN(sTime)) {
-                if (earliestActiveSprintStartMs === null || sTime < earliestActiveSprintStartMs) {
-                  earliestActiveSprintStartMs = sTime;
-                }
-              }
-            }
-          });
+        const { data: allSprintRows } = await sprintQuery;
+        if (allSprintRows && Array.isArray(allSprintRows)) {
+          relationalSprintRows = allSprintRows;
         }
       }
     } catch {
       // Non-fatal, fallback to default cadence
+    }
+
+    const retentionScopesByProject = new Map<string, SprintRetentionScope>();
+    const workspaceOnlyScope = buildSprintRetentionScope(undefined, relationalSprintRows, []);
+    let hasActivePortfolioSprint = workspaceOnlyScope.hasActiveSprint;
+    let earliestActiveSprintStartMs: number | null = workspaceOnlyScope.earliestActiveStartMs;
+
+    for (const pid of tenantProjectIds) {
+      const scope = buildSprintRetentionScope(
+        pid,
+        relationalSprintRows,
+        settingsSprintsByProject.get(pid) || []
+      );
+      retentionScopesByProject.set(pid, scope);
+      if (scope.hasActiveSprint) hasActivePortfolioSprint = true;
+      if (
+        scope.earliestActiveStartMs !== null &&
+        (earliestActiveSprintStartMs === null || scope.earliestActiveStartMs < earliestActiveSprintStartMs)
+      ) {
+        earliestActiveSprintStartMs = scope.earliestActiveStartMs;
+      }
     }
 
     const defaultNonSprintPortfolioCutoffMs = Date.now() - 14 * 24 * 60 * 60 * 1000;
@@ -439,14 +561,9 @@ export async function GET(req: NextRequest) {
       const sprintName = it.metadata?.sprint;
       const sprintId = it.sprint_id || it.metadata?.sprint_id;
       if (sprintName || sprintId) {
-        const retainedSet = it.project_id ? retainedSprintsByProject.get(it.project_id) : undefined;
-        const isRetained = Boolean(
-          retainedSet && (
-            (sprintName && retainedSet.has(String(sprintName))) ||
-            (sprintId && retainedSet.has(String(sprintId)))
-          )
-        );
-        return !isRetained;
+        const scope =
+          (it.project_id && retentionScopesByProject.get(it.project_id)) || workspaceOnlyScope;
+        return !isSprintRetainedInScope(scope, sprintId, sprintName);
       }
 
       const updatedMs = new Date(it.updated_at).getTime();
@@ -562,9 +679,20 @@ export async function GET(req: NextRequest) {
 
     let items = allPortfolioItems;
     let coldCount = 0;
+    let coldBacklogCount = 0;
     if (!includeColdArchive && !isTargetingSprint) {
-      items = allPortfolioItems.filter((it) => !isPortfolioItemCold(it));
-      coldCount = allPortfolioItems.length - items.length;
+      const hotItems: WorkItem[] = [];
+      for (const it of allPortfolioItems) {
+        if (isPortfolioItemCold(it)) {
+          coldCount += 1;
+          if (isBacklogWorkItem(it)) {
+            coldBacklogCount += 1;
+          }
+        } else {
+          hotItems.push(it);
+        }
+      }
+      items = hotItems;
     }
 
     if (format === 'tree') {
@@ -595,6 +723,7 @@ export async function GET(req: NextRequest) {
           latest_at: latestPortfolioItemAt,
           is_delta: false,
           cold_count: coldCount,
+          cold_backlog_count: coldBacklogCount,
         },
         { headers: responseHeaders }
       );
@@ -631,6 +760,7 @@ export async function GET(req: NextRequest) {
           latest_at: latestPortfolioItemAt,
           is_delta: false,
           cold_count: coldCount,
+          cold_backlog_count: coldBacklogCount,
         },
         { headers: responseHeaders }
       );
@@ -647,6 +777,7 @@ export async function GET(req: NextRequest) {
         latest_at: latestPortfolioItemAt,
         is_delta: false,
         cold_count: coldCount,
+        cold_backlog_count: coldBacklogCount,
       },
       { headers: responseHeaders }
     );
@@ -719,78 +850,44 @@ export async function GET(req: NextRequest) {
   };
 
   // Sprint lifecycle-aware cold partitioning:
-  // Active and future/planned/unplanned sprint tasks are never cold. Tasks completed within the
-  // active sprint lifecycle or project cadence are retained; older completed items from closed
-  // sprints are cold-partitioned.
-  const retainedSprints = new Set<string>();
-  let hasActiveProjectSprint = false;
-  let earliestActiveSprintStartMs: number | null = null;
+  // Active and future/planned/unplanned sprint tasks (including workspace-wide sprints) are never cold.
+  // Relational sprint rows (including completed rows) take precedence over stale settings copies.
+  let projectRelationalSprints: any[] = [];
 
   try {
     const sprintTable = supabaseAdmin.from('sprints');
     if (sprintTable && typeof sprintTable.select === 'function') {
       let sprintQuery: any = sprintTable
-        .select('id, name, started_at, created_at, status, is_active')
-        .eq('tenant_id', authCtx.tenant.id)
-        .eq('project_id', project.id);
+        .select('id, name, project_id, started_at, created_at, status, is_active')
+        .eq('tenant_id', authCtx.tenant.id);
 
       if (typeof sprintQuery.or === 'function') {
-        sprintQuery = sprintQuery.or(
-          'status.eq.active,status.eq.planned,status.eq.unplanned,status.is.null,is_active.eq.true'
-        );
+        sprintQuery = sprintQuery.or(`project_id.eq.${project.id},project_id.is.null`);
+      } else if (typeof sprintQuery.eq === 'function') {
+        sprintQuery = sprintQuery.eq('project_id', project.id);
       }
 
       const { data: relationalSprints } = await sprintQuery;
       if (relationalSprints && Array.isArray(relationalSprints)) {
-        relationalSprints.forEach((s: any) => {
-          const effectiveStatus = getEffectiveSprintStatus(s);
-          if (effectiveStatus !== 'completed') {
-            if (s.id) retainedSprints.add(String(s.id));
-            if (s.name) retainedSprints.add(String(s.name));
-            if (effectiveStatus === 'active') {
-              hasActiveProjectSprint = true;
-              const sTime = s.started_at ? new Date(s.started_at).getTime() : new Date(s.created_at).getTime();
-              if (!isNaN(sTime)) {
-                if (earliestActiveSprintStartMs === null || sTime < earliestActiveSprintStartMs) {
-                  earliestActiveSprintStartMs = sTime;
-                }
-              }
-            }
-          }
-        });
+        projectRelationalSprints = relationalSprints;
       }
     }
   } catch {
     // Non-fatal, fallback to project settings
   }
 
-  // Fallback to project settings sprint definitions
-  (project?.settings?.sprint_settings?.sprints || []).forEach((s: any) => {
-    const effectiveStatus = getEffectiveSprintStatus(s);
-    if (effectiveStatus !== 'completed') {
-      if (s.id) retainedSprints.add(String(s.id));
-      if (s.name) retainedSprints.add(String(s.name));
-      if (effectiveStatus === 'active') {
-        hasActiveProjectSprint = true;
-        const sDate = s.started_at || s.start_date;
-        if (sDate) {
-          const sTime = new Date(sDate).getTime();
-          if (!isNaN(sTime)) {
-            if (earliestActiveSprintStartMs === null || sTime < earliestActiveSprintStartMs) {
-              earliestActiveSprintStartMs = sTime;
-            }
-          }
-        }
-      }
-    }
-  });
+  const projectRetentionScope = buildSprintRetentionScope(
+    project.id,
+    projectRelationalSprints,
+    project?.settings?.sprint_settings?.sprints || []
+  );
 
   // Default cadence: 90 days (quarterly sprint lifecycle) or configured sprint cadence
   const defaultNonSprintProjectCutoffMs = Date.now() - 14 * 24 * 60 * 60 * 1000;
   const projectCadenceDays = Number(project?.settings?.sprint_settings?.cadence_days) || 90;
-  const projectCadenceCutoffMs = earliestActiveSprintStartMs !== null
-    ? earliestActiveSprintStartMs
-    : hasActiveProjectSprint
+  const projectCadenceCutoffMs = projectRetentionScope.earliestActiveStartMs !== null
+    ? projectRetentionScope.earliestActiveStartMs
+    : projectRetentionScope.hasActiveSprint
     ? Date.now() - projectCadenceDays * 24 * 60 * 60 * 1000
     : defaultNonSprintProjectCutoffMs;
 
@@ -801,11 +898,7 @@ export async function GET(req: NextRequest) {
     const sprintName = it.metadata?.sprint;
     const sprintId = it.sprint_id || it.metadata?.sprint_id;
     if (sprintName || sprintId) {
-      const isRetained = Boolean(
-        (sprintName && retainedSprints.has(String(sprintName))) ||
-        (sprintId && retainedSprints.has(String(sprintId)))
-      );
-      return !isRetained;
+      return !isSprintRetainedInScope(projectRetentionScope, sprintId, sprintName);
     }
     const updatedMs = new Date(it.updated_at).getTime();
     return isNaN(updatedMs) || updatedMs < projectCadenceCutoffMs;
@@ -948,9 +1041,20 @@ export async function GET(req: NextRequest) {
 
   let items = allItems;
   let coldCount = 0;
+  let coldBacklogCount = 0;
   if (!includeColdArchive && !isTargetingSprint) {
-    items = allItems.filter((it) => !isProjectItemCold(it));
-    coldCount = allItems.length - items.length;
+    const hotItems: WorkItem[] = [];
+    for (const it of allItems) {
+      if (isProjectItemCold(it)) {
+        coldCount += 1;
+        if (isBacklogWorkItem(it)) {
+          coldBacklogCount += 1;
+        }
+      } else {
+        hotItems.push(it);
+      }
+    }
+    items = hotItems;
   }
 
   if (format === 'tree') {
@@ -981,6 +1085,7 @@ export async function GET(req: NextRequest) {
         latest_at: latestItemAt,
         is_delta: false,
         cold_count: coldCount,
+        cold_backlog_count: coldBacklogCount,
       },
       { headers: responseHeaders }
     );
@@ -1002,6 +1107,7 @@ export async function GET(req: NextRequest) {
         latest_at: latestItemAt,
         is_delta: false,
         cold_count: coldCount,
+        cold_backlog_count: coldBacklogCount,
       },
       { headers: responseHeaders }
     );
@@ -1017,6 +1123,7 @@ export async function GET(req: NextRequest) {
       latest_at: latestItemAt,
       is_delta: false,
       cold_count: coldCount,
+      cold_backlog_count: coldBacklogCount,
     },
     { headers: responseHeaders }
   );
@@ -1912,36 +2019,18 @@ export async function PATCH(req: NextRequest) {
       metadata.sprint !== ''
     ) {
       const targetSprint = metadata.sprint;
-      const { data: tenantItems } = await supabaseAdmin
-        .from('work_items')
-        .select('*')
-        .eq('tenant_id', authCtx.tenant.id);
-
-      const descendantIds = getDescendantIds(tenantItems || [], id);
-      const mutableDescendants = (tenantItems || []).filter(
-        (it: any) =>
-          descendantIds.includes(it.id) &&
-          !isItemCompletedInSettings(it.status, effectiveProjectSettings) &&
-          !isItemImmutableDueToCompletedSprint(it, effectiveProjectSettings, resolvedAvailableSprints)
-      );
-      const allEnteringItems = [
-        { ...existingItem, metadata: { ...existingItem.metadata, ...metadata } },
-        ...mutableDescendants,
-      ];
-
       const { validateSprintIntake, SprintGuardrailError } = await import(
         '@/lib/services/sprintGuardrailServer'
       );
 
       try {
-        const { calculateSprintLeafPoints } = await import('@/lib/sprint-utils');
-        const enteringPoints = calculateSprintLeafPoints(allEnteringItems as any[]);
+        // Pass the root item's own submitted estimate; validateSprintIntake computes
+        // subtree leaf totals from the descendants that actually move.
         await validateSprintIntake(authCtx.tenant.slug, targetSprint, {
           ...existingItem,
           metadata: {
             ...existingItem.metadata,
             ...metadata,
-            story_points: enteringPoints,
           },
         });
       } catch (err: any) {
