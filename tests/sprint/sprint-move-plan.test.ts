@@ -453,4 +453,60 @@ describe('PR #180 Review Fixes: Sprint Move Descendant Cascade & Capacity Valida
     expect(foreignRes.ok).toBe(false);
     expect(foreignRes.error).toContain('Late-sprint runway threshold exceeded');
   });
+
+  it('BUG-TRK-CASCADE-MOVE-SKIP-TERMINAL-DESCENDANTS: skips terminal-status descendants during blanket parent cascade while still traversing to open grandchildren and allowing direct selection', () => {
+    const parentEpic = makeItem({
+      id: 'epic-1',
+      item_type: 'story',
+      status: 'in_progress',
+      metadata: { sprint: 'Sprint 2026-Q4', story_points: 5 },
+    });
+    const completedChildInActive = makeItem({
+      id: 'task-done-active',
+      parent_id: 'epic-1',
+      item_type: 'task',
+      status: 'complete',
+      metadata: { sprint: 'Sprint 2026-Q4', story_points: 2 },
+    });
+    const completedMiddleStoryInPlanned = makeItem({
+      id: 'story-done-planned',
+      parent_id: 'epic-1',
+      item_type: 'story',
+      status: 'complete',
+      metadata: { sprint: 'Sprint 2027-Q1', story_points: 3 },
+    });
+    const openGrandchild = makeItem({
+      id: 'task-open-grandchild',
+      parent_id: 'story-done-planned',
+      item_type: 'task',
+      status: 'not_started',
+      metadata: { sprint: 'Sprint 2026-Q4', story_points: 1 },
+    });
+
+    const allItems = [
+      parentEpic,
+      completedChildInActive,
+      completedMiddleStoryInPlanned,
+      openGrandchild,
+    ];
+
+    // Blanket parent move skips terminal descendants even when not in a completed sprint,
+    // while still recursing through the terminal middle story to reach openGrandchild.
+    const expandedParent = expandMutableSprintMoveItems(
+      [parentEpic],
+      allItems,
+      () => baseSettings,
+      baseSettings.sprint_settings?.sprints
+    );
+    expect(expandedParent.map((i) => i.id)).toEqual(['epic-1', 'task-open-grandchild']);
+
+    // Direct single selection of a terminal item in an active sprint remains allowed
+    const expandedDirect = expandMutableSprintMoveItems(
+      [completedChildInActive],
+      allItems,
+      () => baseSettings,
+      baseSettings.sprint_settings?.sprints
+    );
+    expect(expandedDirect.map((i) => i.id)).toEqual(['task-done-active']);
+  });
 });

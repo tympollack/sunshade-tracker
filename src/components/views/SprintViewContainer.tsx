@@ -750,7 +750,7 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
         </div>
       ) : (
       <div className="space-y-6">
-        {coldCount > 0 && onLoadColdArchive && (
+        {!hideCompletedSprints && coldCount > 0 && onLoadColdArchive && (
           <div
             data-testid="sprint-cold-archive-banner"
             className="px-4 py-2.5 rounded-xl bg-slate-900/70 border border-slate-800/90 flex flex-wrap items-center justify-between gap-2 text-xs"
