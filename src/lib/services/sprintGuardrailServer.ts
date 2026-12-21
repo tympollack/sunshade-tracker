@@ -1,7 +1,7 @@
 import { supabaseAdmin } from '@/lib/db';
 import { WorkItem, SprintDefinition } from '@/types/tracker';
 import {
-  calculateSprintLeafPoints,
+  getItemWorkMetric,
   isItemCompletedInSettings,
   isItemImmutableDueToCompletedSprint,
 } from '@/lib/sprint-utils';
@@ -226,34 +226,45 @@ export async function validateSprintIntake(
           !isItemImmutableDueToCompletedSprint(d, projectSettings, sprintDefsForLock)
       );
 
-      // A parent's own estimate is offset to 0 only when at least one direct child already
-      // resides in the target sprint (so getSprintLeafItems will no longer count the parent as a leaf).
-      // Excluded terminal/locked descendants staying outside the target sprint must NOT zero out the parent.
-      const hasDirectChildInTargetSprint = allDescendants.some(
-        (d) =>
-          isItemInTargetSprint(d) &&
-          ((incomingItem.id && d.parent_id === incomingItem.id) ||
-            Boolean(incomingItem.external_ref_id && d.parent_id === incomingItem.external_ref_id))
-      );
-
       enteringItemsForProjection = [incomingItem as WorkItem, ...enteringDescendants];
 
-      if (enteringDescendants.length > 0 || hasDirectChildInTargetSprint) {
-        const subtreeLeafPoints =
-          enteringDescendants.length > 0
-            ? calculateSprintLeafPoints(enteringItemsForProjection, metricKey || projectSettings)
-            : 0;
-
-        const effectiveKey = metricKey || 'story_points';
-        validatedIncomingItem = {
-          ...incomingItem,
-          metadata: {
-            ...(incomingItem.metadata || {}),
-            story_points: subtreeLeafPoints,
-            [effectiveKey]: subtreeLeafPoints,
-          },
-        };
+      // Determine entering leaf points across the union of already-assigned sprint items
+      // and entering items so a direct child already in the target sprint keeps its parent
+      // from being counted as a leaf (even when an entering grandchild is also moving).
+      // Keep original unmutated estimates on enteringItemsForProjection for capacity projection.
+      const resultParentIds = new Set<string>();
+      for (const it of [...(currentSprintItems || []), ...enteringItemsForProjection]) {
+        const pid = it?.parent_id ? String(it.parent_id).trim() : '';
+        if (
+          pid &&
+          pid.toLowerCase() !== 'null' &&
+          pid.toLowerCase() !== 'undefined' &&
+          pid !== it.id
+        ) {
+          resultParentIds.add(pid);
+        }
       }
+
+      const enteringLeafPoints = enteringItemsForProjection
+        .filter((it) => {
+          if (it.id && resultParentIds.has(String(it.id))) return false;
+          if (it.external_ref_id && resultParentIds.has(String(it.external_ref_id))) return false;
+          return true;
+        })
+        .reduce(
+          (sum, it) => sum + getItemWorkMetric(it, metricKey || projectSettings),
+          0
+        );
+
+      const effectiveKey = metricKey || 'story_points';
+      validatedIncomingItem = {
+        ...incomingItem,
+        metadata: {
+          ...(incomingItem.metadata || {}),
+          story_points: enteringLeafPoints,
+          [effectiveKey]: enteringLeafPoints,
+        },
+      };
     } else {
       enteringItemsForProjection = [incomingItem as WorkItem];
     }

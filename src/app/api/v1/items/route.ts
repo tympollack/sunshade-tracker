@@ -306,17 +306,27 @@ function isSprintRetainedInScope(
       return scope.settingsById.get(idStr) !== 'completed';
     }
   }
-  // 2. Fallback to name (project relational -> settings fallback -> workspace relational)
+  // 2. Fallback to legacy metadata.sprint selector (may store either a sprint ID or a name).
+  // Precedence: project relational -> project settings -> workspace relational (ID before name per scope).
   if (sprintName) {
-    const nameStr = String(sprintName);
-    if (scope.projectRelationalByName.has(nameStr)) {
-      return scope.projectRelationalByName.get(nameStr) !== 'completed';
+    const sel = String(sprintName);
+    if (scope.projectRelationalById.has(sel)) {
+      return scope.projectRelationalById.get(sel) !== 'completed';
     }
-    if (scope.settingsByName.has(nameStr)) {
-      return scope.settingsByName.get(nameStr) !== 'completed';
+    if (scope.projectRelationalByName.has(sel)) {
+      return scope.projectRelationalByName.get(sel) !== 'completed';
     }
-    if (scope.workspaceRelationalByName.has(nameStr)) {
-      return scope.workspaceRelationalByName.get(nameStr) !== 'completed';
+    if (scope.settingsById.has(sel)) {
+      return scope.settingsById.get(sel) !== 'completed';
+    }
+    if (scope.settingsByName.has(sel)) {
+      return scope.settingsByName.get(sel) !== 'completed';
+    }
+    if (scope.workspaceRelationalById.has(sel)) {
+      return scope.workspaceRelationalById.get(sel) !== 'completed';
+    }
+    if (scope.workspaceRelationalByName.has(sel)) {
+      return scope.workspaceRelationalByName.get(sel) !== 'completed';
     }
   }
   return false;

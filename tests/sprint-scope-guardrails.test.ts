@@ -1047,5 +1047,104 @@ describe('TASK-TRK-SCOPE-INVARIANTS: Sprint Scope Invariants & Guardrails', () =
       });
       expect(offsetRes.valid).toBe(true);
     });
+
+    it('PR-210 BUG_0001: excludes parent own estimate from late-sprint cap when direct child is already in target and grandchild is entering', async () => {
+      const activeSprint = {
+        id: 'sprint-late-grandchild',
+        name: 'Sprint Late Grandchild',
+        status: 'active',
+        is_active: true,
+        started_at: '2026-10-01T00:00:00Z',
+        ends_at: '2026-10-11T00:00:00Z',
+        committed_points: 20,
+      };
+      const mockTenant = { id: 't-1', slug: 'sunshade' };
+      const mockProjects = [
+        {
+          id: 'p-1',
+          settings: {
+            statuses: [
+              { id: 'not_started', label: 'Not Started', is_completed: false },
+              { id: 'complete', label: 'Complete', is_completed: true },
+            ],
+            sprint_metrics: {
+              runway_cutoff: 0.6,
+              late_inflow_cap: 2,
+              enforce_late_inflow_caps: true,
+              enforce_zero_sum: true,
+              allowed_late_types: ['story', 'task', 'epic'],
+              completed_statuses: ['complete'],
+            },
+          },
+        },
+      ];
+
+      const epic8pt = {
+        id: 'epic-8pt',
+        project_id: 'p-1',
+        item_type: 'epic',
+        status: 'not_started',
+        metadata: { story_points: 8, added_mid_sprint: true },
+      };
+      const childInSprint = {
+        id: 'story-1pt-in-sprint',
+        project_id: 'p-1',
+        parent_id: 'epic-8pt',
+        item_type: 'story',
+        status: 'not_started',
+        sprint_id: activeSprint.id,
+        metadata: { sprint: activeSprint.name, sprint_id: activeSprint.id, story_points: 1 },
+      };
+      const grandchild1pt = {
+        id: 'task-1pt-grandchild',
+        project_id: 'p-1',
+        parent_id: 'story-1pt-in-sprint',
+        item_type: 'task',
+        status: 'not_started',
+        metadata: { story_points: 1 },
+      };
+      const allItems = [epic8pt, childInSprint, grandchild1pt];
+
+      (supabaseAdmin.from as any).mockImplementation((table: string) => {
+        if (table === 'tenants') {
+          return {
+            select: vi.fn().mockReturnThis(),
+            eq: vi.fn().mockReturnThis(),
+            is: vi.fn().mockReturnThis(),
+            maybeSingle: vi.fn().mockResolvedValue({ data: mockTenant, error: null }),
+          };
+        }
+        if (table === 'sprints') {
+          return {
+            select: vi.fn().mockReturnThis(),
+            eq: vi.fn().mockReturnThis(),
+            or: vi.fn().mockReturnThis(),
+            maybeSingle: vi.fn().mockResolvedValue({ data: activeSprint, error: null }),
+          };
+        }
+        if (table === 'projects') {
+          return {
+            select: vi.fn().mockReturnThis(),
+            eq: vi.fn().mockReturnThis(),
+            is: vi.fn().mockResolvedValue({ data: mockProjects, error: null }),
+          };
+        }
+        if (table === 'work_items') {
+          return {
+            select: vi.fn().mockReturnThis(),
+            eq: vi.fn().mockReturnThis(),
+            is: vi.fn().mockResolvedValue({ data: allItems, error: null }),
+          };
+        }
+        return {};
+      });
+
+      // Only the 1pt grandchild is a new leaf; the 8pt epic already has a direct child in the target sprint.
+      // Previously checked 8 + 1 = 9 pts against the 2pt late-sprint cap and rejected.
+      const res = await validateSprintIntake('sunshade', 'Sprint Late Grandchild', epic8pt, {
+        now: '2026-10-09T00:00:00Z', // 80% elapsed
+      });
+      expect(res.valid).toBe(true);
+    });
   });
 });
