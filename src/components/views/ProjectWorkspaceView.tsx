@@ -64,11 +64,12 @@ import {
   updateSprintAction,
   deleteSprintAction,
 } from '@/app/actions/sprintActions';
-import { mergeColdArchive, reconcileDelta } from '@/hooks/useProjectItems';
+import { dedupeItemsById, mergeColdArchive, reconcileDelta } from '@/hooks/useProjectItems';
 import {
   getProjectCache,
   setProjectCache,
   clearProjectCache,
+  hydratePortfolioProjectCaches,
   preloadPortfolioItems,
   syncOptimisticMutationToCache,
 } from '@/context/ProjectDataContext';
@@ -1617,7 +1618,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       // 3. Process Work Items
       if (itemsRes.ok) {
         const iData = await itemsRes.json();
-        const nextItems = iData.items || [];
+        const nextItems = dedupeItemsById(iData.items || []);
         const preserveColdFromRace = !requestedCold && hasLoadedColdArchiveRef.current;
         if (preserveColdFromRace) {
           setItems((prev) => mergeColdArchive(prev, nextItems));
@@ -1629,7 +1630,14 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         if (iData.latest_at) {
           lastSyncedAtRef.current = iData.latest_at;
         }
-        if (projectSlug && projectSlug !== 'all' && !preserveColdFromRace) {
+        if (isAllProjects && !preserveColdFromRace) {
+          hydratePortfolioProjectCaches(
+            nextItems,
+            iData.latest_at || new Date().toISOString(),
+            tenantSlug,
+            !requestedCold
+          );
+        } else if (projectSlug && projectSlug !== 'all' && !preserveColdFromRace) {
           setProjectCache(
             projectSlug,
             {
@@ -1889,8 +1897,11 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   }, [fetchData]);
 
   useEffect(() => {
+    // In portfolio overview mode, fetchData() already loads all_projects=true items
+    // and hydrates per-project caches, so skip firing a duplicate concurrent preload.
+    if (isOverviewSlug) return;
     preloadPortfolioItems(tenantSlug);
-  }, [tenantSlug]);
+  }, [tenantSlug, isOverviewSlug]);
 
   const isCompleteStatus = useCallback((statusId: string) => {
     const norm = (statusId || '').toLowerCase().trim();

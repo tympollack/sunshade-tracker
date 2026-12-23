@@ -33,9 +33,35 @@ export interface UseProjectItemsResult {
 }
 
 /**
+ * Deduplicates work items by `id`, keeping the last occurrence for any duplicate ID
+ * while preserving the position of its first appearance.
+ */
+export function dedupeItemsById(items: WorkItem[]): WorkItem[] {
+  if (!Array.isArray(items) || items.length <= 1) return Array.isArray(items) ? items : [];
+  const latestById = new Map<string, WorkItem>();
+  for (const item of items) {
+    if (!item?.id) continue;
+    latestById.set(item.id, item);
+  }
+  const emitted = new Set<string>();
+  const result: WorkItem[] = [];
+  for (const item of items) {
+    if (!item?.id) {
+      result.push(item);
+      continue;
+    }
+    if (emitted.has(item.id)) continue;
+    emitted.add(item.id);
+    result.push(latestById.get(item.id)!);
+  }
+  return result;
+}
+
+/**
  * Reconciles an incremental delta sync payload against existing state.
  * 1. Upserts mutated items (overwrites existing by ID, appends newly created).
  * 2. Evicts tombstoned records present in deletedIds.
+ * 3. Guarantees unique IDs across surviving and newly appended items.
  */
 export function reconcileDelta(
   currentItems: WorkItem[],
@@ -43,16 +69,18 @@ export function reconcileDelta(
   deletedIds: string[]
 ): WorkItem[] {
   const deletedSet = new Set(deletedIds);
-  const deltaMap = new Map(deltaItems.map((item) => [item.id, item]));
+  const dedupedCurrent = dedupeItemsById(currentItems);
+  const dedupedDelta = dedupeItemsById(deltaItems);
+  const deltaMap = new Map(dedupedDelta.map((item) => [item.id, item]));
 
   // Evict tombstoned IDs and update existing items
-  const surviving = currentItems
+  const surviving = dedupedCurrent
     .filter((item) => !deletedSet.has(item.id))
     .map((item) => deltaMap.get(item.id) ?? item);
 
   // Append newly created items not previously in local state
-  const existingIdSet = new Set(currentItems.map((i) => i.id));
-  const newItems = deltaItems.filter(
+  const existingIdSet = new Set(dedupedCurrent.map((i) => i.id));
+  const newItems = dedupedDelta.filter(
     (item) => !existingIdSet.has(item.id) && !deletedSet.has(item.id)
   );
 
@@ -60,16 +88,19 @@ export function reconcileDelta(
 }
 
 /**
- * Merges cold archived completed items smoothly into state without thrashing.
+ * Merges cold archived completed items smoothly into state without thrashing
+ * or introducing duplicate IDs.
  */
 export function mergeColdArchive(
   currentItems: WorkItem[],
   coldItems: WorkItem[]
 ): WorkItem[] {
-  const coldMap = new Map(coldItems.map((i) => [i.id, i]));
-  const updated = currentItems.map((i) => coldMap.get(i.id) || i);
-  const currentIdSet = new Set(currentItems.map((i) => i.id));
-  const newlyAdded = coldItems.filter((i) => !currentIdSet.has(i.id));
+  const dedupedCurrent = dedupeItemsById(currentItems);
+  const dedupedCold = dedupeItemsById(coldItems);
+  const coldMap = new Map(dedupedCold.map((i) => [i.id, i]));
+  const updated = dedupedCurrent.map((i) => coldMap.get(i.id) || i);
+  const currentIdSet = new Set(dedupedCurrent.map((i) => i.id));
+  const newlyAdded = dedupedCold.filter((i) => !currentIdSet.has(i.id));
   return [...updated, ...newlyAdded];
 }
 
@@ -163,7 +194,7 @@ export function useProjectItems(options: UseProjectItemsOptions = {}): UseProjec
         const res = await fetch(url, { credentials: 'include', headers });
         if (res.ok) {
           const data = await res.json();
-          const fetchedItems = data.items || [];
+          const fetchedItems = dedupeItemsById(data.items || []);
           const preserveColdFromRace = !requestedCold && hasLoadedColdArchiveRef.current;
           const latest = data.latest_at || new Date().toISOString();
           lastSyncedAtRef.current = latest;
