@@ -420,30 +420,34 @@ export async function GET(req: NextRequest) {
       touchQuery = touchQuery.limit(1);
     }
 
-    let touchData: any = null;
-    if (typeof touchQuery.maybeSingle === 'function') {
-      const res = await touchQuery.maybeSingle();
-      touchData = res?.data;
-    } else if (typeof touchQuery.single === 'function') {
-      const res = await touchQuery.single().catch(() => ({ data: null }));
-      touchData = res?.data;
-    } else if (typeof touchQuery.then === 'function') {
-      const res = await touchQuery.catch(() => ({ data: null }));
-      touchData = Array.isArray(res?.data) ? res.data[0] : res?.data;
-    }
+    const execTouchQuery = async (q: any): Promise<any> => {
+      if (typeof q.maybeSingle === 'function') {
+        const res = await q.maybeSingle();
+        return res?.data ?? null;
+      }
+      if (typeof q.single === 'function') {
+        const res = await q.single().catch(() => ({ data: null }));
+        return res?.data ?? null;
+      }
+      if (typeof q.then === 'function') {
+        const res = await q.catch(() => ({ data: null }));
+        return Array.isArray(res?.data) ? res.data[0] : res?.data ?? null;
+      }
+      return null;
+    };
 
-    // Check projects updated_at as well for schema/status changes
+    // Check projects updated_at as well for schema/status changes (in parallel with work_items touch query)
     let projTouchQuery: any = supabaseAdmin
       .from('projects')
       .select('updated_at')
       .eq('tenant_id', authCtx.tenant.id);
     if (typeof projTouchQuery.order === 'function') projTouchQuery = projTouchQuery.order('updated_at', { ascending: false });
     if (typeof projTouchQuery.limit === 'function') projTouchQuery = projTouchQuery.limit(1);
-    const { data: projTouchData } = typeof projTouchQuery.maybeSingle === 'function'
-      ? await projTouchQuery.maybeSingle()
-      : typeof projTouchQuery.single === 'function'
-      ? await projTouchQuery.single().catch(() => ({ data: null }))
-      : { data: null };
+
+    const [touchData, projTouchData] = await Promise.all([
+      execTouchQuery(touchQuery),
+      execTouchQuery(projTouchQuery),
+    ]);
 
     const projMs = projTouchData?.updated_at ? new Date(projTouchData.updated_at).getTime() : 0;
     const itemMs = touchData?.updated_at ? new Date(touchData.updated_at).getTime() : 0;
@@ -455,6 +459,19 @@ export async function GET(req: NextRequest) {
       'Last-Modified': latestTouch.toUTCString(),
       'Cache-Control': 'private, no-cache',
     };
+
+    // Short-circuit HTTP 304 before querying full project settings, sprints, or work items
+    const clientTimestamp = updatedSince || ifModifiedSince;
+    if (clientTimestamp) {
+      const clientTime = new Date(clientTimestamp).getTime();
+      const compareTime = updatedSince ? itemMs : maxPortfolioTouchMs;
+      if (!isNaN(clientTime) && compareTime <= clientTime && compareTime > 0) {
+        return new Response(null, {
+          status: 304,
+          headers: responseHeaders,
+        });
+      }
+    }
 
     // Build project completion sets and authoritative sprint retention scopes.
     // Relational sprint rows (including completed and workspace-wide rows) take precedence
@@ -555,18 +572,6 @@ export async function GET(req: NextRequest) {
       const updatedMs = new Date(it.updated_at).getTime();
       return isNaN(updatedMs) || updatedMs < portfolioCadenceCutoffMs;
     };
-
-    const clientTimestamp = updatedSince || ifModifiedSince;
-    if (clientTimestamp) {
-      const clientTime = new Date(clientTimestamp).getTime();
-      const compareTime = updatedSince ? itemMs : maxPortfolioTouchMs;
-      if (!isNaN(clientTime) && compareTime <= clientTime && compareTime > 0) {
-        return new Response(null, {
-          status: 304,
-          headers: responseHeaders,
-        });
-      }
-    }
 
     if (updatedSince) {
       let deltaQuery: any = supabaseAdmin
@@ -833,6 +838,19 @@ export async function GET(req: NextRequest) {
     'Cache-Control': 'private, no-cache',
   };
 
+  // Short-circuit HTTP 304 before querying sprints or full work items
+  const clientTimestamp = updatedSince || ifModifiedSince;
+  if (clientTimestamp) {
+    const clientTime = new Date(clientTimestamp).getTime();
+    const compareTime = maxTouchMs;
+    if (!isNaN(clientTime) && compareTime <= clientTime && compareTime > 0) {
+      return new Response(null, {
+        status: 304,
+        headers: responseHeaders,
+      });
+    }
+  }
+
   // Sprint lifecycle-aware cold partitioning:
   // Active and future/planned/unplanned sprint tasks (including workspace-wide sprints) are never cold.
   // Relational sprint rows (including completed rows) take precedence over stale settings copies.
@@ -887,18 +905,6 @@ export async function GET(req: NextRequest) {
     const updatedMs = new Date(it.updated_at).getTime();
     return isNaN(updatedMs) || updatedMs < projectCadenceCutoffMs;
   };
-
-  const clientTimestamp = updatedSince || ifModifiedSince;
-  if (clientTimestamp) {
-    const clientTime = new Date(clientTimestamp).getTime();
-    const compareTime = maxTouchMs;
-    if (!isNaN(clientTime) && compareTime <= clientTime && compareTime > 0) {
-      return new Response(null, {
-        status: 304,
-        headers: responseHeaders,
-      });
-    }
-  }
 
   // Incremental Delta Logic
   if (updatedSince) {
