@@ -1,0 +1,14 @@
+# Verified historical false positives: unit test fixtures and .env.example placeholders
+b3f1fba1da4b2701755590962e8efd7d080a2e02:tests/pr159-staging-fixes.test.ts:generic-api-key:236
+b3f1fba1da4b2701755590962e8efd7d080a2e02:tests/pr159-staging-fixes.test.ts:generic-api-key:285
+b3f1fba1da4b2701755590962e8efd7d080a2e02:tests/pr159-staging-fixes.test.ts:generic-api-key:327
+1cdf9cc68529cdccb422dd4173783e281f114df9:tests/pr159-staging-fixes.test.ts:generic-api-key:143
+1cdf9cc68529cdccb422dd4173783e281f114df9:tests/pr159-staging-fixes.test.ts:generic-api-key:184
+29e766af762c526adbbeda27d5435def8034a039:tests/analytics/monte-carlo-cache.test.tsx:generic-api-key:85
+de3a65bc70ab601dbaa1b0c1467580743b8149ca:tests/ci-failure-reporter.test.ts:generic-api-key:93
+a1f2292a551eff118f2dbbd1091ff31049c26d51:tests/ci-failure-reporter.test.ts:generic-api-key:76
+4b7ff756d9920caf03e14c9cd60b02b90dc606b6:tests/setup.ts:generic-api-key:5
+eeeabbdf233407f3e9b70bfdd5bd9d5d757c4978:tests/auth-guard.test.ts:generic-api-key:85
+edfdd378fdff09fdeed4f501201eba20630ef560:tests/auth-guard.test.ts:generic-api-key:177
+f9aa8d4559f8e2fe58b827c367e052c14aa745d5:.env.example:generic-api-key:4
+f9aa8d4559f8e2fe58b827c367e052c14aa745d5:.env.example:generic-api-key:5
