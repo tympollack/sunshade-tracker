@@ -36,46 +36,22 @@ import {
   executeNonBlockingCompletionSideEffects,
   hasVerifiedDbArtifactProvenance,
 } from '@/lib/service-refusal-server';
+import { fetchAllRows } from '@/lib/services/postgrest-pagination';
 
 /**
- * Automatically pages through Supabase PostgREST queries in 1000-row chunks
- * to bypass the default 1000-row ceiling. Falls back to direct awaiting if .range()
- * is not supported (e.g. in unit test mock environments).
+ * Applies a deterministic `(order_index ASC, id ASC)` sort order for stable
+ * offset pagination across ties. Safely tolerates unit test mocks whose `.order()`
+ * returns a terminal promise instead of a chainable builder.
  */
-async function fetchAllRows<T = any>(queryBuilder: any): Promise<{ data: T[]; error: any }> {
-  if (!queryBuilder) {
-    return { data: [], error: null };
+function applyDeterministicItemOrder(queryBuilder: any): any {
+  if (!queryBuilder || typeof queryBuilder.order !== 'function') {
+    return queryBuilder;
   }
-
-  if (typeof queryBuilder.range !== 'function') {
-    const res = await queryBuilder;
-    if (res?.error) return { data: [], error: res.error };
-    return { data: (res?.data || []) as T[], error: null };
+  const ordered = queryBuilder.order('order_index', { ascending: true });
+  if (ordered && typeof ordered.order === 'function') {
+    return ordered.order('id', { ascending: true });
   }
-
-  const CHUNK_SIZE = 1000;
-  let allData: T[] = [];
-  let from = 0;
-  let hasMore = true;
-
-  while (hasMore) {
-    const chunkQuery = queryBuilder.range(from, from + CHUNK_SIZE - 1);
-    const { data, error } = await chunkQuery;
-    if (error) {
-      return { data: allData, error };
-    }
-    if (!data || data.length === 0) {
-      break;
-    }
-    allData.push(...data);
-    if (data.length < CHUNK_SIZE) {
-      hasMore = false;
-    } else {
-      from += CHUNK_SIZE;
-    }
-  }
-
-  return { data: allData, error: null };
+  return ordered;
 }
 
 /**
@@ -607,9 +583,7 @@ export async function GET(req: NextRequest) {
       if (typeFilter && typeof deltaQuery.eq === 'function') {
         deltaQuery = deltaQuery.eq('item_type', typeFilter);
       }
-      if (typeof deltaQuery.order === 'function') {
-        deltaQuery = deltaQuery.order('order_index', { ascending: true });
-      }
+      deltaQuery = applyDeterministicItemOrder(deltaQuery);
 
       const { data: rawDeltaRows, error: deltaErr } = await fetchAllRows<WorkItem>(deltaQuery);
       if (deltaErr) {
@@ -663,9 +637,9 @@ export async function GET(req: NextRequest) {
     if (typeof itemsQuery.is === 'function') {
       itemsQuery = itemsQuery.is('deleted_at', null);
     }
-    itemsQuery = itemsQuery.order('order_index', { ascending: true });
     if (statusFilter) itemsQuery = itemsQuery.eq('status', statusFilter);
     if (typeFilter) itemsQuery = itemsQuery.eq('item_type', typeFilter);
+    itemsQuery = applyDeterministicItemOrder(itemsQuery);
 
     const { data: rawItems, error: itemsErr } = await fetchAllRows<WorkItem>(itemsQuery);
     if (itemsErr) {
@@ -943,9 +917,7 @@ export async function GET(req: NextRequest) {
     if (typeFilter && typeof deltaQuery.eq === 'function') {
       deltaQuery = deltaQuery.eq('item_type', typeFilter);
     }
-    if (typeof deltaQuery.order === 'function') {
-      deltaQuery = deltaQuery.order('order_index', { ascending: true });
-    }
+    deltaQuery = applyDeterministicItemOrder(deltaQuery);
 
     const { data: rawDeltaRows, error: deltaErr } = await fetchAllRows<WorkItem>(deltaQuery);
     if (deltaErr) {
@@ -1028,10 +1000,9 @@ export async function GET(req: NextRequest) {
     itemsQuery = itemsQuery.is('deleted_at', null);
   }
 
-  itemsQuery = itemsQuery.order('order_index', { ascending: true });
-
   if (statusFilter) itemsQuery = itemsQuery.eq('status', statusFilter);
   if (typeFilter) itemsQuery = itemsQuery.eq('item_type', typeFilter);
+  itemsQuery = applyDeterministicItemOrder(itemsQuery);
 
   const { data: rawItems, error: itemsErr } = await fetchAllRows<WorkItem>(itemsQuery);
 
