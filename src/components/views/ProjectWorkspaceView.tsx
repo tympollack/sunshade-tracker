@@ -940,10 +940,20 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     (itemsList: WorkItem[]) => {
       let res = itemsList;
       if (sprintSelectedStatuses !== null) {
-        res = res.filter((it) => effectiveSprintStatuses.includes(it.status));
+        const normalizedStatuses = new Set(
+          effectiveSprintStatuses.map((s) => (s || '').toLowerCase().trim())
+        );
+        res = res.filter((it) =>
+          normalizedStatuses.has((it.status || '').toLowerCase().trim())
+        );
       }
       if (sprintSelectedLevels !== null) {
-        res = res.filter((it) => effectiveSprintLevels.includes(it.item_type));
+        const normalizedLevels = new Set(
+          effectiveSprintLevels.map((l) => (l || '').toLowerCase().trim())
+        );
+        res = res.filter((it) =>
+          normalizedLevels.has((it.item_type || '').toLowerCase().trim())
+        );
       }
       return [...res].sort(sprintComparator);
     },
@@ -3822,21 +3832,27 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
 
   // Filter Options and Lookups
   const statusFilterOptions = useMemo(() => {
-    return projectSettings.statuses.map((s) => ({
-      id: s.id,
-      label: s.label,
-      color: s.color,
-      count: items.filter((it) => it.status === s.id).length,
-    }));
+    return projectSettings.statuses.map((s) => {
+      const normalizedId = (s.id || '').toLowerCase().trim();
+      return {
+        id: s.id,
+        label: s.label,
+        color: s.color,
+        count: items.filter((it) => (it.status || '').toLowerCase().trim() === normalizedId).length,
+      };
+    });
   }, [projectSettings.statuses, items]);
 
   const levelFilterOptions = useMemo(() => {
-    return projectSettings.hierarchy.map((h) => ({
-      id: h.type,
-      label: h.label,
-      color: getHierarchyLevelColor(h.type, projectSettings.hierarchy).hex,
-      count: items.filter((it) => it.item_type === h.type).length,
-    }));
+    return projectSettings.hierarchy.map((h) => {
+      const normalizedType = (h.type || '').toLowerCase().trim();
+      return {
+        id: h.type,
+        label: h.label,
+        color: getHierarchyLevelColor(h.type, projectSettings.hierarchy).hex,
+        count: items.filter((it) => (it.item_type || '').toLowerCase().trim() === normalizedType).length,
+      };
+    });
   }, [projectSettings.hierarchy, items]);
 
   const assigneeFilterOptions = useMemo(() => {
