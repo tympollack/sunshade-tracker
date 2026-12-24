@@ -7,7 +7,7 @@ export { createServiceClient, createServerClient } from '@/lib/supabase-server';
 
 // Lazy singleton service client — only instantiated when first accessed at request time.
 // Using a getter function pattern avoids the Proxy type mismatch and is simpler.
-import { createClient } from '@supabase/supabase-js';
+import { createServiceClient as createCanopyServiceClient } from '@digitalcanopy/supabase/server';
 
 function getAdminClient() {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -15,9 +15,8 @@ function getAdminClient() {
   if (!url || !key) {
     throw new Error('[tracker] Missing NEXT_PUBLIC_SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY');
   }
-  return createClient(url, key, {
+  return createCanopyServiceClient(url, key, {
     db: { schema: 'tracker' },
-    auth: { persistSession: false, autoRefreshToken: false },
   });
 }
 
