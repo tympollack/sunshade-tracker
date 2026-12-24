@@ -3,6 +3,7 @@ import { NextRequest } from 'next/server';
 
 const mockCreateBrowserClient = vi.fn((..._args: any[]) => ({ auth: {} }));
 const mockCreateServerClient = vi.fn();
+const mockCreateServiceClient = vi.fn((..._args: any[]) => ({ from: vi.fn() }));
 const mockCookiesGetAll = vi.fn(() => []);
 const mockCookiesSet = vi.fn();
 const mockHeadersGet = vi.fn();
@@ -18,6 +19,7 @@ vi.mock('@digitalcanopy/supabase/server', async () => {
   return {
     ...actual,
     createServerClient: (...args: any[]) => mockCreateServerClient(...args),
+    createServiceClient: (...args: any[]) => mockCreateServiceClient(...args),
   };
 });
 
@@ -118,6 +120,19 @@ describe('@digitalcanopy/supabase adapter adoption', () => {
     expect(setCookies[0]).not.toContain('Domain=');
     expect(setCookies[1]).toContain('sb-ref-auth-token.1=');
     expect(setCookies[1]).toContain('Domain=.sunshade.icu');
+  });
+
+  it('delegates createServiceClient to @digitalcanopy/supabase/server with tracker schema', async () => {
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'placeholder-service-key';
+    const { createServiceClient } = await import('@/lib/supabase-server');
+    createServiceClient();
+
+    expect(mockCreateServiceClient).toHaveBeenCalledTimes(1);
+    expect(mockCreateServiceClient).toHaveBeenCalledWith(
+      'https://placeholder.supabase.co',
+      'placeholder-service-key',
+      { db: { schema: 'tracker' } }
+    );
   });
 
   it('uses applySetCookiesToHeaders in middleware so duplicate cookie-name deletions survive', async () => {
