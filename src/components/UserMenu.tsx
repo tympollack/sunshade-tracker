@@ -4,6 +4,9 @@ import { useState, useRef, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { useRouter } from 'next/navigation';
 import { LogOut, Settings, Key, ChevronDown, Copy, Check, User } from 'lucide-react';
+import { wipeWorkItemStore } from '@/lib/cache/workItemStore';
+import { broadcastItemMutation } from '@/lib/sync-channel';
+import { clearProjectCache } from '@/context/ProjectDataContext';
 
 interface UserMenuProps {
   tenantName: string;
@@ -76,7 +79,17 @@ export function UserMenu({ tenantName, tenantSlug, userEmail, apiKeyPreview }: U
     }
   };
 
-  const handleSignOut = () => {
+  const handleSignOut = async () => {
+    try {
+      clearProjectCache();
+      broadcastItemMutation({ type: 'CACHE_WIPE' });
+      await Promise.race([
+        wipeWorkItemStore(),
+        new Promise((resolve) => setTimeout(resolve, 500)),
+      ]);
+    } catch {
+      // Never block sign-out on cache cleanup
+    }
     router.push('/api/auth/logout');
   };
 

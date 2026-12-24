@@ -3,6 +3,7 @@
 import { useEffect, useRef } from 'react';
 import { WorkItem } from '@/types/tracker';
 import { subscribeToItemSync } from '@/lib/sync-channel';
+import { clearProjectCache } from '@/context/ProjectDataContext';
 
 export interface UseTabSyncProps {
   items: WorkItem[];
@@ -246,6 +247,10 @@ export function useTabSync({
           }
         }
         fetchDataRef.current();
+      } else if (msg.type === 'CACHE_WIPE') {
+        clearProjectCache();
+        setItemsRef.current([]);
+        setEditingItemRef.current(null);
       }
     });
 
