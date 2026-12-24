@@ -1,10 +1,16 @@
+import { createHash } from 'node:crypto';
 import { supabaseAdmin } from '@/lib/db';
 import { fetchAllRows } from './postgrest-pagination';
 import {
+  buildEfficiencyCacheControl,
   COMPLETION_STATUSES as DEFAULT_COMPLETION_STATUSES,
   computeEfficiencyMetrics,
+  deriveEfficiencyPeriodKey,
   EfficiencyMetricsPayload,
   hasVerifiableArtifactProof,
+  inspectFullUtcDayRange,
+  isEfficiencyPeriodClosed,
+  matchesIfNoneMatch,
   resolveProjectCompletionStatuses,
 } from './valueLedgerService';
 
@@ -13,24 +19,464 @@ export interface GetEfficiencyOptions {
   endDate?: string;
   period?: 'monthly' | 'all-time' | 'month' | 'quarter' | 'year' | 'week' | 'weekly' | 'custom';
   periodMultiplier?: number;
+  periodLabel?: string;
+  forceRefresh?: boolean;
+  ifNoneMatch?: string | null;
+}
+
+export interface EfficiencyMetricsResult {
+  notModified: boolean;
+  payload: EfficiencyMetricsPayload | null;
+  etag: string;
+  cacheControl: string;
+  isClosed: boolean;
+  configVersion: string;
+  periodType: string;
+  periodKey: string;
+  sourceMaxUpdatedAt: string | null;
+  cacheSource: 'snapshot' | 'rollup' | 'live' | 'not_modified';
 }
 
 const AUDIT_QUERY_CHUNK_SIZE = 200;
 
+function normalizePeriodType(period?: string): string {
+  const raw = (period || 'month').toLowerCase();
+  if (raw === 'monthly' || raw === 'month') return 'month';
+  if (raw === 'weekly' || raw === 'week') return 'week';
+  if (raw === 'quarter') return 'quarter';
+  if (raw === 'year') return 'year';
+  if (raw === 'all-time') return 'all-time';
+  return 'custom';
+}
+
+function normalizeIsoTimestampEpoch(ts: string | null | undefined): number | null {
+  if (!ts) return null;
+  const ms = new Date(ts).getTime();
+  return isNaN(ms) ? null : ms;
+}
+
 /**
- * Service function to load workspace metrics from the database and compute efficiency statement.
- * This is server-only and queries supabaseAdmin directly.
+ * Deterministic SHA-256 hash isolating snapshots whenever valuation rates,
+ * velocity assumptions, project ledger modes, or terminal status configs change.
  */
-export async function getTenantEfficiencyMetrics(
+export function computeEfficiencyConfigVersion(params: {
+  hourlyRate?: number;
+  velocityFactor?: string;
+  projects: Array<{ id: string; ledger_mode?: string; settings?: any }>;
+  projectCompletionMap: Map<string, Set<string>>;
+}): string {
+  const canonicalProjects = [...params.projects]
+    .sort((a, b) => String(a.id).localeCompare(String(b.id)))
+    .map((proj) => {
+      const mode =
+        proj.settings?.ledger_mode || proj.ledger_mode || 'standard_workspace';
+      const statuses = Array.from(
+        params.projectCompletionMap.get(proj.id) || DEFAULT_COMPLETION_STATUSES
+      ).sort();
+      return { id: proj.id, mode, statuses };
+    });
+
+  const canonical = JSON.stringify({
+    v: 1,
+    rate: params.hourlyRate ?? 125,
+    velocity: params.velocityFactor ?? '+18%',
+    projects: canonicalProjects,
+  });
+
+  return createHash('sha256').update(canonical).digest('hex').slice(0, 16);
+}
+
+/**
+ * Builds a strong quoted ETag uniquely identifying the tenant, period,
+ * source data watermark, and config version.
+ */
+export function buildEfficiencyEtag(params: {
+  tenantId: string;
+  periodType: string;
+  periodKey: string;
+  startDate?: string;
+  endDate?: string;
+  sourceMaxUpdatedAt: string | null;
+  configVersion: string;
+  hasDirtyDates?: boolean;
+}): string {
+  const watermarkKey = params.sourceMaxUpdatedAt
+    ? String(normalizeIsoTimestampEpoch(params.sourceMaxUpdatedAt) ?? params.sourceMaxUpdatedAt)
+    : 'none';
+  const startKey = params.startDate
+    ? String(normalizeIsoTimestampEpoch(params.startDate) ?? params.startDate)
+    : '';
+  const endKey = params.endDate
+    ? String(normalizeIsoTimestampEpoch(params.endDate) ?? params.endDate)
+    : '';
+  const raw = `${params.tenantId}|${params.periodType}|${params.periodKey}|${startKey}|${endKey}|${watermarkKey}|${params.configVersion}|${params.hasDirtyDates ? 'dirty' : 'clean'}`;
+  const digest = createHash('sha256').update(raw).digest('hex').slice(0, 20);
+  return `"eff-${digest}"`;
+}
+
+function buildDefaultPeriodLabel(
+  periodType: string,
+  startDate: string,
+  endDate: string,
+  isExplicitBounds: boolean
+): string {
+  if (periodType === 'quarter') {
+    const dStart = new Date(startDate);
+    const q = Math.floor(dStart.getUTCMonth() / 3) + 1;
+    return `Q${q} ${dStart.getUTCFullYear()} Statement`;
+  }
+  if (periodType === 'year') {
+    const dStart = new Date(startDate);
+    return `${dStart.getUTCFullYear()} Annual Statement`;
+  }
+  if (periodType === 'month') {
+    const dStart = new Date(startDate);
+    const monthLabel = new Intl.DateTimeFormat('en-US', {
+      month: 'short',
+      year: 'numeric',
+      timeZone: 'UTC',
+    }).format(dStart);
+    return `${monthLabel} Statement`;
+  }
+  if (periodType === 'week') {
+    return `Weekly Statement (${startDate.slice(0, 10)} to ${endDate.slice(0, 10)})`;
+  }
+  if (periodType === 'all-time') {
+    return isExplicitBounds
+      ? `All-Time Statement (${startDate.slice(0, 10)} to ${endDate.slice(0, 10)})`
+      : 'All-Time Statement';
+  }
+  return `Custom Statement (${startDate.slice(0, 10)} to ${endDate.slice(0, 10)})`;
+}
+
+function resolvePeriodDates(
+  tenantCreatedAt: string | null | undefined,
+  options?: GetEfficiencyOptions,
+  now: Date = new Date()
+): {
+  startDate: string;
+  endDate: string;
+  periodType: string;
+  isAllTime: boolean;
+  isExplicitBounds: boolean;
+} {
+  const periodType = normalizePeriodType(options?.period);
+  const isAllTime = periodType === 'all-time';
+
+  const normalizedStartOpt =
+    options?.startDate && /^\d{4}-\d{2}-\d{2}$/.test(options.startDate.trim())
+      ? `${options.startDate.trim()}T00:00:00.000Z`
+      : options?.startDate?.trim();
+  const normalizedEndOpt =
+    options?.endDate && /^\d{4}-\d{2}-\d{2}$/.test(options.endDate.trim())
+      ? `${options.endDate.trim()}T23:59:59.999Z`
+      : options?.endDate?.trim();
+
+  let startDate: string;
+  let endDate: string;
+
+  if (normalizedStartOpt && normalizedEndOpt) {
+    startDate = normalizedStartOpt;
+    endDate = normalizedEndOpt;
+  } else if (isAllTime) {
+    startDate = normalizedStartOpt || tenantCreatedAt || new Date(0).toISOString();
+    endDate = normalizedEndOpt || now.toISOString();
+  } else if (periodType === 'year') {
+    startDate =
+      normalizedStartOpt ||
+      new Date(Date.UTC(now.getUTCFullYear(), 0, 1)).toISOString();
+    endDate =
+      normalizedEndOpt ||
+      new Date(Date.UTC(now.getUTCFullYear(), 11, 31, 23, 59, 59, 999)).toISOString();
+  } else if (periodType === 'quarter') {
+    const q = Math.floor(now.getUTCMonth() / 3);
+    startDate =
+      normalizedStartOpt ||
+      new Date(Date.UTC(now.getUTCFullYear(), q * 3, 1)).toISOString();
+    endDate =
+      normalizedEndOpt ||
+      new Date(Date.UTC(now.getUTCFullYear(), q * 3 + 3, 0, 23, 59, 59, 999)).toISOString();
+  } else if (periodType === 'week') {
+    const utcDay = now.getUTCDay();
+    const diffToMonday = utcDay === 0 ? -6 : 1 - utcDay;
+    startDate =
+      normalizedStartOpt ||
+      new Date(
+        Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + diffToMonday)
+      ).toISOString();
+    endDate =
+      normalizedEndOpt ||
+      new Date(
+        Date.UTC(
+          now.getUTCFullYear(),
+          now.getUTCMonth(),
+          now.getUTCDate() + diffToMonday + 6,
+          23,
+          59,
+          59,
+          999
+        )
+      ).toISOString();
+  } else {
+    const firstOfMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+    const lastOfMonth = new Date(
+      Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0, 23, 59, 59, 999)
+    );
+    startDate = normalizedStartOpt || firstOfMonth.toISOString();
+    endDate = normalizedEndOpt || lastOfMonth.toISOString();
+  }
+
+  return {
+    startDate,
+    endDate,
+    periodType,
+    isAllTime,
+    isExplicitBounds: Boolean(normalizedStartOpt || normalizedEndOpt),
+  };
+}
+
+/**
+ * Queries the lightweight source watermark RPC and dirty-date table.
+ * Compatibility fallback: returns `{ available: false }` when the DB migration
+ * RPCs or test mocks are absent so callers fall back cleanly to live computation.
+ */
+async function checkSourceWatermarkAndDirtyState(
+  service: any,
+  tenantId: string,
+  startDate: string,
+  endDate: string
+): Promise<{
+  available: boolean;
+  sourceMaxUpdatedAt: string | null;
+  hasDirtyDates: boolean;
+}> {
+  if (typeof service.rpc !== 'function') {
+    return { available: false, sourceMaxUpdatedAt: null, hasDirtyDates: false };
+  }
+
+  let sourceMaxUpdatedAt: string | null = null;
+  try {
+    const { data: watermark, error: wmErr } = await service.rpc(
+      'get_efficiency_source_watermark',
+      {
+        p_tenant_id: tenantId,
+        p_start: startDate,
+        p_end: endDate,
+      }
+    );
+    if (wmErr) {
+      // Compatibility fallback if RPC is not yet deployed in this environment
+      return { available: false, sourceMaxUpdatedAt: null, hasDirtyDates: false };
+    }
+    sourceMaxUpdatedAt = typeof watermark === 'string' && watermark ? watermark : null;
+  } catch {
+    return { available: false, sourceMaxUpdatedAt: null, hasDirtyDates: false };
+  }
+
+  let hasDirtyDates = false;
+  try {
+    const startDay = startDate.slice(0, 10);
+    const endDay = endDate.slice(0, 10);
+    let dirtyQuery: any = service
+      .from('efficiency_dirty_dates')
+      .select('bucket_date')
+      .eq('tenant_id', tenantId);
+    if (typeof dirtyQuery.gte === 'function') dirtyQuery = dirtyQuery.gte('bucket_date', startDay);
+    if (typeof dirtyQuery.lte === 'function') dirtyQuery = dirtyQuery.lte('bucket_date', endDay);
+    if (typeof dirtyQuery.limit === 'function') dirtyQuery = dirtyQuery.limit(1);
+
+    if (typeof dirtyQuery.then === 'function') {
+      const { data: dirtyRows, error: dirtyErr } = await dirtyQuery;
+      if (!dirtyErr && Array.isArray(dirtyRows) && dirtyRows.length > 0) {
+        hasDirtyDates = true;
+      }
+    }
+  } catch {
+    // Compatibility fallback if dirty-date table is unavailable in this environment
+  }
+
+  return { available: true, sourceMaxUpdatedAt, hasDirtyDates };
+}
+
+/**
+ * Reads a persisted statement snapshot if present and matching both
+ * `config_version` and `source_max_updated_at`.
+ */
+async function readMatchingSnapshot(
+  service: any,
+  tenantId: string,
+  periodType: string,
+  periodKey: string,
+  configVersion: string,
+  sourceMaxUpdatedAt: string | null,
+  startDate: string,
+  endDate: string
+): Promise<EfficiencyMetricsPayload | null> {
+  try {
+    let q: any = service
+      .from('efficiency_statement_snapshots')
+      .select('start_date, end_date, source_max_updated_at, payload, is_closed, computed_at')
+      .eq('tenant_id', tenantId)
+      .eq('period_type', periodType)
+      .eq('period_key', periodKey)
+      .eq('config_version', configVersion);
+
+    if (typeof q.maybeSingle !== 'function') return null;
+
+    const { data, error } = await q.maybeSingle();
+    if (error || !data || !data.payload) return null;
+
+    const storedEpoch = normalizeIsoTimestampEpoch(data.source_max_updated_at);
+    const currentEpoch = normalizeIsoTimestampEpoch(sourceMaxUpdatedAt);
+    if (storedEpoch !== currentEpoch) {
+      return null;
+    }
+
+    // Defense-in-depth: verify stored bounds match requested bounds exactly when persisted
+    if (data.start_date !== undefined && data.start_date !== null) {
+      if (normalizeIsoTimestampEpoch(data.start_date) !== normalizeIsoTimestampEpoch(startDate)) {
+        return null;
+      }
+    }
+    if (data.end_date !== undefined && data.end_date !== null) {
+      if (normalizeIsoTimestampEpoch(data.end_date) !== normalizeIsoTimestampEpoch(endDate)) {
+        return null;
+      }
+    }
+
+    return data.payload as EfficiencyMetricsPayload;
+  } catch {
+    // Compatibility fallback if snapshot table is not yet deployed
+    return null;
+  }
+}
+
+/**
+ * Reads pre-aggregated daily rollups (paginated past PostgREST 1,000-row cap)
+ * ONLY when:
+ * 1. The requested window aligns to exact full UTC days (`00:00:00.000Z`–`23:59:59.999Z`),
+ * 2. Every UTC day in the range (including empty days) is confirmed covered in
+ *    `efficiency_rollup_coverage`, and
+ * 3. No rollup row in the range is marked `is_dirty`.
+ */
+async function readCleanDailyRollups(
+  service: any,
+  tenantId: string,
+  startDate: string,
+  endDate: string
+): Promise<any[] | null> {
+  try {
+    const rangeInfo = inspectFullUtcDayRange(startDate, endDate);
+    if (!rangeInfo.isFullUtcDays) {
+      return null;
+    }
+    const { startDay, endDay, expectedDays } = rangeInfo;
+
+    // Require explicit full-range coverage (including empty days) before trusting rollups
+    let covQuery: any = service
+      .from('efficiency_rollup_coverage')
+      .select('bucket_date', { count: 'exact', head: true })
+      .eq('tenant_id', tenantId);
+    if (typeof covQuery?.gte !== 'function') return null;
+    covQuery = covQuery.gte('bucket_date', startDay);
+    if (typeof covQuery?.lte !== 'function') return null;
+    covQuery = covQuery.lte('bucket_date', endDay);
+    const { count: coveredDays, error: covErr } = await covQuery;
+    if (covErr || typeof coveredDays !== 'number' || coveredDays < expectedDays) {
+      return null;
+    }
+
+    let q: any = service
+      .from('efficiency_daily_rollups')
+      .select(
+        'project_id, bucket_date, status, item_type, completed_count, verified_count, personal_excluded_count, unverified_excluded_count, story_points_sum, hours_reclaimed, source_max_updated_at, is_dirty'
+      )
+      .eq('tenant_id', tenantId);
+
+    if (typeof q.gte !== 'function') return null;
+    q = q.gte('bucket_date', startDay);
+    if (typeof q.lte !== 'function') return null;
+    q = q.lte('bucket_date', endDay);
+    if (typeof q.order !== 'function') return null;
+    q = q.order('bucket_date', { ascending: true });
+    if (typeof q.order === 'function') {
+      q = q.order('project_id', { ascending: true });
+    }
+
+    const { data, error } = await fetchAllRows(q);
+    if (error || !Array.isArray(data)) return null;
+
+    if (data.some((row: any) => row?.is_dirty === true)) {
+      return null;
+    }
+
+    return data;
+  } catch {
+    // Compatibility fallback if rollup/coverage tables are not yet deployed
+    return null;
+  }
+}
+
+/**
+ * Best-effort snapshot persistence. Never fails statement generation if the
+ * cache table is unavailable or temporarily rejects writes.
+ */
+async function persistSnapshot(
+  service: any,
+  params: {
+    tenantId: string;
+    periodType: string;
+    periodKey: string;
+    configVersion: string;
+    startDate: string;
+    endDate: string;
+    sourceMaxUpdatedAt: string | null;
+    payload: EfficiencyMetricsPayload;
+    isClosed: boolean;
+  }
+): Promise<void> {
+  try {
+    const table: any = service.from('efficiency_statement_snapshots');
+    if (typeof table?.upsert !== 'function') return;
+
+    const { cache: _omitCache, ...payloadToStore } = params.payload;
+    const { error } = await table.upsert(
+      {
+        tenant_id: params.tenantId,
+        period_type: params.periodType,
+        period_key: params.periodKey,
+        config_version: params.configVersion,
+        start_date: params.startDate,
+        end_date: params.endDate,
+        source_max_updated_at: params.sourceMaxUpdatedAt,
+        payload: payloadToStore,
+        is_closed: params.isClosed,
+        computed_at: new Date().toISOString(),
+      },
+      { onConflict: 'tenant_id,period_type,period_key,config_version' }
+    );
+    if (error) {
+      console.warn('Failed to persist efficiency statement snapshot:', error.message);
+    }
+  } catch {
+    // Non-fatal compatibility fallback
+  }
+}
+
+/**
+ * Computes efficiency metrics using the two-layer snapshot + daily rollup cache
+ * with ETag 304 short-circuiting and period-aware Cache-Control headers.
+ */
+export async function getTenantEfficiencyMetricsWithCache(
   tenantSlug: string,
   options?: GetEfficiencyOptions
-): Promise<EfficiencyMetricsPayload> {
+): Promise<EfficiencyMetricsResult> {
   const service = supabaseAdmin;
 
-  // 1. Fetch tenant
+  // 1. Fetch tenant (including optional settings/metadata for rate/velocity config hash)
   let tenantQuery: any = service
     .from('tenants')
-    .select('id, name, slug, tier, created_at')
+    .select('id, name, slug, tier, created_at, settings, metadata')
     .eq('slug', tenantSlug);
 
   if (typeof tenantQuery.is === 'function') {
@@ -50,7 +496,7 @@ export async function getTenantEfficiencyMetrics(
   // 2. Fetch projects with settings to resolve dynamic completion status mappings and ledger mode
   let projectQuery: any = service
     .from('projects')
-    .select('id, slug, name, settings')
+    .select('id, slug, name, settings, ledger_mode')
     .eq('tenant_id', tenant.id);
 
   if (typeof projectQuery.is === 'function') {
@@ -68,297 +514,572 @@ export async function getTenantEfficiencyMetrics(
 
   const projectList = projects || [];
 
-  // Build project-specific completion status lookup map via shared resolver
+  // Build project-specific completion status and ledger mode maps
   const projectCompletionMap = new Map<string, Set<string>>();
-  for (const proj of projectList) {
-    projectCompletionMap.set(proj.id, resolveProjectCompletionStatuses(proj.settings));
-  }
-
-  // 3. Resolve reporting period window in UTC to prevent local-timezone boundary shifts
-  const now = new Date();
-  const isAllTime = options?.period === 'all-time';
-
-  const normalizedStartOpt =
-    options?.startDate && /^\d{4}-\d{2}-\d{2}$/.test(options.startDate.trim())
-      ? `${options.startDate.trim()}T00:00:00.000Z`
-      : options?.startDate;
-  const normalizedEndOpt =
-    options?.endDate && /^\d{4}-\d{2}-\d{2}$/.test(options.endDate.trim())
-      ? `${options.endDate.trim()}T23:59:59.999Z`
-      : options?.endDate;
-
-  let startDate: string;
-  let endDate: string;
-
-  if (isAllTime) {
-    startDate = normalizedStartOpt || tenant.created_at || new Date(0).toISOString();
-    endDate = normalizedEndOpt || now.toISOString();
-  } else {
-    // Current UTC calendar month reporting window
-    const firstOfMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
-    const lastOfMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0, 23, 59, 59, 999));
-    startDate = normalizedStartOpt || firstOfMonth.toISOString();
-    endDate = normalizedEndOpt || lastOfMonth.toISOString();
-  }
-
-  // 4. Fetch all work items for this tenant (paginated past PostgREST 1,000-row cap)
-  let itemsQuery: any = service
-    .from('work_items')
-    .select('id, project_id, status, created_at, updated_at, metadata')
-    .eq('tenant_id', tenant.id);
-
-  if (typeof itemsQuery.is === 'function') {
-    itemsQuery = itemsQuery.is('deleted_at', null);
-  }
-  if (typeof itemsQuery.order === 'function') {
-    itemsQuery = itemsQuery.order('id', { ascending: true });
-  }
-
-  const { data: items, error: itemsErr } = await fetchAllRows(itemsQuery);
-
-  if (itemsErr) {
-    throw new Error(`Failed to load work items for workspace: ${itemsErr.message}`);
-  }
-
-  const itemList = items || [];
-  const startMs = new Date(startDate).getTime();
-  const endMs = new Date(endDate).getTime();
-
-  // Find candidate completed items by project status configuration
-  const completedCandidates = itemList.filter((item: any) => {
-    const rawStatus = String(item.status || '').toLowerCase().trim();
-    const allowedStatuses =
-      (item.project_id && projectCompletionMap.get(item.project_id)) ||
-      DEFAULT_COMPLETION_STATUSES;
-    return allowedStatuses.has(rawStatus);
-  });
-
-  // Query audit logs in bounded chunks & pages to resolve completion transitions without hitting URL or 1,000-row limits
-  const auditTransitionMap = new Map<string, number>();
-  if (completedCandidates.length > 0) {
-    try {
-      const candidateById = new Map<string, any>(
-        completedCandidates.map((c: any) => [c.id, c])
-      );
-      const candidateIds = completedCandidates.map((c: any) => c.id);
-
-      for (let i = 0; i < candidateIds.length; i += AUDIT_QUERY_CHUNK_SIZE) {
-        const chunk = candidateIds.slice(i, i + AUDIT_QUERY_CHUNK_SIZE);
-        let auditQuery: any = service
-          .from('audit_logs')
-          .select('item_id, changed_fields, created_at')
-          .eq('tenant_id', tenant.id)
-          .in('item_id', chunk);
-
-        if (typeof auditQuery.order === 'function') {
-          auditQuery = auditQuery.order('created_at', { ascending: false });
-        }
-
-        const { data: logs, error: auditErr } = await fetchAllRows(auditQuery);
-        if (auditErr || !Array.isArray(logs)) continue;
-
-        for (const log of logs) {
-          const rawAfter =
-            log?.changed_fields?.status?.after ??
-            (typeof log?.changed_fields?.status === 'string' ? log.changed_fields.status : undefined);
-          if (!rawAfter || !log?.item_id || !log?.created_at) continue;
-
-          const afterStatus = String(rawAfter).toLowerCase().trim();
-          const item = candidateById.get(log.item_id);
-          const allowed =
-            (item?.project_id && projectCompletionMap.get(item.project_id)) ||
-            DEFAULT_COMPLETION_STATUSES;
-
-          if (allowed.has(afterStatus)) {
-            const logMs = new Date(log.created_at).getTime();
-            if (!isNaN(logMs)) {
-              const existingMs = auditTransitionMap.get(log.item_id);
-              if (existingMs === undefined || logMs > existingMs) {
-                auditTransitionMap.set(log.item_id, logMs);
-              }
-            }
-          }
-        }
-      }
-    } catch {
-      // Fall through to metadata / creation timestamps if audit logs query fails or is not mocked
-    }
-  }
-
-  function getCompletionTimestamp(item: any): number | null {
-    // 1. Dedicated completed_at in metadata (or top-level completed_at if provided)
-    const explicitCompletedAt = item.metadata?.completed_at || item.completed_at;
-    if (explicitCompletedAt) {
-      const ms = new Date(explicitCompletedAt).getTime();
-      if (!isNaN(ms)) return ms;
-    }
-
-    // 2. Transition into completion status from audit trail
-    if (auditTransitionMap.has(item.id)) {
-      return auditTransitionMap.get(item.id)!;
-    }
-
-    // 3. Dedicated terminal stage_entered_at metadata if present
-    if (item.metadata?.stage_entered_at) {
-      const ms = new Date(item.metadata.stage_entered_at).getTime();
-      if (!isNaN(ms)) return ms;
-    }
-
-    // 4. Fallback: item created directly in completion status or legacy record
-    // We intentionally do not use general updated_at because unrelated edits shift completed items
-    if (item.created_at) {
-      const ms = new Date(item.created_at).getTime();
-      if (!isNaN(ms)) return ms;
-    }
-
-    return null;
-  }
-
-  // Filter completed items strictly within [startMs, endMs]
-  const completedCount = completedCandidates.filter((item: any) => {
-    const completionTime = getCompletionTimestamp(item);
-    if (completionTime !== null) {
-      return completionTime >= startMs && completionTime <= endMs;
-    }
-    return false;
-  }).length;
-
-  const totalItemsCount = itemList.length;
-
-  // Build project-specific ledger mode lookup map
   const projectLedgerModeMap = new Map<string, any>();
   for (const proj of projectList) {
+    projectCompletionMap.set(proj.id, resolveProjectCompletionStatuses(proj.settings));
     const mode = proj.settings?.ledger_mode || (proj as any).ledger_mode || 'standard_workspace';
     projectLedgerModeMap.set(proj.id, mode);
   }
 
-  // Map candidate items completed within the period window with resolved ledger modes
-  const periodItems = itemList
-    .filter((item: any) => {
-      const allowed =
-        (item.project_id && projectCompletionMap.get(item.project_id)) ||
-        DEFAULT_COMPLETION_STATUSES;
-      const rawStatus = String(item.status || '').toLowerCase().trim();
-      const isCandidate = allowed.has(rawStatus);
-      const completionTime = isCandidate ? getCompletionTimestamp(item) : null;
-      return completionTime !== null && completionTime >= startMs && completionTime <= endMs;
-    })
-    .map((item: any) => ({
-      id: item.id,
-      project_id: item.project_id,
-      project_ledger_mode: projectLedgerModeMap.get(item.project_id) || 'standard_workspace',
-      status: 'complete',
-      is_completed: true,
-      metadata: item.metadata || {},
-      created_at: item.created_at,
-      updated_at: item.updated_at,
-      assignee: item.assignee,
-      assignee_id: item.assignee_id,
-    }));
+  // 3. Resolve UTC period window, identity, closed status, and Cache-Control
+  const now = new Date();
+  const { startDate, endDate, periodType, isExplicitBounds } = resolvePeriodDates(
+    tenant.created_at,
+    options,
+    now
+  );
+  const periodKey = deriveEfficiencyPeriodKey(periodType, startDate, endDate);
+  const isClosed = periodType === 'all-time' ? false : isEfficiencyPeriodClosed(endDate, now);
+  const cacheControl = buildEfficiencyCacheControl(isClosed);
+  const resolvedPeriodLabel =
+    options?.periodLabel ||
+    buildDefaultPeriodLabel(periodType, startDate, endDate, isExplicitBounds);
 
-  // Count verified completed items per project in the reporting period
-  const projectVerifiedMap = new Map<string, number>();
-  for (const item of periodItems) {
-    if (item.project_ledger_mode === 'personal_organizer') continue;
-    const proof = hasVerifiableArtifactProof(item);
-    if (proof.hasArtifactProof) {
-      projectVerifiedMap.set(item.project_id, (projectVerifiedMap.get(item.project_id) || 0) + 1);
-    }
-  }
+  // Resolve optional tenant-level valuation config overrides
+  const rawRate =
+    tenant.settings?.efficiency?.hourly_rate ??
+    tenant.metadata?.efficiency?.hourly_rate;
+  const hourlyRate =
+    typeof rawRate === 'number' && Number.isFinite(rawRate) && rawRate > 0
+      ? rawRate
+      : undefined;
+  const rawVelocity =
+    tenant.settings?.efficiency?.velocity_factor ??
+    tenant.metadata?.efficiency?.velocity_factor;
+  const velocityFactor =
+    typeof rawVelocity === 'string' && rawVelocity.trim()
+      ? rawVelocity.trim()
+      : undefined;
 
-  // Projects qualifying for hierarchical status rollup: non-personal and >= 3 verified completed items
-  const qualifyingProjectIds = new Set<string>();
-  for (const [projId, count] of projectVerifiedMap.entries()) {
-    if (count >= 3) {
-      qualifyingProjectIds.add(projId);
-    }
-  }
-
-  // Active projects and active project-months tracking (BUG-TRK-PROJECT-MONTH-SCALING)
-  // Track distinct calendar months (YYYY-MM) in which projects had activity within the window.
-  const allActiveProjectsMap = new Map<string, Set<string>>();
-  const qualifyingProjectActiveMonthsMap = new Map<string, Set<string>>();
-
-  for (const item of itemList) {
-    const projId = item.project_id;
-    if (!projId) continue;
-    const ledgerMode = projectLedgerModeMap.get(projId);
-    if (ledgerMode === 'personal_organizer') continue;
-
-    const createdMs = item.created_at ? new Date(item.created_at).getTime() : 0;
-    const updatedMs = item.updated_at ? new Date(item.updated_at).getTime() : 0;
-    const completedMs = getCompletionTimestamp(item) || 0;
-
-    const timestamps = [createdMs, updatedMs, completedMs].filter(
-      (ts) => ts > 0 && ts >= startMs && ts <= endMs
-    );
-
-    if (timestamps.length > 0) {
-      if (!allActiveProjectsMap.has(projId)) {
-        allActiveProjectsMap.set(projId, new Set<string>());
-      }
-      const allMonths = allActiveProjectsMap.get(projId)!;
-      for (const ts of timestamps) {
-        allMonths.add(new Date(ts).toISOString().slice(0, 7));
-      }
-
-      if (qualifyingProjectIds.has(projId)) {
-        if (!qualifyingProjectActiveMonthsMap.has(projId)) {
-          qualifyingProjectActiveMonthsMap.set(projId, new Set<string>());
-        }
-        const qMonths = qualifyingProjectActiveMonthsMap.get(projId)!;
-        for (const ts of timestamps) {
-          qMonths.add(new Date(ts).toISOString().slice(0, 7));
-        }
-      }
-    }
-  }
-
-  const activeProjectsCount = allActiveProjectsMap.size;
-  const qualifyingProjectsCount = qualifyingProjectActiveMonthsMap.size;
-
-  let totalQualifyingProjectMonths = 0;
-  for (const monthsSet of qualifyingProjectActiveMonthsMap.values()) {
-    totalQualifyingProjectMonths += monthsSet.size;
-  }
-
-  // Determine multiplier for period if specified or custom
-  let periodMultiplier = options?.periodMultiplier;
-  if (!periodMultiplier) {
-    if (options?.period === 'quarter') periodMultiplier = 3;
-    else if (options?.period === 'year') periodMultiplier = 12;
-    else if (options?.period === 'monthly' || options?.period === 'month') periodMultiplier = 1;
-    else if (options?.period === 'week' || options?.period === 'weekly') periodMultiplier = 0.25;
-  }
-
-  // Scale projectMonths strictly for qualifying commercial projects (>= 3 verified items)
-  const effectiveProjectMonths =
-    qualifyingProjectsCount === 0
-      ? 0
-      : periodMultiplier !== undefined && periodMultiplier < 1
-      ? Number((qualifyingProjectsCount * periodMultiplier).toFixed(2))
-      : totalQualifyingProjectMonths;
-
-  const metricsPayload = computeEfficiencyMetrics({
-    tenantSlug: tenant.slug,
-    tenantName: tenant.name,
-    tier: tenant.tier,
-    completedItemsCount: completedCount,
-    activeProjectsCount,
-    totalItemsCount,
-    items: periodItems,
-    startDate,
-    endDate,
-    periodMultiplier,
-    projectMonths: effectiveProjectMonths,
+  const configVersion = computeEfficiencyConfigVersion({
+    hourlyRate,
+    velocityFactor,
+    projects: projectList,
+    projectCompletionMap,
   });
 
-  if (isAllTime) {
-    metricsPayload.dateRange.periodLabel =
-      !normalizedStartOpt && !normalizedEndOpt
-        ? 'All-Time Statement'
-        : `All-Time Statement (${startDate.slice(0, 10)} to ${endDate.slice(0, 10)})`;
+  // 4. Lightweight watermark + dirty-date check
+  const watermarkState = await checkSourceWatermarkAndDirtyState(
+    service,
+    tenant.id,
+    startDate,
+    endDate
+  );
+
+  const etag = buildEfficiencyEtag({
+    tenantId: tenant.id,
+    periodType,
+    periodKey,
+    startDate,
+    endDate,
+    sourceMaxUpdatedAt: watermarkState.sourceMaxUpdatedAt,
+    configVersion,
+    hasDirtyDates: watermarkState.hasDirtyDates,
+  });
+
+  const canUseCache =
+    !options?.forceRefresh &&
+    watermarkState.available &&
+    !watermarkState.hasDirtyDates;
+
+  // 5. Fast HTTP 304 Not Modified before reading snapshot body or work items
+  if (canUseCache && matchesIfNoneMatch(options?.ifNoneMatch, etag)) {
+    return {
+      notModified: true,
+      payload: null,
+      etag,
+      cacheControl,
+      isClosed,
+      configVersion,
+      periodType,
+      periodKey,
+      sourceMaxUpdatedAt: watermarkState.sourceMaxUpdatedAt,
+      cacheSource: 'not_modified',
+    };
   }
 
-  return metricsPayload;
+  // 6. Snapshot table hit check (for unchanged closed & open periods)
+  if (canUseCache) {
+    const cachedPayload = await readMatchingSnapshot(
+      service,
+      tenant.id,
+      periodType,
+      periodKey,
+      configVersion,
+      watermarkState.sourceMaxUpdatedAt,
+      startDate,
+      endDate
+    );
+
+    if (cachedPayload) {
+      const payload: EfficiencyMetricsPayload = {
+        ...cachedPayload,
+        dateRange: {
+          ...cachedPayload.dateRange,
+          periodLabel: options?.periodLabel || cachedPayload.dateRange?.periodLabel || resolvedPeriodLabel,
+        },
+        cache: {
+          hit: true,
+          source: 'snapshot',
+          periodType,
+          periodKey,
+          configVersion,
+          sourceMaxUpdatedAt: watermarkState.sourceMaxUpdatedAt,
+          isClosed,
+          etag,
+        },
+      };
+
+      return {
+        notModified: false,
+        payload,
+        etag,
+        cacheControl,
+        isClosed,
+        configVersion,
+        periodType,
+        periodKey,
+        sourceMaxUpdatedAt: watermarkState.sourceMaxUpdatedAt,
+        cacheSource: 'snapshot',
+      };
+    }
+  }
+
+  // Determine multiplier for period if specified
+  let periodMultiplier = options?.periodMultiplier;
+  if (!periodMultiplier) {
+    if (periodType === 'quarter') periodMultiplier = 3;
+    else if (periodType === 'year') periodMultiplier = 12;
+    else if (periodType === 'month') periodMultiplier = 1;
+    else if (periodType === 'week') periodMultiplier = 0.25;
+  }
+
+  // 7. Cache-miss rebuild: prefer clean daily rollups when available (no 1,000-row cap)
+  let metricsPayload: EfficiencyMetricsPayload | null = null;
+  let cacheSource: 'rollup' | 'live' = 'live';
+  let computedMaxUpdatedAt: string | null = watermarkState.sourceMaxUpdatedAt;
+
+  if (canUseCache) {
+    const rollupRows = await readCleanDailyRollups(service, tenant.id, startDate, endDate);
+    if (rollupRows !== null) {
+      let completedItemsCount = 0;
+      let verifiedItemsCount = 0;
+      let personalExcludedCount = 0;
+      let unverifiedExcludedCount = 0;
+      const projectVerifiedMap = new Map<string, number>();
+      const projectMonthsMap = new Map<string, Set<string>>();
+
+      for (const row of rollupRows) {
+        const projId = row.project_id;
+        const ledgerMode = projectLedgerModeMap.get(projId) || 'standard_workspace';
+        const c = Number(row.completed_count || 0);
+        const v = Number(row.verified_count || 0);
+        const pe = Number(row.personal_excluded_count || 0);
+        const ue = Number(row.unverified_excluded_count || 0);
+
+        if (ledgerMode === 'personal_organizer') {
+          personalExcludedCount += pe + c;
+          continue;
+        }
+
+        completedItemsCount += c;
+        verifiedItemsCount += v;
+        personalExcludedCount += pe;
+        unverifiedExcludedCount += ue;
+
+        if (v > 0) {
+          projectVerifiedMap.set(projId, (projectVerifiedMap.get(projId) || 0) + v);
+        }
+        if (typeof row.bucket_date === 'string' && row.bucket_date.length >= 7) {
+          if (!projectMonthsMap.has(projId)) projectMonthsMap.set(projId, new Set<string>());
+          projectMonthsMap.get(projId)!.add(row.bucket_date.slice(0, 7));
+        }
+
+        if (row.source_max_updated_at) {
+          const rowMs = normalizeIsoTimestampEpoch(row.source_max_updated_at);
+          const curMs = normalizeIsoTimestampEpoch(computedMaxUpdatedAt);
+          if (rowMs !== null && (curMs === null || rowMs > curMs)) {
+            computedMaxUpdatedAt = row.source_max_updated_at;
+          }
+        }
+      }
+
+      const qualifyingProjectIds = new Set<string>();
+      for (const [projId, vCount] of projectVerifiedMap.entries()) {
+        if (vCount >= 3) qualifyingProjectIds.add(projId);
+      }
+
+      const activeProjectsCount = projectMonthsMap.size;
+      const qualifyingProjectsCount = qualifyingProjectIds.size;
+      let totalQualifyingProjectMonths = 0;
+      for (const projId of qualifyingProjectIds) {
+        totalQualifyingProjectMonths += projectMonthsMap.get(projId)?.size || 0;
+      }
+
+      // Cheap head-only exact count of active work items for totalItemsCount
+      let totalItemsCount = completedItemsCount + personalExcludedCount;
+      try {
+        const countQuery: any = service
+          .from('work_items')
+          .select('id', { count: 'exact', head: true })
+          .eq('tenant_id', tenant.id)
+          .is('deleted_at', null);
+        const { count, error: countErr } = await countQuery;
+        if (!countErr && typeof count === 'number') {
+          totalItemsCount = count;
+        }
+      } catch {
+        // Non-fatal fallback
+      }
+
+      const effectiveProjectMonths =
+        qualifyingProjectsCount === 0
+          ? 0
+          : periodMultiplier !== undefined && periodMultiplier < 1
+          ? Number((qualifyingProjectsCount * periodMultiplier).toFixed(2))
+          : totalQualifyingProjectMonths;
+
+      metricsPayload = computeEfficiencyMetrics({
+        tenantSlug: tenant.slug,
+        tenantName: tenant.name,
+        tier: tenant.tier,
+        hourlyRate,
+        velocityFactor,
+        completedItemsCount,
+        verifiedItemsCount,
+        personalExcludedCount,
+        unverifiedExcludedCount,
+        activeProjectsCount,
+        totalItemsCount,
+        startDate,
+        endDate,
+        periodMultiplier,
+        projectMonths: effectiveProjectMonths,
+      });
+      cacheSource = 'rollup';
+    }
+  }
+
+  // 8. Full paginated fallback computation (zero 1,000-row silent truncation)
+  if (!metricsPayload) {
+    let itemsQuery: any = service
+      .from('work_items')
+      .select('id, project_id, status, created_at, updated_at, metadata')
+      .eq('tenant_id', tenant.id);
+
+    if (typeof itemsQuery.is === 'function') {
+      itemsQuery = itemsQuery.is('deleted_at', null);
+    }
+    if (typeof itemsQuery.order === 'function') {
+      itemsQuery = itemsQuery.order('id', { ascending: true });
+    }
+
+    const { data: items, error: itemsErr } = await fetchAllRows(itemsQuery);
+
+    if (itemsErr) {
+      throw new Error(`Failed to load work items for workspace: ${itemsErr.message}`);
+    }
+
+    const itemList = items || [];
+    const startMs = new Date(startDate).getTime();
+    const endMs = new Date(endDate).getTime();
+
+    const completedCandidates = itemList.filter((item: any) => {
+      const rawStatus = String(item.status || '').toLowerCase().trim();
+      const allowedStatuses =
+        (item.project_id && projectCompletionMap.get(item.project_id)) ||
+        DEFAULT_COMPLETION_STATUSES;
+      return allowedStatuses.has(rawStatus);
+    });
+
+    // Query audit logs in bounded chunks & pages to resolve completion transitions
+    const auditTransitionMap = new Map<string, number>();
+    if (completedCandidates.length > 0) {
+      try {
+        const candidateById = new Map<string, any>(
+          completedCandidates.map((c: any) => [c.id, c])
+        );
+        const candidateIds = completedCandidates.map((c: any) => c.id);
+
+        for (let i = 0; i < candidateIds.length; i += AUDIT_QUERY_CHUNK_SIZE) {
+          const chunk = candidateIds.slice(i, i + AUDIT_QUERY_CHUNK_SIZE);
+          let auditQuery: any = service
+            .from('audit_logs')
+            .select('item_id, changed_fields, created_at')
+            .eq('tenant_id', tenant.id)
+            .in('item_id', chunk);
+
+          if (typeof auditQuery.order === 'function') {
+            auditQuery = auditQuery.order('created_at', { ascending: false });
+          }
+
+          const { data: logs, error: auditErr } = await fetchAllRows(auditQuery);
+          if (auditErr || !Array.isArray(logs)) continue;
+
+          for (const log of logs) {
+            const rawAfter =
+              log?.changed_fields?.status?.after ??
+              (typeof log?.changed_fields?.status === 'string'
+                ? log.changed_fields.status
+                : undefined);
+            if (!rawAfter || !log?.item_id || !log?.created_at) continue;
+
+            const afterStatus = String(rawAfter).toLowerCase().trim();
+            const item = candidateById.get(log.item_id);
+            const allowed =
+              (item?.project_id && projectCompletionMap.get(item.project_id)) ||
+              DEFAULT_COMPLETION_STATUSES;
+
+            if (allowed.has(afterStatus)) {
+              const logMs = new Date(log.created_at).getTime();
+              if (!isNaN(logMs)) {
+                const existingMs = auditTransitionMap.get(log.item_id);
+                if (existingMs === undefined || logMs > existingMs) {
+                  auditTransitionMap.set(log.item_id, logMs);
+                }
+              }
+            }
+          }
+        }
+      } catch {
+        // Fall through to metadata / creation timestamps if audit logs query fails or is not mocked
+      }
+    }
+
+    function getCompletionTimestamp(item: any): number | null {
+      const explicitCompletedAt = item.metadata?.completed_at || item.completed_at;
+      if (explicitCompletedAt) {
+        const ms = new Date(explicitCompletedAt).getTime();
+        if (!isNaN(ms)) return ms;
+      }
+
+      if (auditTransitionMap.has(item.id)) {
+        return auditTransitionMap.get(item.id)!;
+      }
+
+      if (item.metadata?.stage_entered_at) {
+        const ms = new Date(item.metadata.stage_entered_at).getTime();
+        if (!isNaN(ms)) return ms;
+      }
+
+      if (item.created_at) {
+        const ms = new Date(item.created_at).getTime();
+        if (!isNaN(ms)) return ms;
+      }
+
+      return null;
+    }
+
+    const completedCount = completedCandidates.filter((item: any) => {
+      const completionTime = getCompletionTimestamp(item);
+      if (completionTime !== null) {
+        return completionTime >= startMs && completionTime <= endMs;
+      }
+      return false;
+    }).length;
+
+    const totalItemsCount = itemList.length;
+
+    const periodItems = itemList
+      .filter((item: any) => {
+        const allowed =
+          (item.project_id && projectCompletionMap.get(item.project_id)) ||
+          DEFAULT_COMPLETION_STATUSES;
+        const rawStatus = String(item.status || '').toLowerCase().trim();
+        const isCandidate = allowed.has(rawStatus);
+        const completionTime = isCandidate ? getCompletionTimestamp(item) : null;
+        return completionTime !== null && completionTime >= startMs && completionTime <= endMs;
+      })
+      .map((item: any) => ({
+        id: item.id,
+        project_id: item.project_id,
+        project_ledger_mode: projectLedgerModeMap.get(item.project_id) || 'standard_workspace',
+        status: 'complete',
+        is_completed: true,
+        metadata: item.metadata || {},
+        created_at: item.created_at,
+        updated_at: item.updated_at,
+        assignee: item.assignee,
+        assignee_id: item.assignee_id,
+      }));
+
+    // Track source_max_updated_at when watermark RPC was unavailable
+    if (!computedMaxUpdatedAt) {
+      let maxMs = -1;
+      for (const item of itemList) {
+        const createdMs = normalizeIsoTimestampEpoch(item.created_at) ?? 0;
+        const updatedMs = normalizeIsoTimestampEpoch(item.updated_at) ?? 0;
+        const compMs = getCompletionTimestamp(item) ?? 0;
+        const inWindow =
+          (compMs >= startMs && compMs <= endMs) ||
+          (createdMs >= startMs && createdMs <= endMs) ||
+          (updatedMs >= startMs && updatedMs <= endMs);
+        if (inWindow && updatedMs > maxMs) {
+          maxMs = updatedMs;
+          computedMaxUpdatedAt = item.updated_at;
+        }
+      }
+    }
+
+    const projectVerifiedMap = new Map<string, number>();
+    for (const item of periodItems) {
+      if (item.project_ledger_mode === 'personal_organizer') continue;
+      const proof = hasVerifiableArtifactProof(item);
+      if (proof.hasArtifactProof) {
+        projectVerifiedMap.set(item.project_id, (projectVerifiedMap.get(item.project_id) || 0) + 1);
+      }
+    }
+
+    const qualifyingProjectIds = new Set<string>();
+    for (const [projId, count] of projectVerifiedMap.entries()) {
+      if (count >= 3) {
+        qualifyingProjectIds.add(projId);
+      }
+    }
+
+    const allActiveProjectsMap = new Map<string, Set<string>>();
+    const qualifyingProjectActiveMonthsMap = new Map<string, Set<string>>();
+
+    for (const item of itemList) {
+      const projId = item.project_id;
+      if (!projId) continue;
+      const ledgerMode = projectLedgerModeMap.get(projId);
+      if (ledgerMode === 'personal_organizer') continue;
+
+      const createdMs = item.created_at ? new Date(item.created_at).getTime() : 0;
+      const updatedMs = item.updated_at ? new Date(item.updated_at).getTime() : 0;
+      const completedMs = getCompletionTimestamp(item) || 0;
+
+      const timestamps = [createdMs, updatedMs, completedMs].filter(
+        (ts) => ts > 0 && ts >= startMs && ts <= endMs
+      );
+
+      if (timestamps.length > 0) {
+        if (!allActiveProjectsMap.has(projId)) {
+          allActiveProjectsMap.set(projId, new Set<string>());
+        }
+        const allMonths = allActiveProjectsMap.get(projId)!;
+        for (const ts of timestamps) {
+          allMonths.add(new Date(ts).toISOString().slice(0, 7));
+        }
+
+        if (qualifyingProjectIds.has(projId)) {
+          if (!qualifyingProjectActiveMonthsMap.has(projId)) {
+            qualifyingProjectActiveMonthsMap.set(projId, new Set<string>());
+          }
+          const qMonths = qualifyingProjectActiveMonthsMap.get(projId)!;
+          for (const ts of timestamps) {
+            qMonths.add(new Date(ts).toISOString().slice(0, 7));
+          }
+        }
+      }
+    }
+
+    const activeProjectsCount = allActiveProjectsMap.size;
+    const qualifyingProjectsCount = qualifyingProjectActiveMonthsMap.size;
+
+    let totalQualifyingProjectMonths = 0;
+    for (const monthsSet of qualifyingProjectActiveMonthsMap.values()) {
+      totalQualifyingProjectMonths += monthsSet.size;
+    }
+
+    const effectiveProjectMonths =
+      qualifyingProjectsCount === 0
+        ? 0
+        : periodMultiplier !== undefined && periodMultiplier < 1
+        ? Number((qualifyingProjectsCount * periodMultiplier).toFixed(2))
+        : totalQualifyingProjectMonths;
+
+    metricsPayload = computeEfficiencyMetrics({
+      tenantSlug: tenant.slug,
+      tenantName: tenant.name,
+      tier: tenant.tier,
+      hourlyRate,
+      velocityFactor,
+      completedItemsCount: completedCount,
+      activeProjectsCount,
+      totalItemsCount,
+      items: periodItems,
+      startDate,
+      endDate,
+      periodMultiplier,
+      projectMonths: effectiveProjectMonths,
+    });
+    cacheSource = 'live';
+  }
+
+  metricsPayload.dateRange.periodLabel = resolvedPeriodLabel;
+
+  const finalEtag = buildEfficiencyEtag({
+    tenantId: tenant.id,
+    periodType,
+    periodKey,
+    startDate,
+    endDate,
+    sourceMaxUpdatedAt: watermarkState.available
+      ? watermarkState.sourceMaxUpdatedAt
+      : computedMaxUpdatedAt,
+    configVersion,
+    hasDirtyDates: false,
+  });
+
+  // Persist rebuilt snapshot (best-effort; non-fatal if table not yet migrated)
+  await persistSnapshot(service, {
+    tenantId: tenant.id,
+    periodType,
+    periodKey,
+    configVersion,
+    startDate,
+    endDate,
+    sourceMaxUpdatedAt: watermarkState.available
+      ? watermarkState.sourceMaxUpdatedAt
+      : computedMaxUpdatedAt,
+    payload: metricsPayload,
+    isClosed,
+  });
+
+  metricsPayload.cache = {
+    hit: false,
+    source: cacheSource,
+    periodType,
+    periodKey,
+    configVersion,
+    sourceMaxUpdatedAt: watermarkState.available
+      ? watermarkState.sourceMaxUpdatedAt
+      : computedMaxUpdatedAt,
+    isClosed,
+    etag: finalEtag,
+  };
+
+  return {
+    notModified: false,
+    payload: metricsPayload,
+    etag: finalEtag,
+    cacheControl,
+    isClosed,
+    configVersion,
+    periodType,
+    periodKey,
+    sourceMaxUpdatedAt: watermarkState.available
+      ? watermarkState.sourceMaxUpdatedAt
+      : computedMaxUpdatedAt,
+    cacheSource,
+  };
+}
+
+/**
+ * Service function to load workspace metrics from the database and compute efficiency statement.
+ * This is server-only and queries supabaseAdmin directly.
+ */
+export async function getTenantEfficiencyMetrics(
+  tenantSlug: string,
+  options?: GetEfficiencyOptions
+): Promise<EfficiencyMetricsPayload> {
+  const result = await getTenantEfficiencyMetricsWithCache(tenantSlug, {
+    ...options,
+    ifNoneMatch: null,
+  });
+  return result.payload!;
 }

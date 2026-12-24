@@ -34,6 +34,17 @@ export interface EfficiencyStatementDateRange {
   endDate: string;
 }
 
+export interface EfficiencyCacheMeta {
+  hit: boolean;
+  source: 'snapshot' | 'rollup' | 'live';
+  periodType: string;
+  periodKey: string;
+  configVersion: string;
+  sourceMaxUpdatedAt: string | null;
+  isClosed: boolean;
+  etag: string;
+}
+
 export interface EfficiencyMetricsPayload {
   tenant: {
     slug: string;
@@ -45,6 +56,7 @@ export interface EfficiencyMetricsPayload {
   itemizedYields: ItemizedYield[];
   ecosystemNote: string;
   generatedAt: string;
+  cache?: EfficiencyCacheMeta;
 }
 
 export interface ComputeMetricsOptions {
@@ -598,6 +610,140 @@ export function formatEfficiencyStatementCSV(payload: EfficiencyMetricsPayload):
   ];
 
   return rows.map((r) => r.map(escape).join(',')).join('\r\n');
+}
+
+/**
+ * Returns true if `[startDate, endDate]` spans exact full UTC calendar days
+ * (`00:00:00.000Z` to `23:59:59.999Z`), along with the inclusive UTC day count.
+ */
+export function inspectFullUtcDayRange(
+  startDate: string,
+  endDate: string
+): { isFullUtcDays: boolean; startDay: string; endDay: string; expectedDays: number } {
+  const sDate = new Date(startDate);
+  const eDate = new Date(endDate);
+  if (isNaN(sDate.getTime()) || isNaN(eDate.getTime()) || eDate.getTime() < sDate.getTime()) {
+    return { isFullUtcDays: false, startDay: '', endDay: '', expectedDays: 0 };
+  }
+
+  const isStartMidnight =
+    sDate.getUTCHours() === 0 &&
+    sDate.getUTCMinutes() === 0 &&
+    sDate.getUTCSeconds() === 0 &&
+    sDate.getUTCMilliseconds() === 0;
+  const isEndOfDay =
+    eDate.getUTCHours() === 23 &&
+    eDate.getUTCMinutes() === 59 &&
+    eDate.getUTCSeconds() === 59 &&
+    eDate.getUTCMilliseconds() === 999;
+
+  const startDay = sDate.toISOString().slice(0, 10);
+  const endDay = eDate.toISOString().slice(0, 10);
+  const startDayMs = Date.UTC(sDate.getUTCFullYear(), sDate.getUTCMonth(), sDate.getUTCDate());
+  const endDayMs = Date.UTC(eDate.getUTCFullYear(), eDate.getUTCMonth(), eDate.getUTCDate());
+  const expectedDays = Math.floor((endDayMs - startDayMs) / (24 * 60 * 60 * 1000)) + 1;
+
+  return {
+    isFullUtcDays: isStartMidnight && isEndOfDay && expectedDays > 0,
+    startDay,
+    endDay,
+    expectedDays,
+  };
+}
+
+/**
+ * Derives a collision-free period key for snapshot storage & client cache keys.
+ * Uses bare calendar labels (`YYYY-MM`, `YYYY-Q#`, `YYYY`) ONLY when the
+ * effective bounds match the exact canonical UTC calendar period; otherwise
+ * embeds the full normalized UTC start/end ISO timestamps.
+ */
+export function deriveEfficiencyPeriodKey(
+  periodType: string,
+  startDate: string,
+  endDate: string
+): string {
+  const normType = (periodType || 'month').toLowerCase();
+  const dStart = new Date(startDate);
+  const dEnd = new Date(endDate);
+  const startIso = !isNaN(dStart.getTime()) ? dStart.toISOString() : (startDate || '').trim();
+  const endIso = !isNaN(dEnd.getTime()) ? dEnd.toISOString() : (endDate || '').trim();
+
+  if (!isNaN(dStart.getTime()) && !isNaN(dEnd.getTime())) {
+    const y = dStart.getUTCFullYear();
+    const m = dStart.getUTCMonth();
+
+    if (normType === 'month' || normType === 'monthly') {
+      const canonStart = Date.UTC(y, m, 1, 0, 0, 0, 0);
+      const canonEnd = Date.UTC(y, m + 1, 0, 23, 59, 59, 999);
+      const monthKey = `${y}-${String(m + 1).padStart(2, '0')}`;
+      if (dStart.getTime() === canonStart && dEnd.getTime() === canonEnd) {
+        return monthKey;
+      }
+      return `${monthKey}:${startIso}..${endIso}`;
+    }
+
+    if (normType === 'quarter') {
+      const q = Math.floor(m / 3);
+      const canonStart = Date.UTC(y, q * 3, 1, 0, 0, 0, 0);
+      const canonEnd = Date.UTC(y, q * 3 + 3, 0, 23, 59, 59, 999);
+      const qKey = `${y}-Q${q + 1}`;
+      if (dStart.getTime() === canonStart && dEnd.getTime() === canonEnd) {
+        return qKey;
+      }
+      return `${qKey}:${startIso}..${endIso}`;
+    }
+
+    if (normType === 'year') {
+      const canonStart = Date.UTC(y, 0, 1, 0, 0, 0, 0);
+      const canonEnd = Date.UTC(y, 11, 31, 23, 59, 59, 999);
+      const yKey = `${y}`;
+      if (dStart.getTime() === canonStart && dEnd.getTime() === canonEnd) {
+        return yKey;
+      }
+      return `${yKey}:${startIso}..${endIso}`;
+    }
+  }
+
+  if (normType === 'all-time') {
+    return `all-time:${startIso}..${endIso}`;
+  }
+  return `${startIso}..${endIso}`;
+}
+
+/**
+ * Returns true if the period's UTC endDate lies strictly before today's UTC midnight.
+ */
+export function isEfficiencyPeriodClosed(endDate: string, now: Date = new Date()): boolean {
+  const endMs = new Date(endDate).getTime();
+  if (isNaN(endMs)) return false;
+  const todayUtcStartMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  return endMs < todayUtcStartMs;
+}
+
+/**
+ * Period-aware Cache-Control header value for efficiency statement endpoints.
+ */
+export function buildEfficiencyCacheControl(isClosed: boolean): string {
+  if (isClosed) {
+    return 'private, max-age=3600, stale-while-revalidate=86400';
+  }
+  return 'private, max-age=60, stale-while-revalidate=300';
+}
+
+/**
+ * Checks whether an HTTP If-None-Match header matches a given ETag value.
+ * Supports weak validators (`W/"..."`), comma-separated lists, and `*`.
+ */
+export function matchesIfNoneMatch(headerValue: string | null | undefined, etag: string): boolean {
+  if (!headerValue || !etag) return false;
+  const normalize = (tag: string) => tag.trim().replace(/^W\//i, '').replace(/^"|"$/g, '');
+  const target = normalize(etag);
+  return headerValue.split(',').some((candidate) => {
+    const trimmed = candidate.trim();
+    if (!trimmed) return false;
+    if (trimmed === '*') return true;
+    return normalize(trimmed) === target;
+  });
 }
 
 /**

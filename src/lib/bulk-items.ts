@@ -18,6 +18,11 @@ import {
   executeNonBlockingCompletionSideEffects,
   hasVerifiedDbArtifactProvenance,
 } from '@/lib/service-refusal-server';
+import {
+  collectAffectedEfficiencyDates,
+  scheduleEfficiencyCacheInvalidation,
+  shouldInvalidateEfficiencyCache,
+} from '@/lib/services/efficiencyCacheInvalidation';
 
 
 export const MAX_BULK_ITEMS = 100;
@@ -1170,6 +1175,55 @@ export async function handleBulkUpdateItems(
     }
 
     await dispatchBulkNotifications(tenantId, finalItems, getBefore, options);
+
+    // Non-blocking batched efficiency cache invalidation across bulk updated items
+    const invalidatedDates = new Set<string>();
+    for (const updated of finalItems) {
+      const before = getBefore(updated.id);
+      const beforeSettings = before?.project_id ? projectSettingsCache.get(before.project_id) : undefined;
+      const afterSettings = updated.project_id ? projectSettingsCache.get(updated.project_id) : undefined;
+      if (
+        shouldInvalidateEfficiencyCache({
+          priorItem: before,
+          nextItem: updated,
+          priorSettings: beforeSettings,
+          nextSettings: afterSettings,
+        })
+      ) {
+        for (const d of collectAffectedEfficiencyDates({ priorItem: before, nextItem: updated })) {
+          invalidatedDates.add(d);
+        }
+      }
+    }
+    if (invalidatedDates.size > 0) {
+      const auditLookupItems = finalItems
+        .filter((updated) => {
+          const before = getBefore(updated.id);
+          return (
+            before?.id &&
+            !before?.metadata?.completed_at &&
+            !updated?.metadata?.completed_at &&
+            shouldInvalidateEfficiencyCache({
+              priorItem: before,
+              nextItem: updated,
+              priorSettings: before?.project_id ? projectSettingsCache.get(before.project_id) : undefined,
+              nextSettings: updated.project_id ? projectSettingsCache.get(updated.project_id) : undefined,
+            })
+          );
+        })
+        .map((updated) => ({
+          itemId: updated.id,
+          settings:
+            projectSettingsCache.get(getBefore(updated.id)?.project_id || '') ||
+            projectSettingsCache.get(updated.project_id || ''),
+        }));
+      scheduleEfficiencyCacheInvalidation({
+        supabaseClient: supabaseAdmin,
+        tenantId,
+        dates: Array.from(invalidatedDates),
+        auditLookupItems,
+      });
+    }
 
     return { items: finalItems, warnings: allWarnings };
   }
@@ -2551,21 +2605,23 @@ export async function handleBulkDeleteItems(
     }
   }
 
-  // Prevent deleting items completed in closed sprints
+  // Prevent deleting items completed in closed sprints (keep settings in scope for invalidation)
+  let deletedCandidates: any[] = [];
+  const delProjSettingsCache = new Map<string, ProjectSettings>();
   const workItemsTable = supabaseAdmin.from('work_items');
   if (typeof workItemsTable?.select === 'function') {
     let checkQuery: any = workItemsTable
-      .select('id, title, status, metadata, project_id')
+      .select('id, title, status, metadata, project_id, created_at')
       .in('id', payload.ids)
       .eq('tenant_id', tenantId);
     if (typeof checkQuery?.is === 'function') {
       checkQuery = checkQuery.is('deleted_at', null);
     }
     const { data: itemsToCheck } = (await checkQuery) || {};
+    deletedCandidates = itemsToCheck || [];
     if (itemsToCheck && itemsToCheck.length > 0) {
-      const projSettingsCache = new Map<string, ProjectSettings>();
       for (const it of itemsToCheck) {
-        let ps = projSettingsCache.get(it.project_id);
+        let ps = delProjSettingsCache.get(it.project_id);
         if (!ps) {
           const projTable = supabaseAdmin.from('projects');
           if (typeof projTable?.select === 'function') {
@@ -2576,7 +2632,7 @@ export async function handleBulkDeleteItems(
             if (typeof pQ?.is === 'function') pQ = pQ.is('deleted_at', null);
             const { data: pData } = (await pQ?.maybeSingle?.()) || {};
             ps = pData?.settings || {};
-            projSettingsCache.set(it.project_id, ps!);
+            delProjSettingsCache.set(it.project_id, ps!);
           }
         }
         if (ps && isItemImmutableDueToCompletedSprint(it as any, ps)) {
@@ -2628,6 +2684,39 @@ export async function handleBulkDeleteItems(
         changed_fields: { deleted_at: { before: null, after: d.deleted_at } },
       }))
     ).catch(() => {});
+
+    // Non-blocking efficiency cache invalidation for soft-deleted items
+    const delMap = new Map(deletedCandidates.map((it: any) => [it.id, it]));
+    const delDates = new Set<string>();
+    const delAuditItems: Array<{ itemId: string; settings?: ProjectSettings }> = [];
+    for (const row of deletedRows) {
+      const prior = delMap.get(row.id);
+      const ps = prior?.project_id ? delProjSettingsCache.get(prior.project_id) : undefined;
+      if (
+        shouldInvalidateEfficiencyCache({
+          priorItem: prior,
+          nextItem: { ...(prior || {}), deleted_at: row.deleted_at },
+          priorSettings: ps,
+          nextSettings: ps,
+          isDelete: true,
+        })
+      ) {
+        for (const d of collectAffectedEfficiencyDates({ priorItem: prior, nextItem: row })) {
+          delDates.add(d);
+        }
+        if (row.id && !prior?.metadata?.completed_at) {
+          delAuditItems.push({ itemId: row.id, settings: ps });
+        }
+      }
+    }
+    if (delDates.size > 0 || delAuditItems.length > 0) {
+      scheduleEfficiencyCacheInvalidation({
+        supabaseClient: supabaseAdmin,
+        tenantId,
+        dates: Array.from(delDates),
+        auditLookupItems: delAuditItems,
+      });
+    }
   }
 
   const deletedIds = deletedRows.map((d) => d.id);

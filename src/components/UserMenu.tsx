@@ -5,6 +5,7 @@ import { createPortal } from 'react-dom';
 import { useRouter } from 'next/navigation';
 import { LogOut, Settings, Key, ChevronDown, Copy, Check, User } from 'lucide-react';
 import { wipeWorkItemStore } from '@/lib/cache/workItemStore';
+import { wipeEfficiencyStatementCache } from '@/lib/cache/efficiencyStatementStore';
 import { broadcastItemMutation } from '@/lib/sync-channel';
 import { clearProjectCache } from '@/context/ProjectDataContext';
 
@@ -84,7 +85,7 @@ export function UserMenu({ tenantName, tenantSlug, userEmail, apiKeyPreview }: U
       clearProjectCache();
       broadcastItemMutation({ type: 'CACHE_WIPE' });
       await Promise.race([
-        wipeWorkItemStore(),
+        Promise.all([wipeWorkItemStore(), wipeEfficiencyStatementCache()]),
         new Promise((resolve) => setTimeout(resolve, 500)),
       ]);
     } catch {

@@ -13,6 +13,7 @@ vi.mock('@/lib/services/valueLedgerServer', async (importOriginal) => {
   return {
     ...actual,
     getTenantEfficiencyMetrics: vi.fn(actual.getTenantEfficiencyMetrics),
+    getTenantEfficiencyMetricsWithCache: vi.fn(actual.getTenantEfficiencyMetricsWithCache),
   };
 });
 
@@ -259,7 +260,7 @@ describe('GET /api/v1/statements date validation', () => {
 
   it('decorates timeframe-aware UTC periodLabel across month, quarter, year, week, and all-time', async () => {
     const { authenticate } = await import('@/lib/auth-guard');
-    const { getTenantEfficiencyMetrics } = await import('@/lib/services/valueLedgerServer');
+    const { getTenantEfficiencyMetricsWithCache } = await import('@/lib/services/valueLedgerServer');
     const { GET } = await import('@/app/api/v1/statements/route');
     const { NextRequest } = await import('next/server');
 
@@ -271,12 +272,23 @@ describe('GET /api/v1/statements date validation', () => {
       },
     });
 
-    (getTenantEfficiencyMetrics as any).mockImplementation(async (_slug: string, opts: any) => ({
-      ...mockPayload,
-      dateRange: {
-        periodLabel: 'Placeholder',
-        startDate: opts?.startDate || '2026-01-01T00:00:00.000Z',
-        endDate: opts?.endDate || '2026-01-31T23:59:59.999Z',
+    (getTenantEfficiencyMetricsWithCache as any).mockImplementation(async (_slug: string, opts: any) => ({
+      notModified: false,
+      etag: '"eff-test"',
+      cacheControl: 'private, max-age=60, stale-while-revalidate=300',
+      isClosed: false,
+      configVersion: 'cfg1',
+      periodType: opts?.period || 'month',
+      periodKey: '2026-01',
+      sourceMaxUpdatedAt: null,
+      cacheSource: 'live',
+      payload: {
+        ...mockPayload,
+        dateRange: {
+          periodLabel: 'Placeholder',
+          startDate: opts?.startDate || '2026-01-01T00:00:00.000Z',
+          endDate: opts?.endDate || '2026-01-31T23:59:59.999Z',
+        },
       },
     }));
 

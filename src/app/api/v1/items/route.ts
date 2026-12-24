@@ -36,6 +36,11 @@ import {
   executeNonBlockingCompletionSideEffects,
   hasVerifiedDbArtifactProvenance,
 } from '@/lib/service-refusal-server';
+import {
+  collectAffectedEfficiencyDates,
+  scheduleEfficiencyCacheInvalidation,
+  shouldInvalidateEfficiencyCache,
+} from '@/lib/services/efficiencyCacheInvalidation';
 import { fetchAllRows, fetchDeltaRows } from '@/lib/services/postgrest-pagination';
 
 /**
@@ -1436,6 +1441,21 @@ export async function POST(req: NextRequest) {
         .catch(() => {});
     }
 
+    // Non-blocking efficiency statement cache invalidation if created directly as completed
+    if (
+      shouldInvalidateEfficiencyCache({
+        priorItem: null,
+        nextItem: created,
+        nextSettings: resolvedProject?.settings,
+      })
+    ) {
+      scheduleEfficiencyCacheInvalidation({
+        supabaseClient: supabaseAdmin,
+        tenantId: authCtx.tenant.id,
+        dates: collectAffectedEfficiencyDates({ nextItem: created }),
+      });
+    }
+
     return NextResponse.json({ success: true, item: created }, { status: 201 });
   } catch (err: any) {
     return NextResponse.json({ error: err.message || 'Internal Server Error' }, { status: 500 });
@@ -2391,6 +2411,29 @@ export async function PATCH(req: NextRequest) {
     updated = completionSideEffects.item;
     const warnings = completionSideEffects.warnings;
 
+    // Non-blocking efficiency statement cache invalidation on completion, reopen,
+    // story_points, completed_at, artifact proof, or cross-project move (skips drag-and-drop)
+    if (
+      shouldInvalidateEfficiencyCache({
+        priorItem: existingItem,
+        nextItem: updated,
+        priorSettings: projectSettings,
+        nextSettings: effectiveProjectSettings,
+      })
+    ) {
+      scheduleEfficiencyCacheInvalidation({
+        supabaseClient: supabaseAdmin,
+        tenantId: authCtx.tenant.id,
+        dates: collectAffectedEfficiencyDates({ priorItem: existingItem, nextItem: updated }),
+        auditLookupItems:
+          existingItem?.id &&
+          !existingItem?.metadata?.completed_at &&
+          !updated?.metadata?.completed_at
+            ? [{ itemId: existingItem.id, settings: projectSettings || effectiveProjectSettings }]
+            : undefined,
+      });
+    }
+
     // Cascade sprint change to all mutable descendants only when the caller intentionally changed sprint
     const nextSprintName = updated.metadata?.sprint || null;
     const nextSprintId = updated.metadata?.sprint_id || null;
@@ -2680,17 +2723,19 @@ export async function DELETE(req: NextRequest) {
     // Check immutability if item was completed in a closed sprint
     const { data: existingItem } = await supabaseAdmin
       .from('work_items')
-      .select('id, project_id, title, status, metadata')
+      .select('id, project_id, title, status, metadata, created_at')
       .eq('id', id)
       .eq('tenant_id', authCtx.tenant.id)
       .single();
 
+    let existingProjectSettings: any = null;
     if (existingItem) {
       const { data: proj } = await supabaseAdmin
         .from('projects')
         .select('id, settings')
         .eq('id', existingItem.project_id)
         .single();
+      existingProjectSettings = proj?.settings || null;
       if (isItemImmutableDueToCompletedSprint(existingItem as any, proj?.settings)) {
         return NextResponse.json(
           { error: `Item "${existingItem.title || existingItem.id}" was completed in closed sprint "${existingItem.metadata?.sprint}" and is immutable.` },
@@ -2740,6 +2785,30 @@ export async function DELETE(req: NextRequest) {
         deleted_at: { before: null, after: softDeleted.deleted_at },
       },
     }).catch(() => {});
+
+    // Non-blocking efficiency cache invalidation on soft-delete
+    if (
+      shouldInvalidateEfficiencyCache({
+        priorItem: existingItem,
+        nextItem: { ...(existingItem || {}), deleted_at: softDeleted.deleted_at },
+        priorSettings: existingProjectSettings,
+        nextSettings: existingProjectSettings,
+        isDelete: true,
+      })
+    ) {
+      scheduleEfficiencyCacheInvalidation({
+        supabaseClient: supabaseAdmin,
+        tenantId: authCtx.tenant.id,
+        dates: collectAffectedEfficiencyDates({
+          priorItem: existingItem,
+          nextItem: softDeleted,
+        }),
+        auditLookupItems:
+          id && !existingItem?.metadata?.completed_at
+            ? [{ itemId: id, settings: existingProjectSettings }]
+            : undefined,
+      });
+    }
 
     return NextResponse.json({
       success: true,
