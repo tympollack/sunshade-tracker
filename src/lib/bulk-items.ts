@@ -20,6 +20,7 @@ import {
 } from '@/lib/service-refusal-server';
 import {
   collectAffectedEfficiencyDates,
+  needsAuditCompletionDateLookup,
   scheduleEfficiencyCacheInvalidation,
   shouldInvalidateEfficiencyCache,
 } from '@/lib/services/efficiencyCacheInvalidation';
@@ -1201,8 +1202,7 @@ export async function handleBulkUpdateItems(
           const before = getBefore(updated.id);
           return (
             before?.id &&
-            !before?.metadata?.completed_at &&
-            !updated?.metadata?.completed_at &&
+            needsAuditCompletionDateLookup(before, updated) &&
             shouldInvalidateEfficiencyCache({
               priorItem: before,
               nextItem: updated,
@@ -2704,7 +2704,7 @@ export async function handleBulkDeleteItems(
         for (const d of collectAffectedEfficiencyDates({ priorItem: prior, nextItem: row })) {
           delDates.add(d);
         }
-        if (row.id && !prior?.metadata?.completed_at) {
+        if (row.id && needsAuditCompletionDateLookup(prior, null)) {
           delAuditItems.push({ itemId: row.id, settings: ps });
         }
       }

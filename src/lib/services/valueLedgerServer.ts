@@ -60,6 +60,8 @@ function normalizeIsoTimestampEpoch(ts: string | null | undefined): number | nul
  * velocity assumptions, project ledger modes, or terminal status configs change.
  */
 export function computeEfficiencyConfigVersion(params: {
+  tenantName?: string;
+  tenantTier?: string;
   hourlyRate?: number;
   velocityFactor?: string;
   projects: Array<{ id: string; ledger_mode?: string; settings?: any }>;
@@ -78,6 +80,8 @@ export function computeEfficiencyConfigVersion(params: {
 
   const canonical = JSON.stringify({
     v: 1,
+    tenantName: params.tenantName ?? '',
+    tenantTier: params.tenantTier ?? '',
     rate: params.hourlyRate ?? 125,
     velocity: params.velocityFactor ?? '+18%',
     projects: canonicalProjects,
@@ -530,7 +534,10 @@ export async function getTenantEfficiencyMetricsWithCache(
     options,
     now
   );
-  const periodKey = deriveEfficiencyPeriodKey(periodType, startDate, endDate);
+  const isUnboundedAllTime = periodType === 'all-time' && !isExplicitBounds;
+  const periodKey = isUnboundedAllTime
+    ? 'all-time'
+    : deriveEfficiencyPeriodKey(periodType, startDate, endDate);
   const isClosed = periodType === 'all-time' ? false : isEfficiencyPeriodClosed(endDate, now);
   const cacheControl = buildEfficiencyCacheControl(isClosed);
   const resolvedPeriodLabel =
@@ -554,6 +561,8 @@ export async function getTenantEfficiencyMetricsWithCache(
       : undefined;
 
   const configVersion = computeEfficiencyConfigVersion({
+    tenantName: tenant.name,
+    tenantTier: tenant.tier,
     hourlyRate,
     velocityFactor,
     projects: projectList,
@@ -572,8 +581,8 @@ export async function getTenantEfficiencyMetricsWithCache(
     tenantId: tenant.id,
     periodType,
     periodKey,
-    startDate,
-    endDate,
+    startDate: isUnboundedAllTime ? undefined : startDate,
+    endDate: isUnboundedAllTime ? undefined : endDate,
     sourceMaxUpdatedAt: watermarkState.sourceMaxUpdatedAt,
     configVersion,
     hasDirtyDates: watermarkState.hasDirtyDates,
@@ -600,8 +609,8 @@ export async function getTenantEfficiencyMetricsWithCache(
     };
   }
 
-  // 6. Snapshot table hit check (for unchanged closed & open periods)
-  if (canUseCache) {
+  // 6. Snapshot table hit check (skip unbounded all-time moving window to avoid row accumulation)
+  if (canUseCache && !isUnboundedAllTime) {
     const cachedPayload = await readMatchingSnapshot(
       service,
       tenant.id,
@@ -711,54 +720,100 @@ export async function getTenantEfficiencyMetricsWithCache(
         if (vCount >= 3) qualifyingProjectIds.add(projId);
       }
 
-      const activeProjectsCount = projectMonthsMap.size;
-      const qualifyingProjectsCount = qualifyingProjectIds.size;
-      let totalQualifyingProjectMonths = 0;
-      for (const projId of qualifyingProjectIds) {
-        totalQualifyingProjectMonths += projectMonthsMap.get(projId)?.size || 0;
-      }
-
-      // Cheap head-only exact count of active work items for totalItemsCount
-      let totalItemsCount = completedItemsCount + personalExcludedCount;
+      // Enrich project activity months with creation/update activity in [startDate, endDate]
+      // so qualifying projects never lose project-months that had non-completion activity.
+      let activityLookupOk = true;
       try {
-        const countQuery: any = service
+        let actQuery: any = service
           .from('work_items')
-          .select('id', { count: 'exact', head: true })
-          .eq('tenant_id', tenant.id)
-          .is('deleted_at', null);
-        const { count, error: countErr } = await countQuery;
-        if (!countErr && typeof count === 'number') {
-          totalItemsCount = count;
+          .select('id, project_id, created_at, updated_at')
+          .eq('tenant_id', tenant.id);
+        if (typeof actQuery?.is === 'function') {
+          actQuery = actQuery.is('deleted_at', null);
+        }
+        if (typeof actQuery?.or === 'function') {
+          actQuery = actQuery.or(
+            `and(created_at.gte.${startDate},created_at.lte.${endDate}),and(updated_at.gte.${startDate},updated_at.lte.${endDate})`
+          );
+          if (typeof actQuery?.order === 'function') {
+            actQuery = actQuery.order('id', { ascending: true });
+          }
+          const { data: actRows, error: actErr } = await fetchAllRows(actQuery);
+          if (actErr) {
+            activityLookupOk = false;
+          } else if (Array.isArray(actRows)) {
+            const startMsAct = new Date(startDate).getTime();
+            const endMsAct = new Date(endDate).getTime();
+            for (const item of actRows) {
+              const projId = item?.project_id;
+              if (!projId) continue;
+              const ledgerMode = projectLedgerModeMap.get(projId) || 'standard_workspace';
+              if (ledgerMode === 'personal_organizer') continue;
+              const createdMs = normalizeIsoTimestampEpoch(item.created_at) ?? 0;
+              const updatedMs = normalizeIsoTimestampEpoch(item.updated_at) ?? 0;
+              for (const ts of [createdMs, updatedMs]) {
+                if (ts > 0 && ts >= startMsAct && ts <= endMsAct) {
+                  if (!projectMonthsMap.has(projId)) projectMonthsMap.set(projId, new Set<string>());
+                  projectMonthsMap.get(projId)!.add(new Date(ts).toISOString().slice(0, 7));
+                }
+              }
+            }
+          }
         }
       } catch {
-        // Non-fatal fallback
+        activityLookupOk = false;
       }
 
-      const effectiveProjectMonths =
-        qualifyingProjectsCount === 0
-          ? 0
-          : periodMultiplier !== undefined && periodMultiplier < 1
-          ? Number((qualifyingProjectsCount * periodMultiplier).toFixed(2))
-          : totalQualifyingProjectMonths;
+      if (activityLookupOk) {
+        const activeProjectsCount = projectMonthsMap.size;
+        const qualifyingProjectsCount = qualifyingProjectIds.size;
+        let totalQualifyingProjectMonths = 0;
+        for (const projId of qualifyingProjectIds) {
+          totalQualifyingProjectMonths += projectMonthsMap.get(projId)?.size || 0;
+        }
 
-      metricsPayload = computeEfficiencyMetrics({
-        tenantSlug: tenant.slug,
-        tenantName: tenant.name,
-        tier: tenant.tier,
-        hourlyRate,
-        velocityFactor,
-        completedItemsCount,
-        verifiedItemsCount,
-        personalExcludedCount,
-        unverifiedExcludedCount,
-        activeProjectsCount,
-        totalItemsCount,
-        startDate,
-        endDate,
-        periodMultiplier,
-        projectMonths: effectiveProjectMonths,
-      });
-      cacheSource = 'rollup';
+        // Cheap head-only exact count of active work items for totalItemsCount
+        let totalItemsCount = completedItemsCount + personalExcludedCount;
+        try {
+          const countQuery: any = service
+            .from('work_items')
+            .select('id', { count: 'exact', head: true })
+            .eq('tenant_id', tenant.id)
+            .is('deleted_at', null);
+          const { count, error: countErr } = await countQuery;
+          if (!countErr && typeof count === 'number') {
+            totalItemsCount = count;
+          }
+        } catch {
+          // Non-fatal fallback
+        }
+
+        const effectiveProjectMonths =
+          qualifyingProjectsCount === 0
+            ? 0
+            : periodMultiplier !== undefined && periodMultiplier < 1
+            ? Number((qualifyingProjectsCount * periodMultiplier).toFixed(2))
+            : totalQualifyingProjectMonths;
+
+        metricsPayload = computeEfficiencyMetrics({
+          tenantSlug: tenant.slug,
+          tenantName: tenant.name,
+          tier: tenant.tier,
+          hourlyRate,
+          velocityFactor,
+          completedItemsCount,
+          verifiedItemsCount,
+          personalExcludedCount,
+          unverifiedExcludedCount,
+          activeProjectsCount,
+          totalItemsCount,
+          startDate,
+          endDate,
+          periodMultiplier,
+          projectMonths: effectiveProjectMonths,
+        });
+        cacheSource = 'rollup';
+      }
     }
   }
 
@@ -1016,8 +1071,8 @@ export async function getTenantEfficiencyMetricsWithCache(
     tenantId: tenant.id,
     periodType,
     periodKey,
-    startDate,
-    endDate,
+    startDate: isUnboundedAllTime ? undefined : startDate,
+    endDate: isUnboundedAllTime ? undefined : endDate,
     sourceMaxUpdatedAt: watermarkState.available
       ? watermarkState.sourceMaxUpdatedAt
       : computedMaxUpdatedAt,
@@ -1025,20 +1080,22 @@ export async function getTenantEfficiencyMetricsWithCache(
     hasDirtyDates: false,
   });
 
-  // Persist rebuilt snapshot (best-effort; non-fatal if table not yet migrated)
-  await persistSnapshot(service, {
-    tenantId: tenant.id,
-    periodType,
-    periodKey,
-    configVersion,
-    startDate,
-    endDate,
-    sourceMaxUpdatedAt: watermarkState.available
-      ? watermarkState.sourceMaxUpdatedAt
-      : computedMaxUpdatedAt,
-    payload: metricsPayload,
-    isClosed,
-  });
+  // Persist rebuilt snapshot (skip unbounded moving-window all-time requests to avoid row accumulation)
+  if (!isUnboundedAllTime) {
+    await persistSnapshot(service, {
+      tenantId: tenant.id,
+      periodType,
+      periodKey,
+      configVersion,
+      startDate,
+      endDate,
+      sourceMaxUpdatedAt: watermarkState.available
+        ? watermarkState.sourceMaxUpdatedAt
+        : computedMaxUpdatedAt,
+      payload: metricsPayload,
+      isClosed,
+    });
+  }
 
   metricsPayload.cache = {
     hit: false,

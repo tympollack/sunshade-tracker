@@ -52,6 +52,7 @@ import { hasVerifiableArtifactProof, PR_URL_REGEX } from '@/lib/services/valueLe
 import { validateProtectedPolicyMetadataEdits } from '@/lib/service-refusal';
 import {
   collectAffectedEfficiencyDates,
+  needsAuditCompletionDateLookup,
   scheduleEfficiencyCacheInvalidation,
   shouldInvalidateEfficiencyCache,
 } from '@/lib/services/efficiencyCacheInvalidation';
@@ -862,7 +863,7 @@ async function ingestIntoProject(
         for (const d of collectAffectedEfficiencyDates({ priorItem: prior, nextItem: item })) {
           affectedDates.add(d);
         }
-        if (item?.id && !prior?.metadata?.completed_at && !item?.metadata?.completed_at) {
+        if (item?.id && needsAuditCompletionDateLookup(prior, item)) {
           auditLookupItems.push({ itemId: item.id, settings: project.settings });
         }
       }

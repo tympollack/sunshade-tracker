@@ -208,7 +208,12 @@ export class SprintRelationalService {
         itemsQuery = itemsQuery.eq('project_id', sprint.project_id);
       }
 
-      const { data: sprintWorkItems } = await fetchAllRows(itemsQuery);
+      const { data: sprintWorkItems, error: itemsErr } = await fetchAllRows(itemsQuery);
+      if (itemsErr) {
+        throw new Error(
+          `Failed to load work items for historical sprint summary: ${itemsErr.message || String(itemsErr)}`
+        );
+      }
 
       let projectSettings: any = null;
       if (sprint.project_id) {
@@ -226,15 +231,10 @@ export class SprintRelationalService {
       }
 
       return this.buildHistoricalSummaryFromRows(sprint, sprintWorkItems || [], projectSettings);
-    } catch {
-      return {
-        total_tasks: 0,
-        completed_tasks: 0,
-        committed_points: sprint.committed_points || 0,
-        completed_points: 0,
-        velocity: 0,
-        closed_at: sprint.ends_at || new Date().toISOString(),
-      };
+    } catch (err: any) {
+      throw err instanceof Error
+        ? err
+        : new Error(`Failed to compute historical sprint summary: ${String(err)}`);
     }
   }
 

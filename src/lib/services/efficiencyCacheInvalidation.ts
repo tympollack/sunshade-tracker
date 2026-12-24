@@ -148,6 +148,24 @@ export function collectAffectedEfficiencyDates(params: {
   return Array.from(dates).sort();
 }
 
+export function needsAuditCompletionDateLookup(
+  priorItem?: any | null,
+  nextItem?: any | null
+): boolean {
+  const hasPriorExplicit = Boolean(
+    toUtcDateKey(priorItem?.metadata?.completed_at ?? priorItem?.completed_at)
+  );
+  const hasNextExplicit = Boolean(
+    toUtcDateKey(nextItem?.metadata?.completed_at ?? nextItem?.completed_at)
+  );
+  if (priorItem && nextItem) {
+    return !hasPriorExplicit || !hasNextExplicit;
+  }
+  if (priorItem) return !hasPriorExplicit;
+  if (nextItem) return !hasNextExplicit;
+  return false;
+}
+
 export interface AffectedItemRef {
   itemId: string;
   settings?: ProjectSettings | Record<string, any> | null;

@@ -12,7 +12,7 @@ import {
   isMissingSprintIdColumnError,
   isUuid,
 } from '@/lib/bulk-items';
-import { recordAuditLog, computeChangedFields } from '@/lib/audit-log';
+import { recordAuditLog, recordBulkAuditLogs, computeChangedFields } from '@/lib/audit-log';
 import { dispatchItemNotifications, resolveRecipient } from '@/lib/notifications';
 import { deriveProjectPrefix, generateNextSequentialRef } from '@/lib/ref-generator';
 import {
@@ -38,6 +38,7 @@ import {
 } from '@/lib/service-refusal-server';
 import {
   collectAffectedEfficiencyDates,
+  needsAuditCompletionDateLookup,
   scheduleEfficiencyCacheInvalidation,
   shouldInvalidateEfficiencyCache,
 } from '@/lib/services/efficiencyCacheInvalidation';
@@ -1045,17 +1046,28 @@ export async function GET(req: NextRequest) {
 
     // Discover items moved out of this project since `updatedSince`.
     // Runs on every delta poll because single-item moves may not bump `projects.updated_at`.
-    // Fail loudly if the audit_logs query errors so the client never advances past a missed eviction.
+    // Filter to moves out of this project and paginate past PostgREST's 1,000-row cap
+    // so heavy audit activity never hides a moved card behind unrelated edits.
     const movedOutIds: string[] = [];
     const auditTable = supabaseAdmin.from('audit_logs');
     if (auditTable && typeof auditTable.select === 'function') {
       let auditQuery: any = auditTable
-        .select('item_id, changed_fields')
+        .select('id, item_id, changed_fields, created_at')
         .eq('tenant_id', authCtx.tenant.id);
       if (typeof auditQuery.gt === 'function') {
         auditQuery = auditQuery.gt('created_at', updatedSince);
       }
-      const auditRes = await auditQuery;
+      if (typeof auditQuery.eq === 'function') {
+        auditQuery = auditQuery.eq('changed_fields->project_id->>before', project.id);
+      }
+      if (typeof auditQuery.order === 'function') {
+        const ordered = auditQuery.order('created_at', { ascending: true });
+        auditQuery =
+          ordered && typeof ordered.order === 'function'
+            ? ordered.order('id', { ascending: true })
+            : ordered;
+      }
+      const auditRes = await fetchAllRows(auditQuery);
       if (auditRes?.error) {
         return NextResponse.json(
           { error: auditRes.error.message || 'Failed to read move audit logs' },
@@ -2229,10 +2241,11 @@ export async function PATCH(req: NextRequest) {
 
     // Preflight descendant project reassignment and reference collisions before writing root edits
     let preflightDescendantIds: string[] = [];
+    const preflightSourceProjectById = new Map<string, string | null>();
     if (isProjectReassignment && project_id) {
       let tenantItemsQuery: any = supabaseAdmin
         .from('work_items')
-        .select('id, parent_id, external_ref_id, deleted_at')
+        .select('id, project_id, parent_id, external_ref_id, deleted_at')
         .eq('tenant_id', authCtx.tenant.id);
       if (typeof tenantItemsQuery?.is === 'function') {
         tenantItemsQuery = tenantItemsQuery.is('deleted_at', null);
@@ -2240,6 +2253,11 @@ export async function PATCH(req: NextRequest) {
       const { data: tenantItems } = await tenantItemsQuery;
       const activeTenantItems = (tenantItems || []).filter((it: any) => !it?.deleted_at);
       preflightDescendantIds = getDescendantIds(activeTenantItems, id);
+      for (const it of activeTenantItems) {
+        if (it?.id) {
+          preflightSourceProjectById.set(it.id, it.project_id ?? null);
+        }
+      }
 
       if (preflightDescendantIds.length > 0) {
         const descendantIdSet = new Set(preflightDescendantIds);
@@ -2426,9 +2444,7 @@ export async function PATCH(req: NextRequest) {
         tenantId: authCtx.tenant.id,
         dates: collectAffectedEfficiencyDates({ priorItem: existingItem, nextItem: updated }),
         auditLookupItems:
-          existingItem?.id &&
-          !existingItem?.metadata?.completed_at &&
-          !updated?.metadata?.completed_at
+          existingItem?.id && needsAuditCompletionDateLookup(existingItem, updated)
             ? [{ itemId: existingItem.id, settings: projectSettings || effectiveProjectSettings }]
             : undefined,
       });
@@ -2617,6 +2633,24 @@ export async function PATCH(req: NextRequest) {
         changed_fields: diff,
       }).catch(() => {});
 
+      if (isProjectReassignment && project_id && preflightDescendantIds.length > 0) {
+        const descEntries = preflightDescendantIds.map((descId) => ({
+          tenant_id: authCtx.tenant.id,
+          project_id,
+          item_id: descId,
+          actor_id: authCtx.userId || null,
+          actor_name: authCtx.userName || (authCtx.userId ? 'User' : 'API Client'),
+          action: 'update' as const,
+          changed_fields: {
+            project_id: {
+              before: preflightSourceProjectById.get(descId) ?? existingItem.project_id ?? null,
+              after: project_id,
+            },
+          },
+        }));
+        await recordBulkAuditLogs(descEntries).catch(() => {});
+      }
+
       const targetAssignee = updated.assignee || existingItem.assignee;
       if (targetAssignee) {
         resolveRecipient(authCtx.tenant.id, targetAssignee)
@@ -2804,7 +2838,7 @@ export async function DELETE(req: NextRequest) {
           nextItem: softDeleted,
         }),
         auditLookupItems:
-          id && !existingItem?.metadata?.completed_at
+          id && needsAuditCompletionDateLookup(existingItem, null)
             ? [{ itemId: id, settings: existingProjectSettings }]
             : undefined,
       });
