@@ -527,8 +527,13 @@ export class SprintRelationalService {
 
       const sprintRecord = data as RelationalSprintRecord;
       if (sprintRecord.status === 'completed' && !sprintRecord.metadata?.summary) {
-        const summary = await this.computeHistoricalSprintSummary(tenantId, sprintRecord);
-        sprintRecord.metadata = { ...(sprintRecord.metadata || {}), summary };
+        try {
+          const summary = await this.computeHistoricalSprintSummary(tenantId, sprintRecord);
+          sprintRecord.metadata = { ...(sprintRecord.metadata || {}), summary };
+        } catch {
+          // Non-fatal on read-only lookup: leave metadata.summary unset so callers
+          // still enforce completed-sprint locks and future reads retry cleanly.
+        }
       }
 
       return { data: sprintRecord, error: null };

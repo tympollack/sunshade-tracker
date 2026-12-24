@@ -581,8 +581,8 @@ export async function getTenantEfficiencyMetricsWithCache(
     tenantId: tenant.id,
     periodType,
     periodKey,
-    startDate: isUnboundedAllTime ? undefined : startDate,
-    endDate: isUnboundedAllTime ? undefined : endDate,
+    startDate,
+    endDate,
     sourceMaxUpdatedAt: watermarkState.sourceMaxUpdatedAt,
     configVersion,
     hasDirtyDates: watermarkState.hasDirtyDates,
@@ -765,11 +765,17 @@ export async function getTenantEfficiencyMetricsWithCache(
       }
 
       if (activityLookupOk) {
-        const activeProjectsCount = projectMonthsMap.size;
-        const qualifyingProjectsCount = qualifyingProjectIds.size;
+        // Match computeEfficiencyMetrics() isPersonalOnly rule: when only personal_organizer
+        // items completed in the period, activeProjectsCount must be 0.
+        const isPersonalOnlyCompletions =
+          completedItemsCount === 0 && personalExcludedCount > 0;
+        const activeProjectsCount = isPersonalOnlyCompletions ? 0 : projectMonthsMap.size;
+        const qualifyingProjectsCount = isPersonalOnlyCompletions ? 0 : qualifyingProjectIds.size;
         let totalQualifyingProjectMonths = 0;
-        for (const projId of qualifyingProjectIds) {
-          totalQualifyingProjectMonths += projectMonthsMap.get(projId)?.size || 0;
+        if (!isPersonalOnlyCompletions) {
+          for (const projId of qualifyingProjectIds) {
+            totalQualifyingProjectMonths += projectMonthsMap.get(projId)?.size || 0;
+          }
         }
 
         // Cheap head-only exact count of active work items for totalItemsCount
@@ -1071,8 +1077,8 @@ export async function getTenantEfficiencyMetricsWithCache(
     tenantId: tenant.id,
     periodType,
     periodKey,
-    startDate: isUnboundedAllTime ? undefined : startDate,
-    endDate: isUnboundedAllTime ? undefined : endDate,
+    startDate,
+    endDate,
     sourceMaxUpdatedAt: watermarkState.available
       ? watermarkState.sourceMaxUpdatedAt
       : computedMaxUpdatedAt,

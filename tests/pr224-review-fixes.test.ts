@@ -414,6 +414,149 @@ describe('PR #224 Review Fixes Regression Suite', () => {
     });
     expect(result.periodKey).toBe('all-time');
     expect(upsertSpy).not.toHaveBeenCalled();
+
+    // Advancing the reporting window across days must change the ETag for unbounded all-time
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-12-22T12:00:00.000Z'));
+      const monday = await getTenantEfficiencyMetricsWithCache(mockTenant.slug, {
+        period: 'all-time',
+      });
+      vi.setSystemTime(new Date('2026-12-23T12:00:00.000Z'));
+      const tuesday = await getTenantEfficiencyMetricsWithCache(mockTenant.slug, {
+        period: 'all-time',
+      });
+      expect(monday.etag).not.toBe(tuesday.etag);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('PR-225 BUG_0001: rollup path zeroes activeProjectsCount when only personal projects completed items', async () => {
+    (supabaseAdmin.rpc as any).mockResolvedValue({ data: '2026-10-15T10:00:00.000Z', error: null });
+    (supabaseAdmin.from as any).mockImplementation((table: string) => {
+      if (table === 'tenants') {
+        return {
+          select: () => ({
+            eq: () => ({
+              is: () => ({ maybeSingle: async () => ({ data: mockTenant, error: null }) }),
+            }),
+          }),
+        };
+      }
+      if (table === 'projects') {
+        return {
+          select: () => ({
+            eq: () => ({
+              is: () => ({
+                order: async () => ({
+                  data: [
+                    mockProject,
+                    { ...mockProject, id: 'proj-personal', slug: 'personal', ledger_mode: 'personal_organizer' },
+                  ],
+                  error: null,
+                }),
+              }),
+            }),
+          }),
+        };
+      }
+      if (table === 'efficiency_dirty_dates') {
+        return {
+          select: () => ({
+            eq: () => ({ gte: () => ({ lte: () => ({ limit: async () => ({ data: [], error: null }) }) }) }),
+          }),
+        };
+      }
+      if (table === 'efficiency_statement_snapshots') {
+        return {
+          upsert: async () => ({ error: null }),
+          select: () => ({
+            eq: () => ({
+              eq: () => ({
+                eq: () => ({ eq: () => ({ maybeSingle: async () => ({ data: null, error: null }) }) }),
+              }),
+            }),
+          }),
+        };
+      }
+      if (table === 'efficiency_rollup_coverage') {
+        return {
+          select: () => ({ eq: () => ({ gte: () => ({ lte: async () => ({ count: 31, error: null }) }) }) }),
+        };
+      }
+      if (table === 'efficiency_daily_rollups') {
+        return {
+          select: () => ({
+            eq: () => ({
+              gte: () => ({
+                lte: () => ({
+                  order: () => ({
+                    order: async () => ({
+                      data: [
+                        {
+                          project_id: 'proj-personal',
+                          bucket_date: '2026-10-10',
+                          status: 'complete',
+                          item_type: 'task',
+                          completed_count: 0,
+                          verified_count: 0,
+                          personal_excluded_count: 2,
+                          unverified_excluded_count: 0,
+                          story_points_sum: 0,
+                          hours_reclaimed: 0,
+                          source_max_updated_at: '2026-10-10T10:00:00.000Z',
+                          is_dirty: false,
+                        },
+                      ],
+                      error: null,
+                    }),
+                  }),
+                }),
+              }),
+            }),
+          }),
+        };
+      }
+      if (table === 'work_items') {
+        return {
+          select: (_cols: string, opts?: any) => {
+            if (opts?.head) return { eq: () => ({ is: async () => ({ count: 5, error: null }) }) };
+            return {
+              eq: () => ({
+                is: () => ({
+                  or: () => ({
+                    order: async () => ({
+                      // Commercial project has only unfinished WIP
+                      data: [
+                        {
+                          id: 'comm-wip',
+                          project_id: mockProject.id,
+                          created_at: '2026-10-15T10:00:00.000Z',
+                          updated_at: '2026-10-15T10:00:00.000Z',
+                        },
+                      ],
+                      error: null,
+                    }),
+                  }),
+                }),
+              }),
+            };
+          },
+        };
+      }
+      throw new Error(`Unexpected table ${table}`);
+    });
+
+    const result = await getTenantEfficiencyMetricsWithCache(mockTenant.slug, {
+      period: 'month',
+      startDate: '2026-10-01T00:00:00.000Z',
+      endDate: '2026-10-31T23:59:59.999Z',
+    });
+    expect(result.cacheSource).toBe('rollup');
+    expect(result.payload?.kpis.activeProjectsCount).toBe(0);
+    expect(result.payload?.kpis.completedItemsCount).toBe(0);
+    expect(result.payload?.kpis.breakdown?.personalExcludedCount).toBe(2);
   });
 
   it('BUG_0007: computeEfficiencyConfigVersion incorporates tenantName and tenantTier', () => {
