@@ -1,9 +1,9 @@
 import React from 'react';
-import { Skeleton } from '@digitalcanopy/ui';
+import { Skeleton } from '@digitalcanopy/ui/web';
 
 /**
  * Animated loading skeleton for the Kanban board view.
- * Uses @digitalcanopy/ui shimmer skeletons while data is being fetched.
+ * Uses @digitalcanopy/ui/web shimmer skeletons while data is being fetched.
  */
 export function BoardSkeleton() {
   return (
