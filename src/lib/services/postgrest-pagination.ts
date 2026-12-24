@@ -64,3 +64,137 @@ export async function fetchAllRows<T = any>(queryBuilder: any): Promise<{ data: 
 
   return { data: allData, error: null };
 }
+
+export interface DeltaKeysetCursor {
+  updatedAt: string;
+  id: string;
+}
+
+export interface FetchDeltaRowsOptions {
+  updatedSince: string;
+  /** Optional fixed upper bound from the initial touch query so concurrent writes wait for the next poll. */
+  upperWatermark?: string | null;
+  chunkSize?: number;
+}
+
+/**
+ * Escapes a value for safe embedding inside a quoted PostgREST filter literal.
+ */
+function quoteFilterLiteral(value: string): string {
+  return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+
+/**
+ * Pages through a delta query using a strict `(updated_at ASC, id ASC)` keyset
+ * continuation cursor and optional fixed `upperWatermark` (`updated_at <= watermark`).
+ *
+ * Unlike offset pagination, keyset continuation never skips unread rows when an
+ * earlier row is edited mid-scan and moves to a later `updated_at` position.
+ */
+export async function fetchDeltaRows<T extends { id?: string; updated_at?: string } = any>(
+  makeBaseQuery: () => any,
+  options: FetchDeltaRowsOptions
+): Promise<{ data: T[]; error: any; completedCursor: string | null }> {
+  const chunkSize = options.chunkSize ?? 1000;
+  const upperWatermark = options.upperWatermark || null;
+  const probe = makeBaseQuery();
+
+  if (!probe) {
+    return { data: [], error: null, completedCursor: upperWatermark };
+  }
+
+  // Compatibility fallback for minimal unit test mocks that lack `.or()` or `.limit()`.
+  if (typeof probe.or !== 'function' || typeof probe.limit !== 'function') {
+    let fallbackQuery = probe;
+    if (typeof fallbackQuery.gt === 'function') {
+      fallbackQuery = fallbackQuery.gt('updated_at', options.updatedSince);
+    }
+    if (upperWatermark && typeof fallbackQuery.lte === 'function') {
+      fallbackQuery = fallbackQuery.lte('updated_at', upperWatermark);
+    }
+    if (typeof fallbackQuery.order === 'function') {
+      const ordered = fallbackQuery.order('updated_at', { ascending: true });
+      fallbackQuery =
+        ordered && typeof ordered.order === 'function'
+          ? ordered.order('id', { ascending: true })
+          : ordered;
+    }
+    const res = await fetchAllRows<T>(fallbackQuery);
+    return {
+      data: res.data,
+      error: res.error,
+      completedCursor: upperWatermark,
+    };
+  }
+
+  const allData: T[] = [];
+  const seenIds = new Set<string>();
+  let cursor: DeltaKeysetCursor | null = null;
+  let lastSeenUpdatedAt: string | null = null;
+
+  while (true) {
+    let q = makeBaseQuery();
+    if (!cursor) {
+      if (typeof q.gt === 'function') {
+        q = q.gt('updated_at', options.updatedSince);
+      }
+    } else {
+      const tsLit = quoteFilterLiteral(cursor.updatedAt);
+      const idLit = quoteFilterLiteral(cursor.id);
+      q = q.or(`updated_at.gt.${tsLit},and(updated_at.eq.${tsLit},id.gt.${idLit})`);
+    }
+
+    if (upperWatermark && typeof q.lte === 'function') {
+      q = q.lte('updated_at', upperWatermark);
+    }
+
+    if (typeof q.order === 'function') {
+      const ordered = q.order('updated_at', { ascending: true });
+      q = ordered && typeof ordered.order === 'function' ? ordered.order('id', { ascending: true }) : ordered;
+    }
+
+    const { data, error } = await q.limit(chunkSize);
+    if (error) {
+      return { data: allData, error, completedCursor: lastSeenUpdatedAt };
+    }
+    if (!data || data.length === 0) {
+      break;
+    }
+
+    for (const row of data as T[]) {
+      if (row && typeof row === 'object' && row.id != null) {
+        const idKey = String(row.id);
+        if (seenIds.has(idKey)) continue;
+        seenIds.add(idKey);
+      }
+      allData.push(row);
+    }
+
+    const lastRow = data[data.length - 1] as T;
+    if (lastRow?.updated_at && lastRow?.id != null) {
+      const nextCursor = { updatedAt: String(lastRow.updated_at), id: String(lastRow.id) };
+      // Guard against non-advancing cursor from misbehaving mocks/backends
+      if (
+        cursor &&
+        cursor.updatedAt === nextCursor.updatedAt &&
+        cursor.id === nextCursor.id
+      ) {
+        break;
+      }
+      cursor = nextCursor;
+      lastSeenUpdatedAt = nextCursor.updatedAt;
+    } else {
+      break;
+    }
+
+    if (data.length < chunkSize) {
+      break;
+    }
+  }
+
+  return {
+    data: allData,
+    error: null,
+    completedCursor: upperWatermark || lastSeenUpdatedAt,
+  };
+}

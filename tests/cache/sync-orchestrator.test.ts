@@ -284,4 +284,36 @@ describe('TASK-TRK-SPRINT-CLIENT-SYNC-ORCHESTRATOR', () => {
       }
     }
   });
+
+  it('hydrates ID-scoped project snapshot on a fresh tab knowing only the route slug', async () => {
+    const projectCursor = '2026-12-23T18:45:00.000Z';
+
+    await runDeltaSync({
+      tenantSlug: 'sunshade',
+      projectId: 'proj-alpha-uuid',
+      projectSlug: 'alpha',
+      fetcher: vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          project: { id: 'proj-alpha-uuid', slug: 'alpha', name: 'Alpha' },
+          items: [makeItem({ id: 'alpha-1', project_id: 'proj-alpha-uuid', title: 'Warm Alpha' })],
+          latest_at: projectCursor,
+          is_delta: false,
+        }),
+      }) as any,
+    });
+
+    // Simulate a fresh tab reopening the route with no in-memory/sessionStorage cache
+    await closeWorkItemStore();
+
+    const hydrated = await hydrateFromStore({
+      tenantSlug: 'sunshade',
+      projectSlug: 'alpha',
+    });
+    expect(hydrated.hasCache).toBe(true);
+    expect(hydrated.cursor?.project_id).toBe('proj-alpha-uuid');
+    expect(hydrated.cursor?.latest_at).toBe(projectCursor);
+    expect(hydrated.items.map((i) => i.id)).toEqual(['alpha-1']);
+  });
 });

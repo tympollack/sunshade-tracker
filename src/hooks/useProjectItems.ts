@@ -350,6 +350,8 @@ export function useProjectItems(options: UseProjectItemsOptions = {}): UseProjec
             void applyDeltaToStore(tenantSlug, scope, {
               items: deltaItems,
               deleted_ids: deletedIds,
+              tombstone_ids: Array.isArray(data.tombstone_ids) ? data.tombstone_ids : undefined,
+              evicted_ids: Array.isArray(data.evicted_ids) ? data.evicted_ids : undefined,
               latest_at: nextLatestAt,
               project_id: isAllProjects ? undefined : projectId || data.project?.id,
               project_slug: isAllProjects ? undefined : projectSlug || data.project?.slug,

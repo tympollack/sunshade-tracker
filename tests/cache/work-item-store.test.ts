@@ -6,8 +6,10 @@ import {
   openWorkItemStore,
   closeWorkItemStore,
   getCachedWorkItems,
+  getScopeWorkItems,
   putWorkItems,
   replaceScopeWorkItems,
+  resolveProjectIdBySlug,
   deleteWorkItems,
   getSyncCursor,
   setSyncCursor,
@@ -123,7 +125,7 @@ describe('TASK-TRK-INDEXEDDB-WORKITEM-STORE', () => {
       'proj-a'
     );
 
-    expect((await getCachedWorkItems('sunshade', 'proj-a')).map((i) => i.id)).toEqual(['fresh-a']);
+    expect((await getScopeWorkItems('sunshade', 'proj-a', 'proj-a')).map((i) => i.id)).toEqual(['fresh-a']);
     expect((await getCachedWorkItems('sunshade', 'proj-b')).map((i) => i.id)).toEqual(['keep-b']);
     expect((await getSyncCursor('sunshade', 'proj-a'))?.has_hydrated_full).toBe(true);
   });
@@ -169,6 +171,73 @@ describe('TASK-TRK-INDEXEDDB-WORKITEM-STORE', () => {
 
     await wipeWorkItemStore();
     expect(await getCachedWorkItems('tenant-c')).toEqual([]);
+  });
+
+  it('preserves archived portfolio items when a project refreshes without its archive', async () => {
+    const hotA = makeItem({ id: 'a-hot', project_id: 'proj-a', status: 'in_progress' });
+    const archivedA = makeItem({ id: 'a-archived', project_id: 'proj-a', status: 'complete' });
+    const hotB = makeItem({ id: 'b-hot', project_id: 'proj-b', status: 'in_progress' });
+
+    // 1. Portfolio loads WITH cold archive
+    await replaceScopeWorkItems(
+      'sunshade',
+      PORTFOLIO_CURSOR_SCOPE,
+      [hotA, archivedA, hotB],
+      { latest_at: '2026-12-23T18:00:00.000Z', include_cold_archive: true, has_hydrated_full: true }
+    );
+
+    // 2. Alpha opens WITHOUT cold archive
+    await replaceScopeWorkItems(
+      'sunshade',
+      'proj-a',
+      [hotA],
+      {
+        latest_at: '2026-12-23T18:01:00.000Z',
+        project_id: 'proj-a',
+        project_slug: 'alpha',
+        include_cold_archive: false,
+        has_hydrated_full: true,
+      },
+      'proj-a'
+    );
+
+    // Alpha scope returns only its hot item
+    expect((await getScopeWorkItems('sunshade', 'proj-a', 'proj-a')).map((i) => i.id)).toEqual([
+      'a-hot',
+    ]);
+    // Portfolio scope retains the archived Alpha item!
+    expect((await getScopeWorkItems('sunshade', PORTFOLIO_CURSOR_SCOPE)).map((i) => i.id).sort()).toEqual([
+      'a-archived',
+      'a-hot',
+      'b-hot',
+    ]);
+    // Slug alias persisted alongside project snapshot
+    expect(await resolveProjectIdBySlug('sunshade', 'alpha')).toBe('proj-a');
+
+    // 3. Eviction from Alpha (non-tombstone) preserves archived item in Portfolio
+    await applyDeltaToStore('sunshade', 'proj-a', {
+      items: [],
+      deleted_ids: ['a-archived'],
+      tombstone_ids: [],
+      evicted_ids: ['a-archived'],
+      latest_at: '2026-12-23T18:02:00.000Z',
+    });
+    expect((await getScopeWorkItems('sunshade', PORTFOLIO_CURSOR_SCOPE)).map((i) => i.id)).toContain(
+      'a-archived'
+    );
+
+    // 4. Confirmed tombstone removes item globally across ALL scopes
+    await applyDeltaToStore('sunshade', 'proj-a', {
+      items: [],
+      deleted_ids: ['a-archived'],
+      tombstone_ids: ['a-archived'],
+      evicted_ids: [],
+      latest_at: '2026-12-23T18:03:00.000Z',
+    });
+    expect((await getScopeWorkItems('sunshade', PORTFOLIO_CURSOR_SCOPE)).map((i) => i.id)).not.toContain(
+      'a-archived'
+    );
+    expect((await getCachedWorkItems('sunshade')).map((i) => i.id)).not.toContain('a-archived');
   });
 
   it('UserMenu sign-out triggers wipeWorkItemStore cleanly', async () => {

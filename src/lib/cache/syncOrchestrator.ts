@@ -8,9 +8,11 @@ import {
   deleteWorkItems,
   ensureActiveTenantStore,
   getCachedWorkItems,
+  getScopeWorkItems,
   getSyncCursor,
   putWorkItems,
   replaceScopeWorkItems,
+  resolveProjectIdBySlug,
 } from './workItemStore';
 
 /**
@@ -136,23 +138,46 @@ export async function hydrateFromStore(target: SyncTarget): Promise<HydratedStor
     return { items: [], cursor: null, hasCache: false };
   }
 
-  const scope = resolveSyncScope(target);
+  let resolvedProjectId = target.isAllProjects ? undefined : target.projectId;
+  if (!target.isAllProjects && !resolvedProjectId && target.projectSlug) {
+    resolvedProjectId = (await resolveProjectIdBySlug(target.tenantSlug, target.projectSlug)) ?? undefined;
+  }
+
+  const scope = resolveSyncScope({
+    projectId: resolvedProjectId,
+    projectSlug: target.projectSlug,
+    isAllProjects: target.isAllProjects,
+  });
   let cursor = await getSyncCursor(target.tenantSlug, scope);
 
-  // Fallback to tenant-wide portfolio cursor when project-specific cursor is absent
-  const projectFilterId = target.isAllProjects ? undefined : target.projectId;
-  if (!cursor && !target.isAllProjects && target.projectSlug && target.projectId) {
-    cursor = await getSyncCursor(target.tenantSlug, `slug:${target.projectSlug}`);
+  // Fallback to slug-scoped cursor or tenant-wide portfolio cursor when project-specific cursor is absent
+  let readScope = scope;
+  const projectFilterId = target.isAllProjects ? undefined : resolvedProjectId;
+  if (!cursor && !target.isAllProjects && target.projectSlug && resolvedProjectId) {
+    const slugScope = `slug:${target.projectSlug}`;
+    const slugCursor = await getSyncCursor(target.tenantSlug, slugScope);
+    if (slugCursor) {
+      cursor = slugCursor;
+      readScope = slugScope;
+    }
   }
   if (!cursor && !target.isAllProjects && projectFilterId) {
-    cursor = await getSyncCursor(target.tenantSlug, PORTFOLIO_CURSOR_SCOPE);
+    const portfolioCursor = await getSyncCursor(target.tenantSlug, PORTFOLIO_CURSOR_SCOPE);
+    if (portfolioCursor) {
+      cursor = portfolioCursor;
+      readScope = PORTFOLIO_CURSOR_SCOPE;
+    }
   }
 
   if (!cursor) {
     return { items: [], cursor: null, hasCache: false };
   }
 
-  const items = await getCachedWorkItems(target.tenantSlug, projectFilterId);
+  const scopeItems = await getScopeWorkItems(target.tenantSlug, readScope, projectFilterId);
+  const items =
+    readScope === PORTFOLIO_CURSOR_SCOPE && projectFilterId
+      ? scopeItems.filter((it) => it.project_id === projectFilterId)
+      : scopeItems;
   return {
     items,
     cursor,
@@ -259,6 +284,8 @@ export async function runDeltaSync(options: RunDeltaSyncOptions): Promise<DeltaS
         await applyDeltaToStore(tenantSlug, scope, {
           items: responseItems,
           deleted_ids: deletedIds,
+          tombstone_ids: data.tombstone_ids !== undefined ? tombstoneIds : undefined,
+          evicted_ids: data.evicted_ids !== undefined ? evictedIds : undefined,
           latest_at: latestAt,
           project_id: resolvedProjectId,
           project_slug: resolvedProjectSlug,

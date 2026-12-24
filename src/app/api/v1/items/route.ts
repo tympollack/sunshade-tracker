@@ -36,7 +36,7 @@ import {
   executeNonBlockingCompletionSideEffects,
   hasVerifiedDbArtifactProvenance,
 } from '@/lib/service-refusal-server';
-import { fetchAllRows } from '@/lib/services/postgrest-pagination';
+import { fetchAllRows, fetchDeltaRows } from '@/lib/services/postgrest-pagination';
 
 /**
  * Applies a deterministic `(order_index ASC, id ASC)` sort order for stable
@@ -48,22 +48,6 @@ function applyDeterministicItemOrder(queryBuilder: any): any {
     return queryBuilder;
   }
   const ordered = queryBuilder.order('order_index', { ascending: true });
-  if (ordered && typeof ordered.order === 'function') {
-    return ordered.order('id', { ascending: true });
-  }
-  return ordered;
-}
-
-/**
- * Applies a deterministic `(updated_at ASC, id ASC)` sort order for delta sync
- * queries so Postgres can scan `(tenant_id, updated_at, id)` and
- * `(project_id, updated_at, id)` indexes directly.
- */
-function applyDeterministicDeltaOrder(queryBuilder: any): any {
-  if (!queryBuilder || typeof queryBuilder.order !== 'function') {
-    return queryBuilder;
-  }
-  const ordered = queryBuilder.order('updated_at', { ascending: true });
   if (ordered && typeof ordered.order === 'function') {
     return ordered.order('id', { ascending: true });
   }
@@ -696,19 +680,26 @@ export async function GET(req: NextRequest) {
     };
 
     if (updatedSince) {
-      let deltaQuery: any = supabaseAdmin
-        .from('work_items')
-        .select(cardProjection)
-        .eq('tenant_id', authCtx.tenant.id);
+      const updatedSinceMs = new Date(updatedSince).getTime();
+      const upperWatermark =
+        itemRawUpdatedAt && itemMs >= updatedSinceMs ? itemRawUpdatedAt : null;
 
-      if (typeof deltaQuery.gt === 'function') {
-        deltaQuery = deltaQuery.gt('updated_at', updatedSince);
-      }
       // Do NOT filter deltaQuery by status or item_type in SQL: items transitioning
       // out of a filtered status/type must be returned so the client evicts them.
-      deltaQuery = applyDeterministicDeltaOrder(deltaQuery);
-
-      const { data: rawDeltaRows, error: deltaErr } = await fetchAllRows<WorkItem>(deltaQuery);
+      // Page with keyset `(updated_at ASC, id ASC)` and a fixed upper watermark so
+      // concurrent edits never cause offset pagination to skip unread rows.
+      const {
+        data: rawDeltaRows,
+        error: deltaErr,
+        completedCursor,
+      } = await fetchDeltaRows<WorkItem>(
+        () =>
+          supabaseAdmin
+            .from('work_items')
+            .select(cardProjection)
+            .eq('tenant_id', authCtx.tenant.id),
+        { updatedSince, upperWatermark }
+      );
       if (deltaErr) {
         return NextResponse.json({ error: deltaErr.message }, { status: 500 });
       }
@@ -722,7 +713,7 @@ export async function GET(req: NextRequest) {
       });
 
       const maxCursor = pickMaxRawTimestamp([
-        itemRawUpdatedAt,
+        completedCursor,
         ...allRows.map((r) => r.updated_at),
       ]);
       const deltaCursor = maxCursor.raw || updatedSince || latestPortfolioItemAt;
@@ -1020,20 +1011,27 @@ export async function GET(req: NextRequest) {
 
   // Incremental Delta Logic
   if (updatedSince) {
-    let deltaQuery: any = supabaseAdmin
-      .from('work_items')
-      .select(cardProjection)
-      .eq('tenant_id', authCtx.tenant.id)
-      .eq('project_id', project.id);
+    const updatedSinceMs = new Date(updatedSince).getTime();
+    const upperWatermark =
+      itemRawUpdatedAt && itemUpdatedAt >= updatedSinceMs ? itemRawUpdatedAt : null;
 
-    if (typeof deltaQuery.gt === 'function') {
-      deltaQuery = deltaQuery.gt('updated_at', updatedSince);
-    }
     // Do NOT filter deltaQuery by status or item_type in SQL: items transitioning
     // out of a filtered status/type must be returned so the client evicts them.
-    deltaQuery = applyDeterministicDeltaOrder(deltaQuery);
-
-    const { data: rawDeltaRows, error: deltaErr } = await fetchAllRows<WorkItem>(deltaQuery);
+    // Page with keyset `(updated_at ASC, id ASC)` and a fixed upper watermark so
+    // concurrent edits never cause offset pagination to skip unread rows.
+    const {
+      data: rawDeltaRows,
+      error: deltaErr,
+      completedCursor,
+    } = await fetchDeltaRows<WorkItem>(
+      () =>
+        supabaseAdmin
+          .from('work_items')
+          .select(cardProjection)
+          .eq('tenant_id', authCtx.tenant.id)
+          .eq('project_id', project.id),
+      { updatedSince, upperWatermark }
+    );
     if (deltaErr) {
       return NextResponse.json({ error: deltaErr.message }, { status: 500 });
     }
@@ -1042,30 +1040,31 @@ export async function GET(req: NextRequest) {
 
     // Discover items moved out of this project since `updatedSince`.
     // Runs on every delta poll because single-item moves may not bump `projects.updated_at`.
+    // Fail loudly if the audit_logs query errors so the client never advances past a missed eviction.
     const movedOutIds: string[] = [];
-    try {
-      const auditTable = supabaseAdmin.from('audit_logs');
-      if (auditTable && typeof auditTable.select === 'function') {
-        let auditQuery: any = auditTable
-          .select('item_id, changes')
-          .eq('tenant_id', authCtx.tenant.id);
-        if (typeof auditQuery.gt === 'function') {
-          auditQuery = auditQuery.gt('created_at', updatedSince);
-        }
-        const auditRes = await auditQuery;
-        // Compatibility fallback: if audit_logs is unavailable in older envs or test mocks,
-        // proceed with tombstone/cold/filter eviction from work_items rows.
-        if (!auditRes?.error && Array.isArray(auditRes?.data)) {
-          for (const log of auditRes.data) {
-            const beforeProj = log.changes?.project_id?.before;
-            if (beforeProj === project.id && log.item_id) {
-              movedOutIds.push(log.item_id);
-            }
+    const auditTable = supabaseAdmin.from('audit_logs');
+    if (auditTable && typeof auditTable.select === 'function') {
+      let auditQuery: any = auditTable
+        .select('item_id, changed_fields')
+        .eq('tenant_id', authCtx.tenant.id);
+      if (typeof auditQuery.gt === 'function') {
+        auditQuery = auditQuery.gt('created_at', updatedSince);
+      }
+      const auditRes = await auditQuery;
+      if (auditRes?.error) {
+        return NextResponse.json(
+          { error: auditRes.error.message || 'Failed to read move audit logs' },
+          { status: 500 }
+        );
+      }
+      if (Array.isArray(auditRes?.data)) {
+        for (const log of auditRes.data) {
+          const beforeProj = log.changed_fields?.project_id?.before;
+          if (beforeProj === project.id && log.item_id) {
+            movedOutIds.push(log.item_id);
           }
         }
       }
-    } catch {
-      // Non-fatal compatibility fallback
     }
 
     const { items, deleted_ids, tombstone_ids, evicted_ids } = classifyDeltaRows(allRows, {
@@ -1077,7 +1076,7 @@ export async function GET(req: NextRequest) {
     });
 
     const maxCursor = pickMaxRawTimestamp([
-      itemRawUpdatedAt,
+      completedCursor,
       ...allRows.map((r) => r.updated_at),
     ]);
     const deltaCursor = maxCursor.raw || updatedSince || latestItemAt;

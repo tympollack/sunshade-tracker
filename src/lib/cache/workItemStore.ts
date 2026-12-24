@@ -27,6 +27,11 @@ export const PORTFOLIO_CURSOR_SCOPE = '__all__';
 
 const META_KEY_SCHEMA_VERSION = 'schema_version';
 const META_KEY_ACTIVE_TENANT = 'active_tenant';
+const META_PREFIX_PROJECT_SLUG = 'project_slug_map::';
+
+export function makeProjectSlugMetaKey(tenantSlug: string, projectSlug: string): string {
+  return `${META_PREFIX_PROJECT_SLUG}${tenantSlug}::${projectSlug}`;
+}
 
 export interface StoredWorkItemRecord {
   pk: string; // `${tenant_slug}::${id}`
@@ -50,12 +55,18 @@ export interface SyncCursorRecord {
   cold_count?: number;
   cold_backlog_count?: number;
   has_hydrated_full?: boolean;
+  /** Exact IDs belonging to this scope's snapshot so shared item bodies never clobber sibling scopes. */
+  member_ids?: string[];
   updated_at_ms: number;
 }
 
 export interface ApplyDeltaPayload {
   items: WorkItem[];
   deleted_ids: string[];
+  /** Confirmed soft-deletes (global deletion across all scopes). */
+  tombstone_ids?: string[];
+  /** Non-deleted filter/archive/project-move evictions (removed only from this scope). */
+  evicted_ids?: string[];
   latest_at?: string;
   project_id?: string;
   project_slug?: string;
@@ -299,8 +310,91 @@ export async function putWorkItems(tenantSlug: string, items: WorkItem[]): Promi
 }
 
 /**
- * Replaces all cached work items for a tenant (or a single project_id) and updates
- * the corresponding sync cursor atomically in a single transaction.
+ * Resolves a persisted tenant-scoped project slug to its project ID so warm
+ * tabs with no sessionStorage entry can find the ID-scoped snapshot immediately.
+ */
+export async function resolveProjectIdBySlug(
+  tenantSlug: string,
+  projectSlug: string
+): Promise<string | null> {
+  if (!tenantSlug || !projectSlug) return null;
+  const db = await openWorkItemStore();
+  if (!db) return null;
+
+  try {
+    const tx = db.transaction([STORE_META], 'readonly');
+    const record = await requestToPromise<MetaRecord | undefined>(
+      tx.objectStore(STORE_META).get(makeProjectSlugMetaKey(tenantSlug, projectSlug))
+    );
+    await txDone(tx);
+    return typeof record?.value === 'string' && record.value ? record.value : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Reads cached work items belonging strictly to a scope's snapshot membership
+ * (when `member_ids` is tracked on its cursor), falling back to index scan for
+ * legacy cursors created without membership tracking.
+ */
+export async function getScopeWorkItems(
+  tenantSlug: string,
+  scope: string,
+  fallbackProjectId?: string
+): Promise<WorkItem[]> {
+  if (!tenantSlug || !scope) return [];
+  const db = await openWorkItemStore();
+  if (!db) return [];
+
+  try {
+    const cursorTx = db.transaction([STORE_SYNC_CURSORS], 'readonly');
+    const cursorDone = txDone(cursorTx);
+    const cursor = await requestToPromise<SyncCursorRecord | undefined>(
+      cursorTx.objectStore(STORE_SYNC_CURSORS).get(makeCursorKey(tenantSlug, scope))
+    );
+    await cursorDone;
+
+    if (!cursor || cursor.tenant_slug !== tenantSlug || cursor.schema_version !== CACHE_SCHEMA_VERSION) {
+      return [];
+    }
+
+    const itemTx = db.transaction([STORE_WORK_ITEMS], 'readonly');
+    const itemDone = txDone(itemTx);
+    const itemStore = itemTx.objectStore(STORE_WORK_ITEMS);
+
+    if (Array.isArray(cursor.member_ids)) {
+      const results = await Promise.all(
+        cursor.member_ids.map((id) =>
+          requestToPromise<StoredWorkItemRecord | undefined>(
+            itemStore.get(makeWorkItemPk(tenantSlug, id))
+          )
+        )
+      );
+      await itemDone;
+      return results
+        .filter((r): r is StoredWorkItemRecord => Boolean(r && r.tenant_slug === tenantSlug && r.item))
+        .map((r) => r.item);
+    }
+
+    const records = await requestToPromise<StoredWorkItemRecord[]>(
+      fallbackProjectId
+        ? itemStore.index('by_tenant_project').getAll(makeTenantProjectKey(tenantSlug, fallbackProjectId))
+        : itemStore.index('by_tenant').getAll(tenantSlug)
+    );
+    await itemDone;
+    return (records || [])
+      .filter((r) => r && r.tenant_slug === tenantSlug && r.item && (!fallbackProjectId || r.project_id === fallbackProjectId))
+      .map((r) => r.item);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Replaces a scope's snapshot membership and cursor atomically while preserving
+ * shared item bodies that are still referenced by any other scope cursor (e.g.
+ * a portfolio snapshot with cold archive loaded).
  */
 export async function replaceScopeWorkItems(
   tenantSlug: string,
@@ -314,46 +408,77 @@ export async function replaceScopeWorkItems(
   if (!db) return;
 
   const nowMs = Date.now();
+  const validItems = (items || []).filter((it) => Boolean(it?.id));
+  const newMemberIds = Array.from(new Set(validItems.map((it) => it.id)));
+  const resolvedProjectId = cursor.project_id ?? projectId;
+  const existingCursorKey = makeCursorKey(tenantSlug, scope);
+
   try {
-    const tx = db.transaction([STORE_WORK_ITEMS, STORE_SYNC_CURSORS], 'readwrite');
+    // Perform cursor read + item/cursor/meta writes inside one transaction callback chain
+    // so browsers never throw TransactionInactiveError across async microtasks.
+    const tx = db.transaction([STORE_WORK_ITEMS, STORE_SYNC_CURSORS, STORE_META], 'readwrite');
+    const done = txDone(tx);
     const itemStore = tx.objectStore(STORE_WORK_ITEMS);
     const cursorStore = tx.objectStore(STORE_SYNC_CURSORS);
+    const metaStore = tx.objectStore(STORE_META);
 
-    // Delete existing rows in scope before writing the fresh snapshot
-    const keyRange = IDBKeyRange.only(
-      projectId ? makeTenantProjectKey(tenantSlug, projectId) : tenantSlug
-    );
-    const index = itemStore.index(projectId ? 'by_tenant_project' : 'by_tenant');
-    const existingKeys = await requestToPromise<IDBValidKey[]>(index.getAllKeys(keyRange));
-    for (const key of existingKeys || []) {
-      itemStore.delete(key);
-    }
+    const cursorsReq = cursorStore.index('by_tenant').getAll(IDBKeyRange.only(tenantSlug));
+    cursorsReq.onsuccess = () => {
+      const tenantCursors = (cursorsReq.result || []) as SyncCursorRecord[];
+      const existingCursor = tenantCursors.find((c) => c?.cursor_key === existingCursorKey);
+      const prevMemberIds = Array.isArray(existingCursor?.member_ids)
+        ? existingCursor.member_ids
+        : [];
 
-    for (const item of items) {
-      if (!item?.id) continue;
-      const itemProjId = item.project_id || projectId || '__none__';
-      itemStore.put({
-        pk: makeWorkItemPk(tenantSlug, item.id),
-        id: item.id,
+      for (const item of validItems) {
+        const itemProjId = item.project_id || projectId || '__none__';
+        itemStore.put({
+          pk: makeWorkItemPk(tenantSlug, item.id),
+          id: item.id,
+          tenant_slug: tenantSlug,
+          project_id: itemProjId,
+          tenant_project_key: makeTenantProjectKey(tenantSlug, itemProjId),
+          item,
+          cached_at_ms: nowMs,
+        } satisfies StoredWorkItemRecord);
+      }
+
+      cursorStore.put({
+        ...cursor,
+        cursor_key: existingCursorKey,
         tenant_slug: tenantSlug,
-        project_id: itemProjId,
-        tenant_project_key: makeTenantProjectKey(tenantSlug, itemProjId),
-        item,
-        cached_at_ms: nowMs,
-      } satisfies StoredWorkItemRecord);
-    }
+        scope,
+        project_id: resolvedProjectId,
+        member_ids: newMemberIds,
+        schema_version: CACHE_SCHEMA_VERSION,
+        updated_at_ms: nowMs,
+      } satisfies SyncCursorRecord);
 
-    cursorStore.put({
-      ...cursor,
-      cursor_key: makeCursorKey(tenantSlug, scope),
-      tenant_slug: tenantSlug,
-      scope,
-      project_id: cursor.project_id ?? projectId,
-      schema_version: CACHE_SCHEMA_VERSION,
-      updated_at_ms: nowMs,
-    } satisfies SyncCursorRecord);
+      if (resolvedProjectId && cursor.project_slug) {
+        metaStore.put({
+          key: makeProjectSlugMetaKey(tenantSlug, cursor.project_slug),
+          value: resolvedProjectId,
+        } satisfies MetaRecord);
+      }
 
-    await txDone(tx);
+      // Only prune rows previously owned by THIS scope that no other scope still references.
+      if (prevMemberIds.length > 0) {
+        const referencedIds = new Set<string>(newMemberIds);
+        for (const c of tenantCursors) {
+          if (!c || c.cursor_key === existingCursorKey) continue;
+          if (Array.isArray(c.member_ids)) {
+            for (const id of c.member_ids) referencedIds.add(id);
+          }
+        }
+        for (const oldId of prevMemberIds) {
+          if (!referencedIds.has(oldId)) {
+            itemStore.delete(makeWorkItemPk(tenantSlug, oldId));
+          }
+        }
+      }
+    };
+
+    await done;
   } catch {
     // Non-fatal
   }
@@ -419,13 +544,19 @@ export async function setSyncCursor(
   if (!db) return;
 
   try {
-    const tx = db.transaction([STORE_SYNC_CURSORS], 'readwrite');
+    const tx = db.transaction([STORE_SYNC_CURSORS, STORE_META], 'readwrite');
     tx.objectStore(STORE_SYNC_CURSORS).put({
       ...cursor,
       cursor_key: makeCursorKey(cursor.tenant_slug, cursor.scope),
       schema_version: CACHE_SCHEMA_VERSION,
       updated_at_ms: Date.now(),
     } satisfies SyncCursorRecord);
+    if (cursor.project_id && cursor.project_slug) {
+      tx.objectStore(STORE_META).put({
+        key: makeProjectSlugMetaKey(cursor.tenant_slug, cursor.project_slug),
+        value: cursor.project_id,
+      } satisfies MetaRecord);
+    }
     await txDone(tx);
   } catch {
     // Non-fatal
@@ -433,8 +564,10 @@ export async function setSyncCursor(
 }
 
 /**
- * Applies an incremental delta payload (upserts + tombstones/evictions + cursor advance)
- * inside a single atomic readwrite IndexedDB transaction.
+ * Applies an incremental delta payload atomically:
+ * - Confirmed `tombstone_ids` delete globally from `work_items` and every scope's `member_ids`.
+ * - Non-deleted `evicted_ids` remove membership ONLY from the active scope (preserving
+ *   shared item bodies still referenced by other scopes such as the portfolio or destination project).
  */
 export async function applyDeltaToStore(
   tenantSlug: string,
@@ -446,19 +579,38 @@ export async function applyDeltaToStore(
   if (!db) return;
 
   const nowMs = Date.now();
-  const deletedSet = new Set((delta.deleted_ids || []).filter(Boolean));
+  const hasExplicitBuckets =
+    delta.tombstone_ids !== undefined || delta.evicted_ids !== undefined;
+  const tombstoneSet = new Set<string>(
+    (hasExplicitBuckets ? delta.tombstone_ids || [] : delta.deleted_ids || []).filter(Boolean)
+  );
+  const evictedSet = new Set<string>(
+    [
+      ...(delta.evicted_ids || []),
+      ...(hasExplicitBuckets
+        ? (delta.deleted_ids || []).filter((id) => id && !tombstoneSet.has(id))
+        : []),
+    ].filter(Boolean)
+  );
+  const removedFromScopeSet = new Set<string>([...tombstoneSet, ...evictedSet]);
 
   try {
-    const tx = db.transaction([STORE_WORK_ITEMS, STORE_SYNC_CURSORS], 'readwrite');
+    const tx = db.transaction([STORE_WORK_ITEMS, STORE_SYNC_CURSORS, STORE_META], 'readwrite');
+    const done = txDone(tx);
     const itemStore = tx.objectStore(STORE_WORK_ITEMS);
     const cursorStore = tx.objectStore(STORE_SYNC_CURSORS);
+    const metaStore = tx.objectStore(STORE_META);
+    const activeCursorKey = makeCursorKey(tenantSlug, scope);
 
-    for (const id of deletedSet) {
+    // 1. Delete confirmed tombstones globally from work_items
+    for (const id of tombstoneSet) {
       itemStore.delete(makeWorkItemPk(tenantSlug, id));
     }
 
+    // 2. Upsert surviving delta items
+    const upsertedIds: string[] = [];
     for (const item of delta.items || []) {
-      if (!item?.id || deletedSet.has(item.id)) continue;
+      if (!item?.id || removedFromScopeSet.has(item.id)) continue;
       const projectId = item.project_id || delta.project_id || '__none__';
       itemStore.put({
         pk: makeWorkItemPk(tenantSlug, item.id),
@@ -469,36 +621,100 @@ export async function applyDeltaToStore(
         item,
         cached_at_ms: nowMs,
       } satisfies StoredWorkItemRecord);
+      upsertedIds.push(item.id);
     }
 
-    if (delta.latest_at) {
-      const existing = await requestToPromise<SyncCursorRecord | undefined>(
-        cursorStore.get(makeCursorKey(tenantSlug, scope))
-      );
-      cursorStore.put({
-        cursor_key: makeCursorKey(tenantSlug, scope),
-        tenant_slug: tenantSlug,
-        scope,
-        project_id: delta.project_id ?? existing?.project_id,
-        project_slug: delta.project_slug ?? existing?.project_slug,
-        latest_at: delta.latest_at,
-        schema_version: CACHE_SCHEMA_VERSION,
-        include_cold_archive: delta.include_cold_archive ?? existing?.include_cold_archive,
-        cold_count: delta.cold_count ?? existing?.cold_count,
-        cold_backlog_count: delta.cold_backlog_count ?? existing?.cold_backlog_count,
-        has_hydrated_full: delta.has_hydrated_full ?? existing?.has_hydrated_full,
-        updated_at_ms: nowMs,
-      } satisfies SyncCursorRecord);
-    }
+    const cursorsReq = cursorStore.index('by_tenant').getAll(IDBKeyRange.only(tenantSlug));
+    cursorsReq.onsuccess = () => {
+      const tenantCursors = (cursorsReq.result || []) as SyncCursorRecord[];
+      const existing = tenantCursors.find((c) => c?.cursor_key === activeCursorKey);
 
-    await txDone(tx);
+      // 3. Remove confirmed tombstones from ALL sibling scopes' member_ids
+      if (tombstoneSet.size > 0) {
+        for (const c of tenantCursors) {
+          if (!c || c.cursor_key === activeCursorKey || !Array.isArray(c.member_ids)) continue;
+          const filtered = c.member_ids.filter((id) => !tombstoneSet.has(id));
+          if (filtered.length !== c.member_ids.length) {
+            cursorStore.put({
+              ...c,
+              member_ids: filtered,
+              updated_at_ms: nowMs,
+            });
+          }
+        }
+      }
+
+      // 4. Update active scope cursor & membership
+      let nextActiveMemberIds: string[] | undefined = undefined;
+      if (existing || delta.latest_at) {
+        if (Array.isArray(existing?.member_ids)) {
+          const nextSet = new Set(existing.member_ids.filter((id) => !removedFromScopeSet.has(id)));
+          for (const id of upsertedIds) nextSet.add(id);
+          nextActiveMemberIds = Array.from(nextSet);
+        }
+
+        const resolvedProjectId = delta.project_id ?? existing?.project_id;
+        const resolvedProjectSlug = delta.project_slug ?? existing?.project_slug;
+
+        if (delta.latest_at) {
+          cursorStore.put({
+            cursor_key: activeCursorKey,
+            tenant_slug: tenantSlug,
+            scope,
+            project_id: resolvedProjectId,
+            project_slug: resolvedProjectSlug,
+            latest_at: delta.latest_at,
+            schema_version: CACHE_SCHEMA_VERSION,
+            include_cold_archive: delta.include_cold_archive ?? existing?.include_cold_archive,
+            cold_count: delta.cold_count ?? existing?.cold_count,
+            cold_backlog_count: delta.cold_backlog_count ?? existing?.cold_backlog_count,
+            has_hydrated_full: delta.has_hydrated_full ?? existing?.has_hydrated_full,
+            member_ids: nextActiveMemberIds,
+            updated_at_ms: nowMs,
+          } satisfies SyncCursorRecord);
+        } else if (existing && nextActiveMemberIds) {
+          cursorStore.put({
+            ...existing,
+            member_ids: nextActiveMemberIds,
+            updated_at_ms: nowMs,
+          });
+        }
+
+        if (resolvedProjectId && resolvedProjectSlug) {
+          metaStore.put({
+            key: makeProjectSlugMetaKey(tenantSlug, resolvedProjectSlug),
+            value: resolvedProjectId,
+          } satisfies MetaRecord);
+        }
+      }
+
+      // 5. Prune scope-evicted IDs from shared work_items ONLY if no sibling scope references them
+      if (evictedSet.size > 0) {
+        const stillReferenced = new Set<string>(nextActiveMemberIds || upsertedIds);
+        for (const c of tenantCursors) {
+          if (!c || c.cursor_key === activeCursorKey) continue;
+          if (Array.isArray(c.member_ids)) {
+            for (const id of c.member_ids) {
+              if (!tombstoneSet.has(id)) stillReferenced.add(id);
+            }
+          }
+        }
+        for (const id of evictedSet) {
+          if (!stillReferenced.has(id)) {
+            itemStore.delete(makeWorkItemPk(tenantSlug, id));
+          }
+        }
+      }
+    };
+
+    await done;
   } catch {
     // Non-fatal
   }
 }
 
 /**
- * Removes all cached items and sync cursors belonging to a single tenant.
+ * Removes all cached items, sync cursors, and slug aliases belonging to a single tenant.
  */
 export async function clearTenantStore(tenantSlug: string): Promise<void> {
   if (!tenantSlug) return;
@@ -506,21 +722,37 @@ export async function clearTenantStore(tenantSlug: string): Promise<void> {
   if (!db) return;
 
   try {
-    const tx = db.transaction([STORE_WORK_ITEMS, STORE_SYNC_CURSORS], 'readwrite');
-    const itemIndex = tx.objectStore(STORE_WORK_ITEMS).index('by_tenant');
-    const cursorIndex = tx.objectStore(STORE_SYNC_CURSORS).index('by_tenant');
+    const tx = db.transaction([STORE_WORK_ITEMS, STORE_SYNC_CURSORS, STORE_META], 'readwrite');
+    const done = txDone(tx);
+    const itemStore = tx.objectStore(STORE_WORK_ITEMS);
+    const cursorStore = tx.objectStore(STORE_SYNC_CURSORS);
+    const metaStore = tx.objectStore(STORE_META);
 
-    const itemKeys = await requestToPromise<IDBValidKey[]>(itemIndex.getAllKeys(IDBKeyRange.only(tenantSlug)));
-    for (const key of itemKeys || []) {
-      tx.objectStore(STORE_WORK_ITEMS).delete(key);
-    }
+    const itemKeysReq = itemStore.index('by_tenant').getAllKeys(IDBKeyRange.only(tenantSlug));
+    itemKeysReq.onsuccess = () => {
+      for (const key of (itemKeysReq.result || []) as IDBValidKey[]) {
+        itemStore.delete(key);
+      }
+    };
 
-    const cursorKeys = await requestToPromise<IDBValidKey[]>(cursorIndex.getAllKeys(IDBKeyRange.only(tenantSlug)));
-    for (const key of cursorKeys || []) {
-      tx.objectStore(STORE_SYNC_CURSORS).delete(key);
-    }
+    const cursorKeysReq = cursorStore.index('by_tenant').getAllKeys(IDBKeyRange.only(tenantSlug));
+    cursorKeysReq.onsuccess = () => {
+      for (const key of (cursorKeysReq.result || []) as IDBValidKey[]) {
+        cursorStore.delete(key);
+      }
+    };
 
-    await txDone(tx);
+    const prefix = `${META_PREFIX_PROJECT_SLUG}${tenantSlug}::`;
+    const metaKeysReq = metaStore.getAllKeys();
+    metaKeysReq.onsuccess = () => {
+      for (const key of (metaKeysReq.result || []) as IDBValidKey[]) {
+        if (typeof key === 'string' && key.startsWith(prefix)) {
+          metaStore.delete(key);
+        }
+      }
+    };
+
+    await done;
   } catch {
     // Non-fatal
   }
@@ -547,6 +779,11 @@ export async function ensureActiveTenantStore(tenantSlug: string): Promise<boole
       const writeTx = db.transaction([STORE_WORK_ITEMS, STORE_SYNC_CURSORS, STORE_META], 'readwrite');
       writeTx.objectStore(STORE_WORK_ITEMS).clear();
       writeTx.objectStore(STORE_SYNC_CURSORS).clear();
+      writeTx.objectStore(STORE_META).clear();
+      writeTx.objectStore(STORE_META).put({
+        key: META_KEY_SCHEMA_VERSION,
+        value: CACHE_SCHEMA_VERSION,
+      } satisfies MetaRecord);
       writeTx.objectStore(STORE_META).put({
         key: META_KEY_ACTIVE_TENANT,
         value: tenantSlug,
@@ -582,7 +819,7 @@ export async function wipeWorkItemStore(): Promise<void> {
     const tx = db.transaction([STORE_WORK_ITEMS, STORE_SYNC_CURSORS, STORE_META], 'readwrite');
     tx.objectStore(STORE_WORK_ITEMS).clear();
     tx.objectStore(STORE_SYNC_CURSORS).clear();
-    tx.objectStore(STORE_META).delete(META_KEY_ACTIVE_TENANT);
+    tx.objectStore(STORE_META).clear();
     tx.objectStore(STORE_META).put({
       key: META_KEY_SCHEMA_VERSION,
       value: CACHE_SCHEMA_VERSION,
