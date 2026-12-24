@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { authenticate } from '@/lib/auth-guard';
-import { getTenantEfficiencyMetrics } from '@/lib/services/valueLedgerServer';
+import { getTenantEfficiencyMetricsWithCache } from '@/lib/services/valueLedgerServer';
 import { formatEfficiencyStatementCSV } from '@/lib/services/valueLedgerService';
 
 /**
@@ -168,7 +168,11 @@ export async function GET(req: NextRequest) {
         ? 'weekly'
         : 'custom';
 
-    const payload = await getTenantEfficiencyMetrics(targetSlug, {
+    const forceRefresh = searchParams.get('force_refresh') === 'true';
+    const format = searchParams.get('format');
+    const ifNoneMatch = format === 'csv' ? null : req.headers.get('if-none-match');
+
+    const result = await getTenantEfficiencyMetricsWithCache(targetSlug, {
       startDate,
       endDate,
       period,
@@ -182,7 +186,25 @@ export async function GET(req: NextRequest) {
           : periodParam === 'week'
           ? 0.25
           : undefined,
+      forceRefresh,
+      ifNoneMatch,
     });
+
+    const baseHeaders: Record<string, string> = {
+      ETag: result.etag,
+      'Cache-Control': result.cacheControl,
+      Vary: 'Cookie, Authorization, x-tenant-slug',
+      'X-Efficiency-Cache': result.cacheSource,
+    };
+
+    if (result.notModified) {
+      return new NextResponse(null, {
+        status: 304,
+        headers: baseHeaders,
+      });
+    }
+
+    const payload = result.payload!;
 
     // Custom period label decoration (using UTC getters to avoid negative-offset day/month shifts)
     if (periodParam === 'quarter' && startDate) {
@@ -208,19 +230,19 @@ export async function GET(req: NextRequest) {
       payload.dateRange.periodLabel = `Custom Statement (${startDate.slice(0, 10)} to ${endDate.slice(0, 10)})`;
     }
 
-    const format = searchParams.get('format');
     if (format === 'csv') {
       const csv = formatEfficiencyStatementCSV(payload);
       return new NextResponse(csv, {
         status: 200,
         headers: {
+          ...baseHeaders,
           'Content-Type': 'text/csv; charset=utf-8',
           'Content-Disposition': `attachment; filename="statement-${targetSlug}-${periodParam}.csv"`,
         },
       });
     }
 
-    return NextResponse.json(payload, { status: 200 });
+    return NextResponse.json(payload, { status: 200, headers: baseHeaders });
   } catch (err: any) {
     console.error('Error generating statement:', err);
     return NextResponse.json(

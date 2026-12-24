@@ -34,6 +34,17 @@ export interface EfficiencyStatementDateRange {
   endDate: string;
 }
 
+export interface EfficiencyCacheMeta {
+  hit: boolean;
+  source: 'snapshot' | 'rollup' | 'live';
+  periodType: string;
+  periodKey: string;
+  configVersion: string;
+  sourceMaxUpdatedAt: string | null;
+  isClosed: boolean;
+  etag: string;
+}
+
 export interface EfficiencyMetricsPayload {
   tenant: {
     slug: string;
@@ -45,6 +56,7 @@ export interface EfficiencyMetricsPayload {
   itemizedYields: ItemizedYield[];
   ecosystemNote: string;
   generatedAt: string;
+  cache?: EfficiencyCacheMeta;
 }
 
 export interface ComputeMetricsOptions {
@@ -598,6 +610,74 @@ export function formatEfficiencyStatementCSV(payload: EfficiencyMetricsPayload):
   ];
 
   return rows.map((r) => r.map(escape).join(',')).join('\r\n');
+}
+
+/**
+ * Derives a stable period key for snapshot storage & client cache keys.
+ */
+export function deriveEfficiencyPeriodKey(
+  periodType: string,
+  startDate: string,
+  endDate: string
+): string {
+  const normType = (periodType || 'month').toLowerCase();
+  const startDay = (startDate || '').slice(0, 10);
+  const endDay = (endDate || '').slice(0, 10);
+  const dStart = new Date(startDate);
+
+  if ((normType === 'month' || normType === 'monthly') && !isNaN(dStart.getTime())) {
+    const y = dStart.getUTCFullYear();
+    const m = String(dStart.getUTCMonth() + 1).padStart(2, '0');
+    return `${y}-${m}`;
+  }
+  if (normType === 'quarter' && !isNaN(dStart.getTime())) {
+    const y = dStart.getUTCFullYear();
+    const q = Math.floor(dStart.getUTCMonth() / 3) + 1;
+    return `${y}-Q${q}`;
+  }
+  if (normType === 'year' && !isNaN(dStart.getTime())) {
+    return `${dStart.getUTCFullYear()}`;
+  }
+  if (normType === 'all-time') {
+    return `all-time:${startDay}..${endDay}`;
+  }
+  return `${startDay}..${endDay}`;
+}
+
+/**
+ * Returns true if the period's UTC endDate lies strictly before today's UTC midnight.
+ */
+export function isEfficiencyPeriodClosed(endDate: string, now: Date = new Date()): boolean {
+  const endMs = new Date(endDate).getTime();
+  if (isNaN(endMs)) return false;
+  const todayUtcStartMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  return endMs < todayUtcStartMs;
+}
+
+/**
+ * Period-aware Cache-Control header value for efficiency statement endpoints.
+ */
+export function buildEfficiencyCacheControl(isClosed: boolean): string {
+  if (isClosed) {
+    return 'private, max-age=3600, stale-while-revalidate=86400';
+  }
+  return 'private, max-age=60, stale-while-revalidate=300';
+}
+
+/**
+ * Checks whether an HTTP If-None-Match header matches a given ETag value.
+ * Supports weak validators (`W/"..."`), comma-separated lists, and `*`.
+ */
+export function matchesIfNoneMatch(headerValue: string | null | undefined, etag: string): boolean {
+  if (!headerValue || !etag) return false;
+  const normalize = (tag: string) => tag.trim().replace(/^W\//i, '').replace(/^"|"$/g, '');
+  const target = normalize(etag);
+  return headerValue.split(',').some((candidate) => {
+    const trimmed = candidate.trim();
+    if (!trimmed) return false;
+    if (trimmed === '*') return true;
+    return normalize(trimmed) === target;
+  });
 }
 
 /**

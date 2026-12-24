@@ -1,16 +1,19 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { authenticate } from '@/lib/auth-guard';
-import { getTenantEfficiencyMetrics } from '@/lib/services/valueLedgerServer';
+import { getTenantEfficiencyMetricsWithCache } from '@/lib/services/valueLedgerServer';
 import { formatEfficiencyStatementCSV } from '@/lib/services/valueLedgerService';
 
 /**
  * GET /api/v1/tenants/efficiency
  *
- * Query real-time operational drag rollups and efficiency metrics for the workspace.
+ * Query operational drag rollups and efficiency metrics for the workspace.
  * Supports:
  * - Query param `?format=csv` for raw CSV export
- * - Query param `?period=monthly` (default) or `?period=all-time`
+ * - Query param `?period=monthly|month|quarter|year|week|all-time|custom`
+ * - Query param `?force_refresh=true` to bypass snapshot/rollup caches
  * - Query param `?tenant_slug=...` or header `x-tenant-slug` for tenant context
+ * - Conditional `If-None-Match` -> HTTP `304 Not Modified`
+ * - Period-aware `Cache-Control` headers
  * - Dual authentication (session cookies or Bearer API keys)
  */
 export async function GET(req: NextRequest) {
@@ -33,30 +36,63 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    const periodParam = searchParams.get('period');
-    const period = periodParam === 'all-time' ? 'all-time' : 'monthly';
+    const periodParam = (searchParams.get('period') || 'monthly').toLowerCase();
+    const period =
+      periodParam === 'all-time'
+        ? 'all-time'
+        : periodParam === 'year'
+        ? 'year'
+        : periodParam === 'quarter'
+        ? 'quarter'
+        : periodParam === 'week' || periodParam === 'weekly'
+        ? 'week'
+        : periodParam === 'custom'
+        ? 'custom'
+        : 'monthly';
+
     const startDate = searchParams.get('start_date') || undefined;
     const endDate = searchParams.get('end_date') || undefined;
+    const forceRefresh = searchParams.get('force_refresh') === 'true';
+    const format = searchParams.get('format');
+    const ifNoneMatch = format === 'csv' ? null : req.headers.get('if-none-match');
 
-    const payload = await getTenantEfficiencyMetrics(targetSlug, {
+    const result = await getTenantEfficiencyMetricsWithCache(targetSlug, {
       period,
       startDate,
       endDate,
+      forceRefresh,
+      ifNoneMatch,
     });
 
-    const format = searchParams.get('format');
+    const baseHeaders: Record<string, string> = {
+      ETag: result.etag,
+      'Cache-Control': result.cacheControl,
+      Vary: 'Cookie, Authorization, x-tenant-slug',
+      'X-Efficiency-Cache': result.cacheSource,
+    };
+
+    if (result.notModified) {
+      return new NextResponse(null, {
+        status: 304,
+        headers: baseHeaders,
+      });
+    }
+
+    const payload = result.payload!;
+
     if (format === 'csv') {
       const csv = formatEfficiencyStatementCSV(payload);
       return new NextResponse(csv, {
         status: 200,
         headers: {
+          ...baseHeaders,
           'Content-Type': 'text/csv; charset=utf-8',
           'Content-Disposition': `attachment; filename="efficiency-statement-${targetSlug}.csv"`,
         },
       });
     }
 
-    return NextResponse.json(payload, { status: 200 });
+    return NextResponse.json(payload, { status: 200, headers: baseHeaders });
   } catch (err: any) {
     return NextResponse.json(
       { error: err.message || 'Failed to generate efficiency statement' },
