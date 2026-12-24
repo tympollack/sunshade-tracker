@@ -7,6 +7,7 @@ import {
 } from '@/lib/services/valueLedgerService';
 import {
   buildEfficiencyCacheKey,
+  clearTenantEfficiencyCache,
   getCachedStatement,
   getCachedStatementSync,
   isStatementRevalidationDue,
@@ -93,8 +94,18 @@ export function useEfficiencyStatement(options: UseEfficiencyStatementOptions) {
 
   const reqIdRef = useRef(0);
   const activeKeyRef = useRef<string>('');
+  const authorizedTenantRef = useRef<string | null>(null);
   const idleHandleRef = useRef<number | null>(null);
   const inFlightKeysRef = useRef<Map<string, Promise<CachedEfficiencyEntry | null>>>(new Map());
+
+  useEffect(() => {
+    if (authorizedTenantRef.current && authorizedTenantRef.current !== tenantSlug) {
+      authorizedTenantRef.current = null;
+      setData(null);
+      setFetchedAt(null);
+      setIsFromCache(false);
+    }
+  }, [tenantSlug]);
 
   const cancelIdlePrewarm = useCallback(() => {
     if (idleHandleRef.current === null) return;
@@ -143,9 +154,24 @@ export function useEfficiencyStatement(options: UseEfficiencyStatementOptions) {
         }
 
         const url = buildEfficiencyEndpointUrl(endpoint, target, opts?.forceRefresh);
-        const res = await fetchImpl(url, { headers });
+        const res = await fetchImpl(url, {
+          headers,
+          ...(opts?.forceRefresh ? { cache: 'no-store' as RequestCache } : {}),
+        });
+
+        if (res.status === 401 || res.status === 403) {
+          authorizedTenantRef.current = null;
+          await clearTenantEfficiencyCache(target.tenantSlug);
+          const errData = await res.json().catch(() => ({}));
+          const authErr = new Error(
+            errData.error || `HTTP ${res.status}: Unauthorized access to workspace`
+          ) as Error & { status?: number };
+          authErr.status = res.status;
+          throw authErr;
+        }
 
         if (res.status === 304 && opts?.cached) {
+          authorizedTenantRef.current = target.tenantSlug;
           const refreshedEntry: CachedEfficiencyEntry = {
             ...opts.cached,
             fetchedAt: Date.now(),
@@ -159,8 +185,12 @@ export function useEfficiencyStatement(options: UseEfficiencyStatementOptions) {
           throw new Error(errData.error || `HTTP ${res.status}: Failed to generate statement`);
         }
 
+        authorizedTenantRef.current = target.tenantSlug;
         const payload: EfficiencyMetricsPayload = await res.json();
         const etag = getResponseHeader(res, 'etag') || payload.cache?.etag || null;
+        const resolvedStart = target.startDate
+          ? toUtcBoundaryIso(target.startDate, 'start')
+          : payload.dateRange?.startDate || '';
         const resolvedEnd = target.endDate
           ? toUtcBoundaryIso(target.endDate, 'end')
           : payload.dateRange?.endDate || '';
@@ -175,8 +205,8 @@ export function useEfficiencyStatement(options: UseEfficiencyStatementOptions) {
           key: cacheKey,
           tenantSlug: target.tenantSlug,
           periodType: target.periodType,
-          startDate: target.startDate.slice(0, 10),
-          endDate: target.endDate.slice(0, 10),
+          startDate: resolvedStart,
+          endDate: resolvedEnd,
           configHash: target.configHash || configHash,
           payload,
           etag,
@@ -222,8 +252,8 @@ export function useEfficiencyStatement(options: UseEfficiencyStatementOptions) {
       const prevTarget: FetchStatementTarget = {
         tenantSlug: target.tenantSlug,
         periodType: target.periodType,
-        startDate: prevRange.startDate,
-        endDate: prevRange.endDate,
+        startDate: toUtcBoundaryIso(prevRange.startDate, 'start'),
+        endDate: toUtcBoundaryIso(prevRange.endDate, 'end'),
         configHash: target.configHash || configHash,
       };
       const prevKey = buildEfficiencyCacheKey(prevTarget);
@@ -266,8 +296,8 @@ export function useEfficiencyStatement(options: UseEfficiencyStatementOptions) {
       const target: FetchStatementTarget = {
         tenantSlug,
         periodType,
-        startDate: startDate ? startDate.slice(0, 10) : '',
-        endDate: endDate ? endDate.slice(0, 10) : '',
+        startDate: startDate ? toUtcBoundaryIso(startDate, 'start') : '',
+        endDate: endDate ? toUtcBoundaryIso(endDate, 'end') : '',
         configHash,
       };
       const cacheKey = buildEfficiencyCacheKey(target);
@@ -276,23 +306,29 @@ export function useEfficiencyStatement(options: UseEfficiencyStatementOptions) {
 
       setError(null);
 
+      // Security: only render cached data before network validation once this
+      // mount has verified authorization for the active tenantSlug.
+      const isTenantAuthorized = authorizedTenantRef.current === tenantSlug;
+
       // 1. Synchronous 0ms memory cache hit
       let cached: CachedEfficiencyEntry | null = opts?.forceRefresh
         ? null
         : getCachedStatementSync(cacheKey);
 
-      if (cached) {
+      if (cached && isTenantAuthorized) {
         setData(cached.payload);
         setFetchedAt(cached.fetchedAt);
         setIsFromCache(true);
         setLoading(false);
         onDataChange?.(cached.payload);
       } else if (!opts?.forceRefresh) {
-        // 2. Check IndexedDB before showing blocking spinner
+        // 2. Check IndexedDB before showing blocking spinner (for ETag + fast authorized hydration)
         setLoading(true);
-        cached = await getCachedStatement(cacheKey);
+        if (!cached) {
+          cached = await getCachedStatement(cacheKey);
+        }
         if (reqId !== reqIdRef.current) return null;
-        if (cached) {
+        if (cached && isTenantAuthorized) {
           setData(cached.payload);
           setFetchedAt(cached.fetchedAt);
           setIsFromCache(true);
@@ -303,9 +339,10 @@ export function useEfficiencyStatement(options: UseEfficiencyStatementOptions) {
         setIsRevalidating(true);
       }
 
-      // Skip network if closed historical period was recently validated
+      // Skip network if closed historical period was recently validated in an authorized session
       if (
         cached &&
+        isTenantAuthorized &&
         !opts?.forceRefresh &&
         cached.isClosed &&
         !isStatementRevalidationDue(cached)
@@ -315,8 +352,9 @@ export function useEfficiencyStatement(options: UseEfficiencyStatementOptions) {
         return cached.payload;
       }
 
-      // Always revalidate silently if open and stale, or if cached lacks an ETag
+      // Always revalidate silently if unauthorized on this mount, open & stale, or missing ETag
       const shouldRevalidate =
+        !isTenantAuthorized ||
         Boolean(opts?.forceRefresh) ||
         !cached ||
         !cached.etag ||
@@ -328,7 +366,7 @@ export function useEfficiencyStatement(options: UseEfficiencyStatementOptions) {
         return cached.payload;
       }
 
-      if (cached) {
+      if (cached && isTenantAuthorized) {
         setIsRevalidating(true);
       } else {
         setLoading(true);
@@ -353,7 +391,15 @@ export function useEfficiencyStatement(options: UseEfficiencyStatementOptions) {
         return entry.payload;
       } catch (err: any) {
         if (reqId !== reqIdRef.current) return null;
-        if (!cached) {
+        const status = (err as { status?: number })?.status;
+        if (status === 401 || status === 403) {
+          setData(null);
+          setFetchedAt(null);
+          setIsFromCache(false);
+          setError(err?.message || 'Unauthorized access to workspace');
+          return null;
+        }
+        if (!cached || !isTenantAuthorized) {
           setError(err?.message || 'Error generating statement');
         }
         return null;

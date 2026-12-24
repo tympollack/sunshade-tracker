@@ -2425,6 +2425,12 @@ export async function PATCH(req: NextRequest) {
         supabaseClient: supabaseAdmin,
         tenantId: authCtx.tenant.id,
         dates: collectAffectedEfficiencyDates({ priorItem: existingItem, nextItem: updated }),
+        auditLookupItems:
+          existingItem?.id &&
+          !existingItem?.metadata?.completed_at &&
+          !updated?.metadata?.completed_at
+            ? [{ itemId: existingItem.id, settings: projectSettings || effectiveProjectSettings }]
+            : undefined,
       });
     }
 
@@ -2797,6 +2803,10 @@ export async function DELETE(req: NextRequest) {
           priorItem: existingItem,
           nextItem: softDeleted,
         }),
+        auditLookupItems:
+          id && !existingItem?.metadata?.completed_at
+            ? [{ itemId: id, settings: existingProjectSettings }]
+            : undefined,
       });
     }
 

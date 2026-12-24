@@ -5,6 +5,7 @@ import {
   collectAffectedEfficiencyDates,
   invalidateEfficiencyDates,
   refreshRecentAndDirtyRollups,
+  resolveAuditCompletionDates,
   shouldInvalidateEfficiencyCache,
 } from '@/lib/services/efficiencyCacheInvalidation';
 import { POST as refreshRollupsPost } from '@/app/api/internal/efficiency/refresh-rollups/route';
@@ -241,5 +242,53 @@ describe('Efficiency Cache Invalidation & Rollup Refresh Cron', () => {
     const json = await res.json();
     expect(json.success).toBe(true);
     expect(json.tenants_processed).toBe(1);
+  });
+
+  it('resolves historical audit-trail completion dates for custom terminal statuses on reopen or delete', async () => {
+    (supabaseAdmin.from as any).mockImplementation((table: string) => {
+      if (table === 'audit_logs') {
+        return {
+          select: () => ({
+            eq: () => ({
+              in: () => ({
+                order: async () => ({
+                  data: [
+                    {
+                      item_id: 'item-hist',
+                      changed_fields: { status: { before: 'in_dev', after: 'deployed_live' } },
+                      created_at: '2026-10-14T16:30:00.000Z',
+                    },
+                    {
+                      item_id: 'item-hist',
+                      changed_fields: { status: { before: 'deployed_live', after: 'in_dev' } },
+                      created_at: '2026-12-20T09:00:00.000Z',
+                    },
+                  ],
+                  error: null,
+                }),
+              }),
+            }),
+          }),
+        };
+      }
+      throw new Error(`Unexpected table ${table}`);
+    });
+
+    const auditDates = await resolveAuditCompletionDates({
+      supabaseClient: supabaseAdmin,
+      tenantId: 't-1',
+      items: [
+        {
+          itemId: 'item-hist',
+          settings: {
+            statuses: [
+              { id: 'in_dev', label: 'In Dev', lifecycle_category: 'active' },
+              { id: 'deployed_live', label: 'Deployed', lifecycle_category: 'terminal' },
+            ],
+          },
+        },
+      ],
+    });
+    expect(auditDates).toEqual(['2026-10-14']);
   });
 });

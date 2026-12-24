@@ -1,5 +1,6 @@
+import { after } from 'next/server';
 import { supabaseAdmin } from '@/lib/db';
-import { isItemCompletedInSettings } from '@/lib/sprint-utils';
+import { resolveProjectCompletionStatuses } from '@/lib/services/valueLedgerService';
 import type { ProjectSettings } from '@/types/tracker';
 
 const ARTIFACT_PROOF_KEYS = [
@@ -32,6 +33,15 @@ function stableMetaValue(val: unknown): string {
   }
 }
 
+function isStatusCompletedForProject(
+  status: unknown,
+  settings?: ProjectSettings | Record<string, any> | null
+): boolean {
+  const norm = String(status || '').toLowerCase().trim();
+  if (!norm) return false;
+  return resolveProjectCompletionStatuses(settings).has(norm);
+}
+
 /**
  * Determines whether a work item mutation can affect Efficiency Statement KPIs,
  * rollups, or cached snapshots. Deliberately returns `false` for pure board
@@ -48,42 +58,34 @@ export function shouldInvalidateEfficiencyCache(params: {
   const { priorItem, nextItem, priorSettings, nextSettings, isDelete } = params;
 
   const priorCompleted = priorItem
-    ? isItemCompletedInSettings(priorItem.status, priorSettings as ProjectSettings)
+    ? isStatusCompletedForProject(priorItem.status, priorSettings)
     : false;
   const nextCompleted = nextItem
-    ? isItemCompletedInSettings(nextItem.status, nextSettings as ProjectSettings)
+    ? isStatusCompletedForProject(nextItem.status, nextSettings)
     : false;
 
   if (isDelete) {
-    // Only deleting/restoring a completed item changes realized yield totals
     return priorCompleted || nextCompleted || !priorItem;
   }
 
-  // Created directly in a completed status
   if (!priorItem && nextItem) {
     return nextCompleted;
   }
 
   if (!priorItem && !nextItem) return false;
 
-  // Completion / reopen transition
   if (priorCompleted !== nextCompleted) return true;
-
-  // Neither side is completed — no impact on efficiency rollups
   if (!priorCompleted && !nextCompleted) return false;
 
-  // Project move between projects (may differ in ledger_mode or terminal statuses)
   if (priorItem?.project_id !== nextItem?.project_id) return true;
 
   const prevMeta = priorItem?.metadata || {};
   const nextMeta = nextItem?.metadata || {};
 
-  // story_points change
   if (stableMetaValue(prevMeta.story_points) !== stableMetaValue(nextMeta.story_points)) {
     return true;
   }
 
-  // Explicit completion / stage timestamp change
   if (
     stableMetaValue(prevMeta.completed_at) !== stableMetaValue(nextMeta.completed_at) ||
     stableMetaValue(prevMeta.stage_entered_at) !== stableMetaValue(nextMeta.stage_entered_at)
@@ -91,14 +93,12 @@ export function shouldInvalidateEfficiencyCache(params: {
     return true;
   }
 
-  // Artifact proof metadata change (affects verified vs unverified bucket)
   for (const key of ARTIFACT_PROOF_KEYS) {
     if (stableMetaValue(prevMeta[key]) !== stableMetaValue(nextMeta[key])) {
       return true;
     }
   }
 
-  // Soft-delete / restore transition
   if ((priorItem?.deleted_at ?? null) !== (nextItem?.deleted_at ?? null)) {
     return true;
   }
@@ -108,11 +108,12 @@ export function shouldInvalidateEfficiencyCache(params: {
 
 /**
  * Collects unique UTC `YYYY-MM-DD` bucket dates affected by an item mutation
- * across both prior and updated states.
+ * across both prior and updated states (synchronously from item fields).
  */
 export function collectAffectedEfficiencyDates(params: {
   priorItem?: any | null;
   nextItem?: any | null;
+  auditDates?: string[];
   now?: Date;
 }): string[] {
   const dates = new Set<string>();
@@ -130,7 +131,10 @@ export function collectAffectedEfficiencyDates(params: {
     add(item.deleted_at);
   }
 
-  // Include current UTC day when transitioning today without an explicit past completed_at
+  for (const ad of params.auditDates || []) {
+    add(ad);
+  }
+
   const nowDate = toUtcDateKey((params.now || new Date()).toISOString());
   if (nowDate) {
     const hasExplicitCompleted =
@@ -144,10 +148,79 @@ export function collectAffectedEfficiencyDates(params: {
   return Array.from(dates).sort();
 }
 
+export interface AffectedItemRef {
+  itemId: string;
+  settings?: ProjectSettings | Record<string, any> | null;
+}
+
 /**
- * Invokes `tracker.invalidate_efficiency_cache` to mark dirty rollup dates
- * and drop only overlapping period snapshots. Fails soft if the RPC is not
- * yet deployed in an environment.
+ * Looks up qualifying terminal status-transition dates from `tracker.audit_logs`
+ * for items whose historical completion timestamp may come from the audit trail
+ * rather than `metadata.completed_at`.
+ */
+export async function resolveAuditCompletionDates(params: {
+  supabaseClient?: any;
+  tenantId: string;
+  items: AffectedItemRef[];
+}): Promise<string[]> {
+  const client = params.supabaseClient || supabaseAdmin;
+  const uniqueIds = Array.from(
+    new Set((params.items || []).map((i) => i.itemId).filter(Boolean))
+  );
+  if (!params.tenantId || uniqueIds.length === 0 || typeof client?.from !== 'function') {
+    return [];
+  }
+
+  const allowedByItem = new Map<string, Set<string>>();
+  for (const entry of params.items) {
+    if (!entry.itemId) continue;
+    allowedByItem.set(entry.itemId, resolveProjectCompletionStatuses(entry.settings));
+  }
+
+  const dates = new Set<string>();
+  const CHUNK_SIZE = 200;
+
+  try {
+    for (let i = 0; i < uniqueIds.length; i += CHUNK_SIZE) {
+      const chunk = uniqueIds.slice(i, i + CHUNK_SIZE);
+      let q: any = client
+        .from('audit_logs')
+        .select('item_id, changed_fields, created_at')
+        .eq('tenant_id', params.tenantId);
+      if (typeof q?.in !== 'function') break;
+      q = q.in('item_id', chunk);
+      if (typeof q?.order === 'function') {
+        q = q.order('created_at', { ascending: false });
+      }
+      const { data: logs, error } = await q;
+      if (error || !Array.isArray(logs)) continue;
+
+      for (const log of logs) {
+        const rawAfter =
+          log?.changed_fields?.status?.after ??
+          (typeof log?.changed_fields?.status === 'string'
+            ? log.changed_fields.status
+            : undefined);
+        if (!rawAfter || !log?.item_id || !log?.created_at) continue;
+        const allowed = allowedByItem.get(log.item_id);
+        if (!allowed) continue;
+        if (allowed.has(String(rawAfter).toLowerCase().trim())) {
+          const d = toUtcDateKey(log.created_at);
+          if (d) dates.add(d);
+        }
+      }
+    }
+  } catch {
+    // Non-fatal: metadata/created dates are still invalidated
+  }
+
+  return Array.from(dates).sort();
+}
+
+/**
+ * Invokes `tracker.invalidate_efficiency_cache` to mark dirty rollup dates,
+ * clear coverage rows, and drop only overlapping period snapshots. Fails soft
+ * if the RPC is not yet deployed in an environment.
  */
 export async function invalidateEfficiencyDates(params: {
   supabaseClient?: any;
@@ -191,24 +264,58 @@ export async function invalidateEfficiencyDates(params: {
 }
 
 /**
- * Non-blocking fire-and-forget invalidation scheduled on a microtask so write
- * endpoints (including drag-and-drop and bulk updates) return immediately.
+ * Non-blocking invalidation registered with Next.js `after()` so serverless
+ * invocations stay alive until the invalidation write (including optional
+ * audit-trail completion-date lookup) finishes without adding response latency.
+ * Falls back to `queueMicrotask` outside request contexts (e.g. unit tests).
  */
 export function scheduleEfficiencyCacheInvalidation(params: {
   supabaseClient?: any;
   tenantId: string;
   dates: string[];
+  auditLookupItems?: AffectedItemRef[];
 }): void {
-  if (!params.tenantId || !params.dates?.length) return;
-  const run = () => {
-    invalidateEfficiencyDates(params).catch(() => {
+  if (!params.tenantId || (!params.dates?.length && !params.auditLookupItems?.length)) return;
+
+  const run = async () => {
+    try {
+      const mergedDates = new Set<string>(params.dates || []);
+      if (params.auditLookupItems && params.auditLookupItems.length > 0) {
+        const auditDates = await resolveAuditCompletionDates({
+          supabaseClient: params.supabaseClient,
+          tenantId: params.tenantId,
+          items: params.auditLookupItems,
+        });
+        for (const d of auditDates) mergedDates.add(d);
+      }
+      await invalidateEfficiencyDates({
+        supabaseClient: params.supabaseClient,
+        tenantId: params.tenantId,
+        dates: Array.from(mergedDates),
+      });
+    } catch {
       // Never propagate background cache invalidation errors
-    });
+    }
   };
-  if (typeof queueMicrotask === 'function') {
-    queueMicrotask(run);
-  } else {
-    Promise.resolve().then(run);
+
+  try {
+    if (typeof after === 'function') {
+      after(run);
+    } else if (typeof queueMicrotask === 'function') {
+      queueMicrotask(() => {
+        void run();
+      });
+    } else {
+      void run();
+    }
+  } catch {
+    if (typeof queueMicrotask === 'function') {
+      queueMicrotask(() => {
+        void run();
+      });
+    } else {
+      void run();
+    }
   }
 }
 
@@ -295,7 +402,6 @@ export async function refreshRecentAndDirtyRollups(params?: {
     summary.tenantsProcessed += 1;
     const datesToRefresh: string[] = [recentStartStr, recentEndStr];
 
-    // Fetch any older dirty dates for this tenant
     try {
       let dirtyQuery: any = client
         .from('efficiency_dirty_dates')
@@ -312,7 +418,6 @@ export async function refreshRecentAndDirtyRollups(params?: {
       // Continue refreshing recent window even if dirty-dates query fails
     }
 
-    // Build contiguous recent window + coalesced older dirty date ranges
     const olderDirtyDates = datesToRefresh.filter((d) => d < recentStartStr || d > recentEndStr);
     const ranges = [
       { start: recentStartStr, end: recentEndStr },

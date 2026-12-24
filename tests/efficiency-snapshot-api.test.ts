@@ -13,6 +13,7 @@ import {
   isEfficiencyPeriodClosed,
   buildEfficiencyCacheControl,
   deriveEfficiencyPeriodKey,
+  inspectFullUtcDayRange,
 } from '@/lib/services/valueLedgerService';
 import { supabaseAdmin } from '@/lib/db';
 import { authenticate } from '@/lib/auth-guard';
@@ -81,8 +82,21 @@ describe('Efficiency Snapshot API, Rollup Aggregation & ETag 304', () => {
 
   it('derives period keys, closed status, Cache-Control, and matches weak/list If-None-Match headers', () => {
     expect(deriveEfficiencyPeriodKey('month', CLOSED_START, CLOSED_END)).toBe('2026-10');
+    expect(deriveEfficiencyPeriodKey('month', '2026-10-20T00:00:00.000Z', CLOSED_END)).toBe(
+      '2026-10:2026-10-20T00:00:00.000Z..2026-10-31T23:59:59.999Z'
+    );
     expect(deriveEfficiencyPeriodKey('quarter', CLOSED_START, '2026-12-31T23:59:59.999Z')).toBe('2026-Q4');
     expect(deriveEfficiencyPeriodKey('year', '2026-01-01T00:00:00.000Z', '2026-12-31T23:59:59.999Z')).toBe('2026');
+
+    expect(inspectFullUtcDayRange(CLOSED_START, CLOSED_END)).toEqual({
+      isFullUtcDays: true,
+      startDay: '2026-10-01',
+      endDay: '2026-10-31',
+      expectedDays: 31,
+    });
+    expect(
+      inspectFullUtcDayRange('2026-10-15T08:00:00.000Z', '2026-10-15T12:00:00.000Z').isFullUtcDays
+    ).toBe(false);
 
     expect(isEfficiencyPeriodClosed(CLOSED_END, FIXED_NOW)).toBe(true);
     expect(isEfficiencyPeriodClosed(OPEN_END, FIXED_NOW)).toBe(false);
@@ -213,6 +227,8 @@ describe('Efficiency Snapshot API, Rollup Aggregation & ETag 304', () => {
         tenantId: mockTenant.id,
         periodType: 'month',
         periodKey: '2026-10',
+        startDate: CLOSED_START,
+        endDate: CLOSED_END,
         sourceMaxUpdatedAt: watermark,
         configVersion,
       })
@@ -239,6 +255,8 @@ describe('Efficiency Snapshot API, Rollup Aggregation & ETag 304', () => {
       tenantId: mockTenant.id,
       periodType: 'month',
       periodKey: '2026-12',
+      startDate: OPEN_START,
+      endDate: OPEN_END,
       sourceMaxUpdatedAt: watermark,
       configVersion,
     });
@@ -384,6 +402,7 @@ describe('Efficiency Snapshot API, Rollup Aggregation & ETag 304', () => {
 
     expect(res.status).toBe(200);
     expect(res.headers.get('X-Efficiency-Cache')).toBe('live');
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
     const json = await res.json();
     expect(json.kpis.completedItemsCount).toBe(1);
     expect(json.cache.hit).toBe(false);
@@ -456,6 +475,17 @@ describe('Efficiency Snapshot API, Rollup Aggregation & ETag 304', () => {
                     maybeSingle: async () => ({ data: null, error: null }),
                   }),
                 }),
+              }),
+            }),
+          }),
+        };
+      }
+      if (table === 'efficiency_rollup_coverage') {
+        return {
+          select: () => ({
+            eq: () => ({
+              gte: () => ({
+                lte: async () => ({ count: 365, error: null }),
               }),
             }),
           }),
@@ -554,6 +584,8 @@ describe('Efficiency Snapshot API, Rollup Aggregation & ETag 304', () => {
       tenantId: mockTenant.id,
       periodType: 'month',
       periodKey: '2026-10',
+      startDate: CLOSED_START,
+      endDate: CLOSED_END,
       sourceMaxUpdatedAt: watermark,
       configVersion,
     });
@@ -671,5 +703,210 @@ describe('Efficiency Snapshot API, Rollup Aggregation & ETag 304', () => {
     });
     expect(result.cacheSource).toBe('live');
     expect(result.payload?.kpis.completedItemsCount).toBe(1);
+  });
+
+  it('falls back to live computation when rollup coverage is incomplete or range has intra-day cutoffs', async () => {
+    (supabaseAdmin.rpc as any).mockResolvedValue({ data: '2026-12-22T12:00:00.000Z', error: null });
+    (supabaseAdmin.from as any).mockImplementation((table: string) => {
+      if (table === 'tenants') {
+        return {
+          select: () => ({
+            eq: () => ({
+              is: () => ({ maybeSingle: async () => ({ data: mockTenant, error: null }) }),
+            }),
+          }),
+        };
+      }
+      if (table === 'projects') {
+        return {
+          select: () => ({
+            eq: () => ({
+              is: () => ({ order: async () => ({ data: [mockProject], error: null }) }),
+            }),
+          }),
+        };
+      }
+      if (table === 'efficiency_dirty_dates') {
+        return {
+          select: () => ({
+            eq: () => ({
+              gte: () => ({ lte: () => ({ limit: async () => ({ data: [], error: null }) }) }),
+            }),
+          }),
+        };
+      }
+      if (table === 'efficiency_statement_snapshots') {
+        return {
+          upsert: async () => ({ error: null }),
+          select: () => ({
+            eq: () => ({
+              eq: () => ({
+                eq: () => ({
+                  eq: () => ({ maybeSingle: async () => ({ data: null, error: null }) }),
+                }),
+              }),
+            }),
+          }),
+        };
+      }
+      if (table === 'efficiency_rollup_coverage') {
+        return {
+          select: () => ({
+            eq: () => ({
+              gte: () => ({
+                lte: async () => ({ count: 7, error: null }), // only 7 of 31 days covered!
+              }),
+            }),
+          }),
+        };
+      }
+      if (table === 'efficiency_daily_rollups') {
+        throw new Error('Must not read partial daily rollups when coverage is incomplete');
+      }
+      if (table === 'work_items') {
+        return {
+          select: () => ({
+            eq: () => ({
+              is: () => ({
+                order: async () => ({
+                  data: [
+                    {
+                      id: 'dec-4',
+                      project_id: mockProject.id,
+                      status: 'complete',
+                      created_at: '2026-12-04T10:00:00.000Z',
+                      updated_at: '2026-12-04T10:00:00.000Z',
+                    },
+                    {
+                      id: 'dec-22',
+                      project_id: mockProject.id,
+                      status: 'complete',
+                      created_at: '2026-12-22T10:00:00.000Z',
+                      updated_at: '2026-12-22T10:00:00.000Z',
+                    },
+                  ],
+                  error: null,
+                }),
+              }),
+            }),
+          }),
+        };
+      }
+      return {
+        select: () => ({ eq: () => ({ in: () => ({ order: async () => ({ data: [], error: null }) }) }) }),
+      };
+    });
+
+    const partialMonthResult = await getTenantEfficiencyMetricsWithCache(mockTenant.slug, {
+      period: 'month',
+      startDate: OPEN_START,
+      endDate: OPEN_END,
+    });
+    expect(partialMonthResult.cacheSource).toBe('live');
+    expect(partialMonthResult.payload?.kpis.completedItemsCount).toBe(2);
+
+    const intraDayResult = await getTenantEfficiencyMetricsWithCache(mockTenant.slug, {
+      period: 'custom',
+      startDate: '2026-12-04T08:00:00.000Z',
+      endDate: '2026-12-04T12:00:00.000Z',
+    });
+    expect(intraDayResult.cacheSource).toBe('live');
+    expect(intraDayResult.payload?.kpis.completedItemsCount).toBe(1);
+  });
+
+  it('rejects snapshot rows whose stored start_date or end_date do not match requested bounds', async () => {
+    (supabaseAdmin.rpc as any).mockResolvedValue({ data: '2026-10-25T12:00:00.000Z', error: null });
+    (supabaseAdmin.from as any).mockImplementation((table: string) => {
+      if (table === 'tenants') {
+        return {
+          select: () => ({
+            eq: () => ({
+              is: () => ({ maybeSingle: async () => ({ data: mockTenant, error: null }) }),
+            }),
+          }),
+        };
+      }
+      if (table === 'projects') {
+        return {
+          select: () => ({
+            eq: () => ({ is: () => ({ order: async () => ({ data: [mockProject], error: null }) }) }),
+          }),
+        };
+      }
+      if (table === 'efficiency_dirty_dates') {
+        return {
+          select: () => ({
+            eq: () => ({
+              gte: () => ({ lte: () => ({ limit: async () => ({ data: [], error: null }) }) }),
+            }),
+          }),
+        };
+      }
+      if (table === 'efficiency_statement_snapshots') {
+        return {
+          upsert: async () => ({ error: null }),
+          select: () => ({
+            eq: () => ({
+              eq: () => ({
+                eq: () => ({
+                  eq: () => ({
+                    maybeSingle: async () => ({
+                      data: {
+                        start_date: CLOSED_START, // full Oct 1..31 stored
+                        end_date: CLOSED_END,
+                        source_max_updated_at: '2026-10-25T12:00:00.000Z',
+                        payload: { kpis: { completedItemsCount: 999 } },
+                        is_closed: true,
+                      },
+                      error: null,
+                    }),
+                  }),
+                }),
+              }),
+            }),
+          }),
+        };
+      }
+      if (table === 'work_items') {
+        return {
+          select: () => ({
+            eq: () => ({
+              is: () => ({
+                order: async () => ({
+                  data: [
+                    {
+                      id: 'oct-3',
+                      project_id: mockProject.id,
+                      status: 'complete',
+                      created_at: '2026-10-03T10:00:00.000Z',
+                      updated_at: '2026-10-03T10:00:00.000Z',
+                    },
+                    {
+                      id: 'oct-25',
+                      project_id: mockProject.id,
+                      status: 'complete',
+                      created_at: '2026-10-25T12:00:00.000Z',
+                      updated_at: '2026-10-25T12:00:00.000Z',
+                    },
+                  ],
+                  error: null,
+                }),
+              }),
+            }),
+          }),
+        };
+      }
+      return {
+        select: () => ({ eq: () => ({ in: () => ({ order: async () => ({ data: [], error: null }) }) }) }),
+      };
+    });
+
+    const res = await getTenantEfficiencyMetricsWithCache(mockTenant.slug, {
+      period: 'month',
+      startDate: '2026-10-20T00:00:00.000Z',
+      endDate: CLOSED_END,
+    });
+    expect(res.cacheSource).toBe('live');
+    expect(res.payload?.kpis.completedItemsCount).toBe(1);
   });
 });

@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import Link from 'next/link';
 import {
   ArrowLeft,
@@ -37,13 +37,13 @@ import {
 } from './CustomizeDashboardDrawer';
 import {
   buildEfficiencyCacheKey,
+  clearTenantEfficiencyCache,
   formatStatementCacheTimestamp,
   getCachedStatement,
   getCachedStatementSync,
   isStatementRevalidationDue,
   putCachedStatement,
 } from '@/lib/cache/efficiencyStatementStore';
-import { getMonthRange } from '@/lib/utils/dateRanges';
 
 export function EfficiencyStatementSkeleton({ tenantSlug }: { tenantSlug: string }) {
   return (
@@ -81,6 +81,7 @@ export function EfficiencyStatementView({ tenantSlug }: { tenantSlug: string }) 
   const [canSaveWorkspaceDefault, setCanSaveWorkspaceDefault] = useState(false);
   const [hasAuthenticatedUser, setHasAuthenticatedUser] = useState(false);
   const [isCustomizerOpen, setIsCustomizerOpen] = useState(false);
+  const authorizedTenantRef = useRef<string | null>(null);
 
   const dashboardConfig = useEfficiencyDashboardConfig({
     tenantSlug,
@@ -98,20 +99,30 @@ export function EfficiencyStatementView({ tenantSlug }: { tenantSlug: string }) 
   const fetchStatement = useCallback(
     async (opts?: { forceRefresh?: boolean }) => {
       const forceRefresh = Boolean(opts?.forceRefresh);
-      const currentMonth = getMonthRange();
+      const now = new Date();
+      const utcStartIso = new Date(
+        Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1, 0, 0, 0, 0)
+      ).toISOString();
+      const utcEndIso = new Date(
+        Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0, 23, 59, 59, 999)
+      ).toISOString();
       const periodKeyType = activePeriod === 'all-time' ? 'all-time' : 'month';
+      const cacheStart = activePeriod === 'all-time' ? 'all' : utcStartIso;
+      const cacheEnd = activePeriod === 'all-time' ? 'all' : utcEndIso;
       const cacheKey = buildEfficiencyCacheKey({
         tenantSlug,
         periodType: periodKeyType,
-        startDate: activePeriod === 'all-time' ? 'all' : currentMonth.startDate,
-        endDate: activePeriod === 'all-time' ? 'all' : currentMonth.endDate,
+        startDate: cacheStart,
+        endDate: cacheEnd,
       });
+
+      const isTenantAuthorized = authorizedTenantRef.current === tenantSlug;
 
       const cached = forceRefresh
         ? null
         : getCachedStatementSync(cacheKey) || (await getCachedStatement(cacheKey));
 
-      if (cached) {
+      if (cached && isTenantAuthorized) {
         setData(cached.payload);
         setFetchedAt(cached.fetchedAt);
         setIsFromCache(true);
@@ -126,6 +137,10 @@ export function EfficiencyStatementView({ tenantSlug }: { tenantSlug: string }) 
         const params = new URLSearchParams({ tenant_slug: tenantSlug });
         if (activePeriod === 'all-time') {
           params.set('period', 'all-time');
+        } else {
+          params.set('period', 'month');
+          params.set('start_date', utcStartIso);
+          params.set('end_date', utcEndIso);
         }
         if (forceRefresh) {
           params.set('force_refresh', 'true');
@@ -138,6 +153,7 @@ export function EfficiencyStatementView({ tenantSlug }: { tenantSlug: string }) 
 
         const shouldSkipEffFetch =
           Boolean(cached) &&
+          isTenantAuthorized &&
           !forceRefresh &&
           Boolean(cached?.isClosed) &&
           !isStatementRevalidationDue(cached!);
@@ -150,6 +166,7 @@ export function EfficiencyStatementView({ tenantSlug }: { tenantSlug: string }) 
             ? Promise.resolve(null)
             : fetch(efficiencyUrl, {
                 headers: effHeaders,
+                ...(forceRefresh ? { cache: 'no-store' as RequestCache } : {}),
               }),
         ]);
 
@@ -183,9 +200,25 @@ export function EfficiencyStatementView({ tenantSlug }: { tenantSlug: string }) 
           return;
         }
 
+        if (efficiencyRes.status === 401 || efficiencyRes.status === 403) {
+          authorizedTenantRef.current = null;
+          await clearTenantEfficiencyCache(tenantSlug);
+          setData(null);
+          setFetchedAt(null);
+          setIsFromCache(false);
+          const errJson = await efficiencyRes.json().catch(() => ({}));
+          const authErr = new Error(
+            errJson.error || `HTTP ${efficiencyRes.status}: Unauthorized access to workspace`
+          ) as Error & { status?: number };
+          authErr.status = efficiencyRes.status;
+          throw authErr;
+        }
+
         if (efficiencyRes.status === 304 && cached) {
+          authorizedTenantRef.current = tenantSlug;
           const refreshed = { ...cached, fetchedAt: Date.now() };
           await putCachedStatement(refreshed);
+          setData(refreshed.payload);
           setFetchedAt(refreshed.fetchedAt);
           return;
         }
@@ -195,6 +228,7 @@ export function EfficiencyStatementView({ tenantSlug }: { tenantSlug: string }) 
           throw new Error(errJson.error || `HTTP ${efficiencyRes.status}: Failed to load statement`);
         }
 
+        authorizedTenantRef.current = tenantSlug;
         const json: EfficiencyMetricsPayload = await efficiencyRes.json();
         const etag =
           efficiencyRes.headers?.get?.('etag') ||
@@ -206,8 +240,8 @@ export function EfficiencyStatementView({ tenantSlug }: { tenantSlug: string }) 
           key: cacheKey,
           tenantSlug,
           periodType: periodKeyType,
-          startDate: activePeriod === 'all-time' ? 'all' : currentMonth.startDate,
-          endDate: activePeriod === 'all-time' ? 'all' : currentMonth.endDate,
+          startDate: cacheStart,
+          endDate: cacheEnd,
           configHash: 'default',
           payload: json,
           etag,
@@ -218,7 +252,10 @@ export function EfficiencyStatementView({ tenantSlug }: { tenantSlug: string }) 
         setFetchedAt(nowMs);
         setIsFromCache(false);
       } catch (err: any) {
-        if (!cached) {
+        const status = (err as { status?: number })?.status;
+        if (status === 401 || status === 403) {
+          setError(err.message || 'Unauthorized access to workspace');
+        } else if (!cached || !isTenantAuthorized) {
           setError(err.message || 'Error loading efficiency statement');
         }
       } finally {

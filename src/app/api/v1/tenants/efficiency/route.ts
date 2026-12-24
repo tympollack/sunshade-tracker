@@ -66,7 +66,7 @@ export async function GET(req: NextRequest) {
 
     const baseHeaders: Record<string, string> = {
       ETag: result.etag,
-      'Cache-Control': result.cacheControl,
+      'Cache-Control': forceRefresh ? 'no-store' : result.cacheControl,
       Vary: 'Cookie, Authorization, x-tenant-slug',
       'X-Efficiency-Cache': result.cacheSource,
     };

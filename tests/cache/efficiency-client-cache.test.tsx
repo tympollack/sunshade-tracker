@@ -237,8 +237,55 @@ describe('Efficiency Statement Client Cache & Instant Stepping', () => {
       );
     });
     expect(
-      fetchMock.mock.calls.some(([u]) => typeof u === 'string' && u.includes('force_refresh=true'))
+      fetchMock.mock.calls.some(
+        ([u, init]) =>
+          typeof u === 'string' &&
+          u.includes('force_refresh=true') &&
+          init?.cache === 'no-store'
+      )
     ).toBe(true);
     expect(screen.getByTestId('statement-cache-badge').textContent).toMatch(/Live · Updated/i);
+  });
+
+  it('wipes tenant cache and hides saved statements on 403 revocation', async () => {
+    const startIso = '2026-12-01T00:00:00.000Z';
+    const endIso = '2026-12-31T23:59:59.999Z';
+    const key = buildEfficiencyCacheKey({
+      tenantSlug: 'acme',
+      periodType: 'month',
+      startDate: startIso,
+      endDate: endIso,
+      configHash: 'default',
+    });
+
+    await putCachedStatement({
+      key,
+      tenantSlug: 'acme',
+      periodType: 'month',
+      startDate: startIso,
+      endDate: endIso,
+      configHash: 'default',
+      payload: makePayload('Cached Secret Statement', 55, '"etag-secret"'),
+      etag: '"etag-secret"',
+      fetchedAt: Date.now(),
+      isClosed: false,
+    });
+
+    global.fetch = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 403,
+      headers: new Headers(),
+      json: async () => ({ error: 'Forbidden: membership revoked' }),
+    }) as any;
+
+    await act(async () => {
+      render(<StatementGenerator tenantSlug="acme" />);
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('statement-error').textContent).toContain('revoked');
+    });
+    expect(screen.queryByText('Cached Secret Statement')).toBeNull();
+    expect(await getCachedStatement(key)).toBeNull();
   });
 });

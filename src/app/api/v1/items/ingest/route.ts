@@ -849,6 +849,7 @@ async function ingestIntoProject(
 
     // Non-blocking batched efficiency cache invalidation for affected ingest items
     const affectedDates = new Set<string>();
+    const auditLookupItems: Array<{ itemId: string; settings?: any }> = [];
     for (const { prior, item } of itemMutationSnapshots) {
       if (
         shouldInvalidateEfficiencyCache({
@@ -861,13 +862,17 @@ async function ingestIntoProject(
         for (const d of collectAffectedEfficiencyDates({ priorItem: prior, nextItem: item })) {
           affectedDates.add(d);
         }
+        if (item?.id && !prior?.metadata?.completed_at && !item?.metadata?.completed_at) {
+          auditLookupItems.push({ itemId: item.id, settings: project.settings });
+        }
       }
     }
-    if (affectedDates.size > 0) {
+    if (affectedDates.size > 0 || auditLookupItems.length > 0) {
       scheduleEfficiencyCacheInvalidation({
         supabaseClient: supabaseAdmin,
         tenantId: tenant.id,
         dates: Array.from(affectedDates),
+        auditLookupItems,
       });
     }
 

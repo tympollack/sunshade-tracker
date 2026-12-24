@@ -1196,10 +1196,32 @@ export async function handleBulkUpdateItems(
       }
     }
     if (invalidatedDates.size > 0) {
+      const auditLookupItems = finalItems
+        .filter((updated) => {
+          const before = getBefore(updated.id);
+          return (
+            before?.id &&
+            !before?.metadata?.completed_at &&
+            !updated?.metadata?.completed_at &&
+            shouldInvalidateEfficiencyCache({
+              priorItem: before,
+              nextItem: updated,
+              priorSettings: before?.project_id ? projectSettingsCache.get(before.project_id) : undefined,
+              nextSettings: updated.project_id ? projectSettingsCache.get(updated.project_id) : undefined,
+            })
+          );
+        })
+        .map((updated) => ({
+          itemId: updated.id,
+          settings:
+            projectSettingsCache.get(getBefore(updated.id)?.project_id || '') ||
+            projectSettingsCache.get(updated.project_id || ''),
+        }));
       scheduleEfficiencyCacheInvalidation({
         supabaseClient: supabaseAdmin,
         tenantId,
         dates: Array.from(invalidatedDates),
+        auditLookupItems,
       });
     }
 
@@ -2583,8 +2605,9 @@ export async function handleBulkDeleteItems(
     }
   }
 
-  // Prevent deleting items completed in closed sprints
+  // Prevent deleting items completed in closed sprints (keep settings in scope for invalidation)
   let deletedCandidates: any[] = [];
+  const delProjSettingsCache = new Map<string, ProjectSettings>();
   const workItemsTable = supabaseAdmin.from('work_items');
   if (typeof workItemsTable?.select === 'function') {
     let checkQuery: any = workItemsTable
@@ -2597,9 +2620,8 @@ export async function handleBulkDeleteItems(
     const { data: itemsToCheck } = (await checkQuery) || {};
     deletedCandidates = itemsToCheck || [];
     if (itemsToCheck && itemsToCheck.length > 0) {
-      const projSettingsCache = new Map<string, ProjectSettings>();
       for (const it of itemsToCheck) {
-        let ps = projSettingsCache.get(it.project_id);
+        let ps = delProjSettingsCache.get(it.project_id);
         if (!ps) {
           const projTable = supabaseAdmin.from('projects');
           if (typeof projTable?.select === 'function') {
@@ -2610,7 +2632,7 @@ export async function handleBulkDeleteItems(
             if (typeof pQ?.is === 'function') pQ = pQ.is('deleted_at', null);
             const { data: pData } = (await pQ?.maybeSingle?.()) || {};
             ps = pData?.settings || {};
-            projSettingsCache.set(it.project_id, ps!);
+            delProjSettingsCache.set(it.project_id, ps!);
           }
         }
         if (ps && isItemImmutableDueToCompletedSprint(it as any, ps)) {
@@ -2666,25 +2688,33 @@ export async function handleBulkDeleteItems(
     // Non-blocking efficiency cache invalidation for soft-deleted items
     const delMap = new Map(deletedCandidates.map((it: any) => [it.id, it]));
     const delDates = new Set<string>();
+    const delAuditItems: Array<{ itemId: string; settings?: ProjectSettings }> = [];
     for (const row of deletedRows) {
       const prior = delMap.get(row.id);
+      const ps = prior?.project_id ? delProjSettingsCache.get(prior.project_id) : undefined;
       if (
         shouldInvalidateEfficiencyCache({
           priorItem: prior,
           nextItem: { ...(prior || {}), deleted_at: row.deleted_at },
+          priorSettings: ps,
+          nextSettings: ps,
           isDelete: true,
         })
       ) {
         for (const d of collectAffectedEfficiencyDates({ priorItem: prior, nextItem: row })) {
           delDates.add(d);
         }
+        if (row.id && !prior?.metadata?.completed_at) {
+          delAuditItems.push({ itemId: row.id, settings: ps });
+        }
       }
     }
-    if (delDates.size > 0) {
+    if (delDates.size > 0 || delAuditItems.length > 0) {
       scheduleEfficiencyCacheInvalidation({
         supabaseClient: supabaseAdmin,
         tenantId,
         dates: Array.from(delDates),
+        auditLookupItems: delAuditItems,
       });
     }
   }

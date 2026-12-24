@@ -8,6 +8,7 @@ import {
   deriveEfficiencyPeriodKey,
   EfficiencyMetricsPayload,
   hasVerifiableArtifactProof,
+  inspectFullUtcDayRange,
   isEfficiencyPeriodClosed,
   matchesIfNoneMatch,
   resolveProjectCompletionStatuses,
@@ -93,6 +94,8 @@ export function buildEfficiencyEtag(params: {
   tenantId: string;
   periodType: string;
   periodKey: string;
+  startDate?: string;
+  endDate?: string;
   sourceMaxUpdatedAt: string | null;
   configVersion: string;
   hasDirtyDates?: boolean;
@@ -100,7 +103,13 @@ export function buildEfficiencyEtag(params: {
   const watermarkKey = params.sourceMaxUpdatedAt
     ? String(normalizeIsoTimestampEpoch(params.sourceMaxUpdatedAt) ?? params.sourceMaxUpdatedAt)
     : 'none';
-  const raw = `${params.tenantId}|${params.periodType}|${params.periodKey}|${watermarkKey}|${params.configVersion}|${params.hasDirtyDates ? 'dirty' : 'clean'}`;
+  const startKey = params.startDate
+    ? String(normalizeIsoTimestampEpoch(params.startDate) ?? params.startDate)
+    : '';
+  const endKey = params.endDate
+    ? String(normalizeIsoTimestampEpoch(params.endDate) ?? params.endDate)
+    : '';
+  const raw = `${params.tenantId}|${params.periodType}|${params.periodKey}|${startKey}|${endKey}|${watermarkKey}|${params.configVersion}|${params.hasDirtyDates ? 'dirty' : 'clean'}`;
   const digest = createHash('sha256').update(raw).digest('hex').slice(0, 20);
   return `"eff-${digest}"`;
 }
@@ -299,12 +308,14 @@ async function readMatchingSnapshot(
   periodType: string,
   periodKey: string,
   configVersion: string,
-  sourceMaxUpdatedAt: string | null
+  sourceMaxUpdatedAt: string | null,
+  startDate: string,
+  endDate: string
 ): Promise<EfficiencyMetricsPayload | null> {
   try {
     let q: any = service
       .from('efficiency_statement_snapshots')
-      .select('source_max_updated_at, payload, is_closed, computed_at')
+      .select('start_date, end_date, source_max_updated_at, payload, is_closed, computed_at')
       .eq('tenant_id', tenantId)
       .eq('period_type', periodType)
       .eq('period_key', periodKey)
@@ -317,9 +328,20 @@ async function readMatchingSnapshot(
 
     const storedEpoch = normalizeIsoTimestampEpoch(data.source_max_updated_at);
     const currentEpoch = normalizeIsoTimestampEpoch(sourceMaxUpdatedAt);
-
     if (storedEpoch !== currentEpoch) {
       return null;
+    }
+
+    // Defense-in-depth: verify stored bounds match requested bounds exactly when persisted
+    if (data.start_date !== undefined && data.start_date !== null) {
+      if (normalizeIsoTimestampEpoch(data.start_date) !== normalizeIsoTimestampEpoch(startDate)) {
+        return null;
+      }
+    }
+    if (data.end_date !== undefined && data.end_date !== null) {
+      if (normalizeIsoTimestampEpoch(data.end_date) !== normalizeIsoTimestampEpoch(endDate)) {
+        return null;
+      }
     }
 
     return data.payload as EfficiencyMetricsPayload;
@@ -331,7 +353,11 @@ async function readMatchingSnapshot(
 
 /**
  * Reads pre-aggregated daily rollups (paginated past PostgREST 1,000-row cap)
- * when the entire requested window is clean (no dirty rows).
+ * ONLY when:
+ * 1. The requested window aligns to exact full UTC days (`00:00:00.000Z`–`23:59:59.999Z`),
+ * 2. Every UTC day in the range (including empty days) is confirmed covered in
+ *    `efficiency_rollup_coverage`, and
+ * 3. No rollup row in the range is marked `is_dirty`.
  */
 async function readCleanDailyRollups(
   service: any,
@@ -340,8 +366,26 @@ async function readCleanDailyRollups(
   endDate: string
 ): Promise<any[] | null> {
   try {
-    const startDay = startDate.slice(0, 10);
-    const endDay = endDate.slice(0, 10);
+    const rangeInfo = inspectFullUtcDayRange(startDate, endDate);
+    if (!rangeInfo.isFullUtcDays) {
+      return null;
+    }
+    const { startDay, endDay, expectedDays } = rangeInfo;
+
+    // Require explicit full-range coverage (including empty days) before trusting rollups
+    let covQuery: any = service
+      .from('efficiency_rollup_coverage')
+      .select('bucket_date', { count: 'exact', head: true })
+      .eq('tenant_id', tenantId);
+    if (typeof covQuery?.gte !== 'function') return null;
+    covQuery = covQuery.gte('bucket_date', startDay);
+    if (typeof covQuery?.lte !== 'function') return null;
+    covQuery = covQuery.lte('bucket_date', endDay);
+    const { count: coveredDays, error: covErr } = await covQuery;
+    if (covErr || typeof coveredDays !== 'number' || coveredDays < expectedDays) {
+      return null;
+    }
+
     let q: any = service
       .from('efficiency_daily_rollups')
       .select(
@@ -360,7 +404,7 @@ async function readCleanDailyRollups(
     }
 
     const { data, error } = await fetchAllRows(q);
-    if (error || !Array.isArray(data) || data.length === 0) return null;
+    if (error || !Array.isArray(data)) return null;
 
     if (data.some((row: any) => row?.is_dirty === true)) {
       return null;
@@ -368,7 +412,7 @@ async function readCleanDailyRollups(
 
     return data;
   } catch {
-    // Compatibility fallback if rollup table is not yet deployed
+    // Compatibility fallback if rollup/coverage tables are not yet deployed
     return null;
   }
 }
@@ -528,6 +572,8 @@ export async function getTenantEfficiencyMetricsWithCache(
     tenantId: tenant.id,
     periodType,
     periodKey,
+    startDate,
+    endDate,
     sourceMaxUpdatedAt: watermarkState.sourceMaxUpdatedAt,
     configVersion,
     hasDirtyDates: watermarkState.hasDirtyDates,
@@ -562,7 +608,9 @@ export async function getTenantEfficiencyMetricsWithCache(
       periodType,
       periodKey,
       configVersion,
-      watermarkState.sourceMaxUpdatedAt
+      watermarkState.sourceMaxUpdatedAt,
+      startDate,
+      endDate
     );
 
     if (cachedPayload) {
@@ -615,7 +663,7 @@ export async function getTenantEfficiencyMetricsWithCache(
 
   if (canUseCache) {
     const rollupRows = await readCleanDailyRollups(service, tenant.id, startDate, endDate);
-    if (rollupRows && rollupRows.length > 0) {
+    if (rollupRows !== null) {
       let completedItemsCount = 0;
       let verifiedItemsCount = 0;
       let personalExcludedCount = 0;
@@ -968,6 +1016,8 @@ export async function getTenantEfficiencyMetricsWithCache(
     tenantId: tenant.id,
     periodType,
     periodKey,
+    startDate,
+    endDate,
     sourceMaxUpdatedAt: watermarkState.available
       ? watermarkState.sourceMaxUpdatedAt
       : computedMaxUpdatedAt,

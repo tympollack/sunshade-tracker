@@ -613,7 +613,49 @@ export function formatEfficiencyStatementCSV(payload: EfficiencyMetricsPayload):
 }
 
 /**
- * Derives a stable period key for snapshot storage & client cache keys.
+ * Returns true if `[startDate, endDate]` spans exact full UTC calendar days
+ * (`00:00:00.000Z` to `23:59:59.999Z`), along with the inclusive UTC day count.
+ */
+export function inspectFullUtcDayRange(
+  startDate: string,
+  endDate: string
+): { isFullUtcDays: boolean; startDay: string; endDay: string; expectedDays: number } {
+  const sDate = new Date(startDate);
+  const eDate = new Date(endDate);
+  if (isNaN(sDate.getTime()) || isNaN(eDate.getTime()) || eDate.getTime() < sDate.getTime()) {
+    return { isFullUtcDays: false, startDay: '', endDay: '', expectedDays: 0 };
+  }
+
+  const isStartMidnight =
+    sDate.getUTCHours() === 0 &&
+    sDate.getUTCMinutes() === 0 &&
+    sDate.getUTCSeconds() === 0 &&
+    sDate.getUTCMilliseconds() === 0;
+  const isEndOfDay =
+    eDate.getUTCHours() === 23 &&
+    eDate.getUTCMinutes() === 59 &&
+    eDate.getUTCSeconds() === 59 &&
+    eDate.getUTCMilliseconds() === 999;
+
+  const startDay = sDate.toISOString().slice(0, 10);
+  const endDay = eDate.toISOString().slice(0, 10);
+  const startDayMs = Date.UTC(sDate.getUTCFullYear(), sDate.getUTCMonth(), sDate.getUTCDate());
+  const endDayMs = Date.UTC(eDate.getUTCFullYear(), eDate.getUTCMonth(), eDate.getUTCDate());
+  const expectedDays = Math.floor((endDayMs - startDayMs) / (24 * 60 * 60 * 1000)) + 1;
+
+  return {
+    isFullUtcDays: isStartMidnight && isEndOfDay && expectedDays > 0,
+    startDay,
+    endDay,
+    expectedDays,
+  };
+}
+
+/**
+ * Derives a collision-free period key for snapshot storage & client cache keys.
+ * Uses bare calendar labels (`YYYY-MM`, `YYYY-Q#`, `YYYY`) ONLY when the
+ * effective bounds match the exact canonical UTC calendar period; otherwise
+ * embeds the full normalized UTC start/end ISO timestamps.
  */
 export function deriveEfficiencyPeriodKey(
   periodType: string,
@@ -621,27 +663,51 @@ export function deriveEfficiencyPeriodKey(
   endDate: string
 ): string {
   const normType = (periodType || 'month').toLowerCase();
-  const startDay = (startDate || '').slice(0, 10);
-  const endDay = (endDate || '').slice(0, 10);
   const dStart = new Date(startDate);
+  const dEnd = new Date(endDate);
+  const startIso = !isNaN(dStart.getTime()) ? dStart.toISOString() : (startDate || '').trim();
+  const endIso = !isNaN(dEnd.getTime()) ? dEnd.toISOString() : (endDate || '').trim();
 
-  if ((normType === 'month' || normType === 'monthly') && !isNaN(dStart.getTime())) {
+  if (!isNaN(dStart.getTime()) && !isNaN(dEnd.getTime())) {
     const y = dStart.getUTCFullYear();
-    const m = String(dStart.getUTCMonth() + 1).padStart(2, '0');
-    return `${y}-${m}`;
+    const m = dStart.getUTCMonth();
+
+    if (normType === 'month' || normType === 'monthly') {
+      const canonStart = Date.UTC(y, m, 1, 0, 0, 0, 0);
+      const canonEnd = Date.UTC(y, m + 1, 0, 23, 59, 59, 999);
+      const monthKey = `${y}-${String(m + 1).padStart(2, '0')}`;
+      if (dStart.getTime() === canonStart && dEnd.getTime() === canonEnd) {
+        return monthKey;
+      }
+      return `${monthKey}:${startIso}..${endIso}`;
+    }
+
+    if (normType === 'quarter') {
+      const q = Math.floor(m / 3);
+      const canonStart = Date.UTC(y, q * 3, 1, 0, 0, 0, 0);
+      const canonEnd = Date.UTC(y, q * 3 + 3, 0, 23, 59, 59, 999);
+      const qKey = `${y}-Q${q + 1}`;
+      if (dStart.getTime() === canonStart && dEnd.getTime() === canonEnd) {
+        return qKey;
+      }
+      return `${qKey}:${startIso}..${endIso}`;
+    }
+
+    if (normType === 'year') {
+      const canonStart = Date.UTC(y, 0, 1, 0, 0, 0, 0);
+      const canonEnd = Date.UTC(y, 11, 31, 23, 59, 59, 999);
+      const yKey = `${y}`;
+      if (dStart.getTime() === canonStart && dEnd.getTime() === canonEnd) {
+        return yKey;
+      }
+      return `${yKey}:${startIso}..${endIso}`;
+    }
   }
-  if (normType === 'quarter' && !isNaN(dStart.getTime())) {
-    const y = dStart.getUTCFullYear();
-    const q = Math.floor(dStart.getUTCMonth() / 3) + 1;
-    return `${y}-Q${q}`;
-  }
-  if (normType === 'year' && !isNaN(dStart.getTime())) {
-    return `${dStart.getUTCFullYear()}`;
-  }
+
   if (normType === 'all-time') {
-    return `all-time:${startDay}..${endDay}`;
+    return `all-time:${startIso}..${endIso}`;
   }
-  return `${startDay}..${endDay}`;
+  return `${startIso}..${endIso}`;
 }
 
 /**
