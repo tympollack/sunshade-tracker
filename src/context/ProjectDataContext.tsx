@@ -4,6 +4,7 @@ import React, { createContext, useContext, ReactNode, useEffect } from 'react';
 import { WorkItem, ProjectSettings } from '@/types/tracker';
 import { useProjectItems, UseProjectItemsOptions, UseProjectItemsResult, dedupeItemsById } from '@/hooks/useProjectItems';
 import { DEFAULT_PROJECT_SETTINGS, normalizeProjectSettings } from '@/hooks/useProjectSettings';
+import { wipeWorkItemStore } from '@/lib/cache/workItemStore';
 
 export type WorkItemCard = WorkItem;
 
@@ -249,7 +250,7 @@ export function setProjectCache(
 }
 
 /**
- * Clears in-memory and sessionStorage project cache.
+ * Clears in-memory, sessionStorage, and durable IndexedDB project caches.
  */
 export function clearProjectCache(): void {
   projectCacheMap.clear();
@@ -269,6 +270,10 @@ export function clearProjectCache(): void {
     } catch {
       // Ignore
     }
+  }
+
+  if (typeof window !== 'undefined') {
+    void wipeWorkItemStore();
   }
 }
 
