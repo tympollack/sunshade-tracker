@@ -1,3 +1,11 @@
+import { createNextSecurityHeaders } from '@digitalcanopy/security/next';
+import { createSunshadeCspDirectives } from '@digitalcanopy/security';
+
+const cspDirectives = createSunshadeCspDirectives({
+  environment: 'production',
+  additionalConnectSrc: ['https://*.sunshade.icu', 'wss://*.sunshade.icu'],
+});
+
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   reactStrictMode: true,
@@ -8,6 +16,15 @@ const nextConfig = {
     ignoreDuringBuilds: true,
   },
   transpilePackages: ['@digitalcanopy/ui', '@digitalcanopy/supabase'],
+  async headers() {
+    return createNextSecurityHeaders({
+      environment: 'production',
+      csp: cspDirectives,
+      // Keep Report-Only until per-request nonce middleware authorizes Next.js inline bootstrap scripts (TASK-SEC-CSP-ROLLOUT).
+      cspReportOnly: true,
+      hsts: true,
+    });
+  },
   async redirects() {
     return [
       {

@@ -35,6 +35,10 @@ export type SyncMessage =
       projectId?: string;
       sourceProjectId?: string;
       sourceProjectIds?: string[];
+    }
+  | {
+      type: 'CACHE_WIPE';
+      tenantSlug?: string;
     };
 
 let channelInstance: BroadcastChannel | null = null;

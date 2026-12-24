@@ -50,6 +50,12 @@ import { executeProjectAutomations } from '@/lib/automation-engine';
 import { recordArtifactTelemetry } from '@/lib/services/efficiencyMintBridge';
 import { hasVerifiableArtifactProof, PR_URL_REGEX } from '@/lib/services/valueLedgerService';
 import { validateProtectedPolicyMetadataEdits } from '@/lib/service-refusal';
+import {
+  collectAffectedEfficiencyDates,
+  needsAuditCompletionDateLookup,
+  scheduleEfficiencyCacheInvalidation,
+  shouldInvalidateEfficiencyCache,
+} from '@/lib/services/efficiencyCacheInvalidation';
 
 
 const MAX_INGEST_BATCHES = 25;
@@ -840,6 +846,35 @@ async function ingestIntoProject(
         if (prior) stats.updated += 1;
         else stats.created += 1;
       }
+    }
+
+    // Non-blocking batched efficiency cache invalidation for affected ingest items
+    const affectedDates = new Set<string>();
+    const auditLookupItems: Array<{ itemId: string; settings?: any }> = [];
+    for (const { prior, item } of itemMutationSnapshots) {
+      if (
+        shouldInvalidateEfficiencyCache({
+          priorItem: prior,
+          nextItem: item,
+          priorSettings: project.settings,
+          nextSettings: project.settings,
+        })
+      ) {
+        for (const d of collectAffectedEfficiencyDates({ priorItem: prior, nextItem: item })) {
+          affectedDates.add(d);
+        }
+        if (item?.id && needsAuditCompletionDateLookup(prior, item)) {
+          auditLookupItems.push({ itemId: item.id, settings: project.settings });
+        }
+      }
+    }
+    if (affectedDates.size > 0 || auditLookupItems.length > 0) {
+      scheduleEfficiencyCacheInvalidation({
+        supabaseClient: supabaseAdmin,
+        tenantId: tenant.id,
+        dates: Array.from(affectedDates),
+        auditLookupItems,
+      });
     }
 
     if (writeError) {

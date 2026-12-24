@@ -629,7 +629,10 @@ describe('TASK-TRK-DECOUPLE-COMPLETION-AND-STANDARDIZE-REFUSALS', () => {
       const json = await res.json();
       expect(json.item.status).toBe('deployed_live');
       expect(publicRpcSpy).not.toHaveBeenCalled();
-      expect((supabaseAdmin as any).rpc).not.toHaveBeenCalled();
+      const nonCacheRpcCalls = ((supabaseAdmin as any).rpc as any).mock.calls.filter(
+        (call: any[]) => call[0] !== 'invalidate_efficiency_cache'
+      );
+      expect(nonCacheRpcCalls).toEqual([]);
       expect(fetchSpy).toHaveBeenCalledWith(
         'https://bounty.sunshade.icu/api/v1/bounties/attest',
         expect.objectContaining({

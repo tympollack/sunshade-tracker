@@ -64,14 +64,25 @@ import {
   updateSprintAction,
   deleteSprintAction,
 } from '@/app/actions/sprintActions';
-import { mergeColdArchive, reconcileDelta } from '@/hooks/useProjectItems';
+import { dedupeItemsById, mergeColdArchive, reconcileDelta } from '@/hooks/useProjectItems';
 import {
   getProjectCache,
   setProjectCache,
   clearProjectCache,
+  hydratePortfolioProjectCaches,
+  isTenantSessionAuthorized,
+  markTenantSessionAuthorized,
   preloadPortfolioItems,
+  revokeTenantSessionAuthorized,
   syncOptimisticMutationToCache,
 } from '@/context/ProjectDataContext';
+import {
+  applyDeltaToStore,
+  clearTenantStore,
+  isWorkItemStoreAvailable,
+  replaceScopeWorkItems,
+} from '@/lib/cache/workItemStore';
+import { hydrateFromStore, resolveSyncScope } from '@/lib/cache/syncOrchestrator';
 import { resolveTargetSprint, UUID_REGEX } from '@/lib/sprint-resolver';
 import {
   expandMutableSprintMoveItems,
@@ -145,7 +156,9 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     initialTab: typeof searchParams?.tab === 'string' ? searchParams.tab : null,
   });
 
-  const initialCache = getProjectCache(projectSlug, tenantSlug);
+  const initialCache = isTenantSessionAuthorized(tenantSlug)
+    ? getProjectCache(projectSlug, tenantSlug)
+    : undefined;
 
   const syncFilterToUrl = useCallback((key: string, value: string | string[] | null) => {
     if (typeof window === 'undefined') return;
@@ -654,9 +667,11 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     }
   }, [tenantSlug]);
 
-  // Synchronize state immediately if projectSlug changes to a cached project
+  // Synchronize state immediately if projectSlug changes to a cached project within an authorized session
   useEffect(() => {
-    const cached = !isOverviewSlug ? getProjectCache(projectSlug, tenantSlug) : undefined;
+    const isAuthorized = isTenantSessionAuthorized(tenantSlug);
+    const cached =
+      !isOverviewSlug && isAuthorized ? getProjectCache(projectSlug, tenantSlug) : undefined;
     if (cached) {
       _setItems(cached.items);
       _setProjectSettings(cached.settings);
@@ -676,8 +691,34 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       itemsLoadedKeyRef.current = null;
       setItemsLoadedKey(null);
       setSchemaLoadedKey(null);
+
+      // Durable SWR fallback: hydrate from IndexedDB only once membership is authorized in this tab
+      if (!isOverviewSlug && isAuthorized && tenantSlug && isWorkItemStoreAvailable()) {
+        let cancelled = false;
+        const cachedKey = `${tenantSlug}:${projectSlug}`;
+        void hydrateFromStore({
+          tenantSlug,
+          projectSlug: isAllProjects ? undefined : projectSlug,
+          projectId: isAllProjects ? undefined : currentProjectId,
+          isAllProjects,
+        }).then((hydrated) => {
+          if (cancelled || itemsLoadedKeyRef.current === cachedKey) return;
+          if (!isTenantSessionAuthorized(tenantSlug)) return;
+          if (hydrated.hasCache && hydrated.cursor && hydrated.items.length > 0) {
+            _setItems(dedupeItemsById(hydrated.items));
+            itemsRef.current = dedupeItemsById(hydrated.items);
+            lastSyncedAtRef.current = hydrated.cursor.latest_at;
+            setLoading(false);
+            itemsLoadedKeyRef.current = cachedKey;
+            setItemsLoadedKey(cachedKey);
+          }
+        });
+        return () => {
+          cancelled = true;
+        };
+      }
     }
-  }, [projectSlug, tenantSlug, isOverviewSlug]);
+  }, [projectSlug, tenantSlug, isOverviewSlug, isAllProjects, currentProjectId]);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [fetchError, setFetchError] = useState<string | null>(null);
 
@@ -939,10 +980,20 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     (itemsList: WorkItem[]) => {
       let res = itemsList;
       if (sprintSelectedStatuses !== null) {
-        res = res.filter((it) => effectiveSprintStatuses.includes(it.status));
+        const normalizedStatuses = new Set(
+          effectiveSprintStatuses.map((s) => (s || '').toLowerCase().trim())
+        );
+        res = res.filter((it) =>
+          normalizedStatuses.has((it.status || '').toLowerCase().trim())
+        );
       }
       if (sprintSelectedLevels !== null) {
-        res = res.filter((it) => effectiveSprintLevels.includes(it.item_type));
+        const normalizedLevels = new Set(
+          effectiveSprintLevels.map((l) => (l || '').toLowerCase().trim())
+        );
+        res = res.filter((it) =>
+          normalizedLevels.has((it.item_type || '').toLowerCase().trim())
+        );
       }
       return [...res].sort(sprintComparator);
     },
@@ -1616,8 +1667,9 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
 
       // 3. Process Work Items
       if (itemsRes.ok) {
+        markTenantSessionAuthorized(tenantSlug);
         const iData = await itemsRes.json();
-        const nextItems = iData.items || [];
+        const nextItems = dedupeItemsById(iData.items || []);
         const preserveColdFromRace = !requestedCold && hasLoadedColdArchiveRef.current;
         if (preserveColdFromRace) {
           setItems((prev) => mergeColdArchive(prev, nextItems));
@@ -1626,10 +1678,41 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         }
         itemsLoadedKeyRef.current = activeKey;
         setItemsLoadedKey(activeKey);
-        if (iData.latest_at) {
-          lastSyncedAtRef.current = iData.latest_at;
+        const nextCursor = iData.cursor || iData.latest_at;
+        if (nextCursor) {
+          lastSyncedAtRef.current = nextCursor;
         }
-        if (projectSlug && projectSlug !== 'all' && !preserveColdFromRace) {
+        if (tenantSlug && isWorkItemStoreAvailable() && !preserveColdFromRace) {
+          const scope = resolveSyncScope({
+            projectId: isAllProjects ? undefined : targetProjectId,
+            projectSlug: isAllProjects ? undefined : projectSlug,
+            isAllProjects,
+          });
+          void replaceScopeWorkItems(
+            tenantSlug,
+            scope,
+            nextItems,
+            {
+              latest_at: nextCursor || new Date().toISOString(),
+              project_id: isAllProjects ? undefined : targetProjectId || iData.project?.id,
+              project_slug: isAllProjects ? undefined : projectSlug || iData.project?.slug,
+              include_cold_archive: requestedCold,
+              cold_count: typeof iData.cold_count === 'number' ? iData.cold_count : undefined,
+              cold_backlog_count:
+                typeof iData.cold_backlog_count === 'number' ? iData.cold_backlog_count : undefined,
+              has_hydrated_full: true,
+            },
+            isAllProjects ? undefined : targetProjectId || iData.project?.id
+          );
+        }
+        if (isAllProjects && !preserveColdFromRace) {
+          hydratePortfolioProjectCaches(
+            nextItems,
+            iData.latest_at || new Date().toISOString(),
+            tenantSlug,
+            !requestedCold
+          );
+        } else if (projectSlug && projectSlug !== 'all' && !preserveColdFromRace) {
           setProjectCache(
             projectSlug,
             {
@@ -1655,8 +1738,22 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
             setColdBacklogCount(iData.cold_backlog_count);
           }
         }
-      } else if (itemsRes.status === 401) {
-        setFetchError('Session expired. Please sign in again.');
+      } else if (itemsRes.status === 401 || itemsRes.status === 403) {
+        revokeTenantSessionAuthorized(tenantSlug);
+        clearProjectCache();
+        if (tenantSlug && isWorkItemStoreAvailable()) {
+          void clearTenantStore(tenantSlug);
+        }
+        _setItems([]);
+        itemsRef.current = [];
+        itemsLoadedKeyRef.current = null;
+        setItemsLoadedKey(null);
+        setSchemaLoadedKey(null);
+        setFetchError(
+          itemsRes.status === 401
+            ? 'Session expired. Please sign in again.'
+            : 'Unauthorized: You no longer have access to this workspace.'
+        );
       } else {
         const err = await itemsRes.json().catch(() => ({}));
         setFetchError(err.error || `Failed to load items (${itemsRes.status})`);
@@ -1705,13 +1802,39 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.items)) {
-          setItems((prev) => mergeColdArchive(prev, data.items));
+          setItems((prev) => {
+            const merged = mergeColdArchive(prev, data.items);
+            if (tenantSlug && isWorkItemStoreAvailable()) {
+              const targetId = currentProjectId || allProjectsRef.current.find((p) => p.slug === projectSlug)?.id;
+              const scope = resolveSyncScope({
+                projectId: isAllProjects ? undefined : targetId,
+                projectSlug: isAllProjects ? undefined : projectSlug,
+                isAllProjects,
+              });
+              void replaceScopeWorkItems(
+                tenantSlug,
+                scope,
+                merged,
+                {
+                  latest_at: data.cursor || data.latest_at || lastSyncedAtRef.current || new Date().toISOString(),
+                  project_id: isAllProjects ? undefined : targetId || data.project?.id,
+                  project_slug: isAllProjects ? undefined : projectSlug || data.project?.slug,
+                  include_cold_archive: true,
+                  cold_count: 0,
+                  cold_backlog_count: 0,
+                  has_hydrated_full: true,
+                },
+                isAllProjects ? undefined : targetId || data.project?.id
+              );
+            }
+            return merged;
+          });
           setColdCount(0);
           setColdBacklogCount(0);
           hasLoadedColdArchiveRef.current = true;
         }
-        if (data.latest_at) {
-          lastSyncedAtRef.current = data.latest_at;
+        if (data.cursor || data.latest_at) {
+          lastSyncedAtRef.current = data.cursor || data.latest_at;
         }
       }
     } catch (err) {
@@ -1806,9 +1929,35 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       if (res.ok) {
         const data = await res.json();
         if (data.is_delta) {
-          setItems((prev) => reconcileDelta(prev, data.items || [], data.deleted_ids || []));
-          if (data.latest_at) {
-            lastSyncedAtRef.current = data.latest_at;
+          const deltaItems = data.items || [];
+          const deletedIds = Array.from(
+            new Set([
+              ...(data.deleted_ids || []),
+              ...(data.tombstone_ids || []),
+              ...(data.evicted_ids || []),
+            ])
+          );
+          const nextCursor = data.cursor || data.latest_at;
+          if (tenantSlug && isWorkItemStoreAvailable()) {
+            const scope = resolveSyncScope({
+              projectId: isAllProjects ? undefined : targetId,
+              projectSlug: isAllProjects ? undefined : projectSlug,
+              isAllProjects,
+            });
+            void applyDeltaToStore(tenantSlug, scope, {
+              items: deltaItems,
+              deleted_ids: deletedIds,
+              tombstone_ids: Array.isArray(data.tombstone_ids) ? data.tombstone_ids : undefined,
+              evicted_ids: Array.isArray(data.evicted_ids) ? data.evicted_ids : undefined,
+              latest_at: nextCursor || syncedAt,
+              project_id: isAllProjects ? undefined : targetId || data.project?.id,
+              project_slug: isAllProjects ? undefined : projectSlug || data.project?.slug,
+              include_cold_archive: hasLoadedColdArchiveRef.current,
+            });
+          }
+          setItems((prev) => reconcileDelta(prev, deltaItems, deletedIds));
+          if (nextCursor) {
+            lastSyncedAtRef.current = nextCursor;
           }
         }
       }
@@ -1889,8 +2038,11 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   }, [fetchData]);
 
   useEffect(() => {
+    // In portfolio overview mode, fetchData() already loads all_projects=true items
+    // and hydrates per-project caches, so skip firing a duplicate concurrent preload.
+    if (isOverviewSlug) return;
     preloadPortfolioItems(tenantSlug);
-  }, [tenantSlug]);
+  }, [tenantSlug, isOverviewSlug]);
 
   const isCompleteStatus = useCallback((statusId: string) => {
     const norm = (statusId || '').toLowerCase().trim();
@@ -3811,21 +3963,27 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
 
   // Filter Options and Lookups
   const statusFilterOptions = useMemo(() => {
-    return projectSettings.statuses.map((s) => ({
-      id: s.id,
-      label: s.label,
-      color: s.color,
-      count: items.filter((it) => it.status === s.id).length,
-    }));
+    return projectSettings.statuses.map((s) => {
+      const normalizedId = (s.id || '').toLowerCase().trim();
+      return {
+        id: s.id,
+        label: s.label,
+        color: s.color,
+        count: items.filter((it) => (it.status || '').toLowerCase().trim() === normalizedId).length,
+      };
+    });
   }, [projectSettings.statuses, items]);
 
   const levelFilterOptions = useMemo(() => {
-    return projectSettings.hierarchy.map((h) => ({
-      id: h.type,
-      label: h.label,
-      color: getHierarchyLevelColor(h.type, projectSettings.hierarchy).hex,
-      count: items.filter((it) => it.item_type === h.type).length,
-    }));
+    return projectSettings.hierarchy.map((h) => {
+      const normalizedType = (h.type || '').toLowerCase().trim();
+      return {
+        id: h.type,
+        label: h.label,
+        color: getHierarchyLevelColor(h.type, projectSettings.hierarchy).hex,
+        count: items.filter((it) => (it.item_type || '').toLowerCase().trim() === normalizedType).length,
+      };
+    });
   }, [projectSettings.hierarchy, items]);
 
   const assigneeFilterOptions = useMemo(() => {

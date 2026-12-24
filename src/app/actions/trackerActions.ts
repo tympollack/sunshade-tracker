@@ -395,12 +395,21 @@ export async function reassignWorkItemProject(
     // 5. Recursively find all descendant item IDs
     const { data: tenantItems } = await service
       .from('work_items')
-      .select('id, parent_id, external_ref_id')
+      .select('id, parent_id, project_id, external_ref_id')
       .eq('tenant_id', tenantId);
 
     const { getDescendantIds } = await import('@/lib/tree');
     const descendantIds = getDescendantIds(tenantItems || [], itemId);
     const allAffectedIds = [itemId, ...descendantIds];
+    const sourceProjectById = new Map<string, string | null>();
+    for (const row of tenantItems || []) {
+      if (row?.id) {
+        sourceProjectById.set(row.id, row.project_id ?? null);
+      }
+    }
+    if (!sourceProjectById.has(itemId) && targetItem.project_id) {
+      sourceProjectById.set(itemId, targetItem.project_id);
+    }
 
     // Preflight descendant external_ref_id collisions in destination project before any DB write
     if (descendantIds.length > 0 && newProjectId !== targetItem.project_id) {
@@ -613,7 +622,7 @@ export async function reassignWorkItemProject(
       };
     }
 
-    const { recordAuditLog } = await import('@/lib/audit-log');
+    const { recordAuditLog, recordBulkAuditLogs } = await import('@/lib/audit-log');
     await recordAuditLog({
       tenant_id: tenantId,
       project_id: newProjectId,
@@ -623,6 +632,24 @@ export async function reassignWorkItemProject(
       action: 'update',
       changed_fields: changedFields,
     }).catch(() => {});
+
+    if (descendantIds.length > 0) {
+      const descEntries = descendantIds.map((descId) => ({
+        tenant_id: tenantId,
+        project_id: newProjectId,
+        item_id: descId,
+        actor_id: user.id,
+        actor_name: userName,
+        action: 'update' as const,
+        changed_fields: {
+          project_id: {
+            before: sourceProjectById.get(descId) ?? targetItem.project_id ?? null,
+            after: newProjectId,
+          },
+        },
+      }));
+      await recordBulkAuditLogs(descEntries).catch(() => {});
+    }
 
     return {
       success: true,
@@ -733,7 +760,7 @@ export async function bulkReassignProjects(
     // 5. Recursively find all descendant item IDs across all selected items
     const { data: tenantItems } = await service
       .from('work_items')
-      .select('id, parent_id')
+      .select('id, parent_id, project_id')
       .eq('tenant_id', tenantId);
 
     const { getDescendantIds } = await import('@/lib/tree');
@@ -745,6 +772,17 @@ export async function bulkReassignProjects(
 
     const allAffectedIds = Array.from(new Set([...itemIds, ...allDescendantIds]));
     const affectedIdSet = new Set(allAffectedIds);
+    const bulkSourceProjectById = new Map<string, string | null>();
+    for (const row of tenantItems || []) {
+      if (row?.id) {
+        bulkSourceProjectById.set(row.id, (row as any).project_id ?? null);
+      }
+    }
+    for (const row of targetItems || []) {
+      if (row?.id && row.project_id && !bulkSourceProjectById.get(row.id)) {
+        bulkSourceProjectById.set(row.id, row.project_id);
+      }
+    }
 
     // Validate destination project schema compatibility (DEVIN-REVIEW)
     const destSettings = destProject.settings as any;
@@ -873,7 +911,10 @@ export async function bulkReassignProjects(
       actor_name: userName,
       action: 'update' as const,
       changed_fields: {
-        project_id: { before: null, after: newProjectId },
+        project_id: {
+          before: bulkSourceProjectById.get(itemId) ?? null,
+          after: newProjectId,
+        },
       },
     }));
     await recordBulkAuditLogs(auditEntries).catch(() => {});

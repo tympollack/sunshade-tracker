@@ -13,6 +13,7 @@ import {
   AlertCircle,
   Loader2,
   Check,
+  RefreshCw,
 } from 'lucide-react';
 import {
   EfficiencyMetricsPayload,
@@ -34,6 +35,8 @@ import {
   getQuarterRange,
   getYearRange,
 } from '@/lib/utils/dateRanges';
+import { formatStatementCacheTimestamp } from '@/lib/cache/efficiencyStatementStore';
+import { useEfficiencyStatement } from '@/hooks/useEfficiencyStatement';
 import type { EfficiencyDashboardSchema } from '@/types/efficiency-dashboard';
 import { useEfficiencyDashboardConfig } from '@/hooks/useEfficiencyDashboardConfig';
 import {
@@ -106,12 +109,21 @@ export function StatementGenerator({
   const [customEndDate, setCustomEndDate] = useState(initialMonth.endDate);
   const [dateValidationError, setDateValidationError] = useState<string | null>(null);
 
-  const [data, setData] = useState<EfficiencyMetricsPayload | null>(initialData || null);
   const [calibrationData, setCalibrationData] = useState<EstimationCalibrationPayload | null>(null);
   const [simulatedRatio, setSimulatedRatio] = useState<number | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [copiedNotification, setCopiedNotification] = useState<string | null>(null);
+
+  const statementCache = useEfficiencyStatement({
+    tenantSlug,
+    endpoint: '/api/v1/statements',
+    onDataChange,
+  });
+  const data = statementCache.data ?? initialData ?? null;
+  const loading = statementCache.loading;
+  const isRevalidating = statementCache.isRevalidating;
+  const isFromCache = statementCache.isFromCache;
+  const fetchedAt = statementCache.fetchedAt;
+  const error = statementCache.error;
 
   const velocityProjects = React.useMemo(() => {
     return (
@@ -215,56 +227,33 @@ export function StatementGenerator({
     [tenantSlug]
   );
 
-  // Fetch statement data for the active timeframe and dates with request sequence guarding
+  // Fetch statement data for the active timeframe and dates using two-tier client cache
   const fetchStatement = useCallback(
-    async (tf: StatementTimeframe, startDateStr: string, endDateStr: string) => {
+    async (
+      tf: StatementTimeframe,
+      startDateStr: string,
+      endDateStr: string,
+      opts?: { forceRefresh?: boolean }
+    ) => {
       if (tf === 'custom' && startDateStr > endDateStr) {
         setDateValidationError('Start date cannot be after end date.');
         return;
       }
       setDateValidationError(null);
-      setLoading(true);
-      setError(null);
       const reqId = ++statementReqIdRef.current;
 
-      try {
-        const queryParams = new URLSearchParams({
-          period: tf,
-          start_date: toUtcBoundaryIso(startDateStr, 'start'),
-          end_date: toUtcBoundaryIso(endDateStr, 'end'),
-          tenant_slug: tenantSlug,
-        });
+      const payload = await statementCache.loadStatement(tf, startDateStr, endDateStr, {
+        forceRefresh: opts?.forceRefresh,
+      });
 
-        const res = await fetch(`/api/v1/statements?${queryParams.toString()}`, {
-          headers: { 'x-tenant-slug': tenantSlug },
-        });
+      if (reqId !== statementReqIdRef.current) return;
 
-        if (reqId !== statementReqIdRef.current) return;
-
-        if (!res.ok) {
-          const errData = await res.json().catch(() => ({}));
-          throw new Error(errData.error || `HTTP ${res.status}: Failed to generate statement`);
-        }
-
-        const payload: EfficiencyMetricsPayload = await res.json();
-        if (reqId !== statementReqIdRef.current) return;
-
-        setData(payload);
-        onDataChange?.(payload);
-
+      if (payload) {
         // Fetch telemetric estimation calibration alongside statement
         fetchCalibration(startDateStr, endDateStr);
-      } catch (err: any) {
-        if (reqId === statementReqIdRef.current) {
-          setError(err.message || 'Error generating statement');
-        }
-      } finally {
-        if (reqId === statementReqIdRef.current) {
-          setLoading(false);
-        }
       }
     },
-    [tenantSlug, onDataChange, fetchCalibration]
+    [statementCache.loadStatement, fetchCalibration]
   );
 
   // Initialize from URL search parameters once config is ready, or sync to configured default preset
@@ -514,6 +503,18 @@ export function StatementGenerator({
             <FileCode className="w-3.5 h-3.5 text-sky-400" />
             <span className="hidden sm:inline">JSON</span>
           </button>
+          <button
+            type="button"
+            onClick={() => fetchStatement(timeframe, customStartDate, customEndDate, { forceRefresh: true })}
+            disabled={loading || isRevalidating}
+            data-testid="refresh-statement-btn"
+            className="flex items-center justify-center space-x-1.5 min-h-[32px] min-w-[32px] px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 hover:text-white text-xs font-medium transition-colors cursor-pointer disabled:opacity-50"
+            title="Force refresh statement from database"
+            aria-label="Refresh statement"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isRevalidating ? 'animate-spin text-emerald-400' : 'text-emerald-400'}`} />
+            <span className="hidden sm:inline">Refresh</span>
+          </button>
           <CustomizeDashboardButton
             onClick={() => setIsCustomizerOpen(true)}
             isCustomized={dashboardConfig.isSurfaceCustomized}
@@ -575,6 +576,19 @@ export function StatementGenerator({
         <div className="p-2.5 rounded-lg bg-emerald-500/20 border border-emerald-500/30 text-emerald-300 text-xs flex items-center space-x-2 animate-in fade-in">
           <Check className="w-4 h-4 text-emerald-400" />
           <span>{copiedNotification}</span>
+        </div>
+      )}
+
+      {/* Freshness badge */}
+      {!loading && data && fetchedAt && (
+        <div className="flex items-center justify-end gap-2 text-[11px] font-mono text-slate-400 print:hidden">
+          <span
+            data-testid="statement-cache-badge"
+            className="px-2 py-0.5 rounded-full bg-slate-900 border border-slate-800/80 text-slate-400"
+          >
+            {isFromCache ? 'Cached' : 'Live'} · Updated {formatStatementCacheTimestamp(fetchedAt)}
+            {isRevalidating ? ' · Syncing…' : ''}
+          </span>
         </div>
       )}
 

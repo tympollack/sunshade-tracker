@@ -44,9 +44,11 @@ import {
   calculateSprintMacroPoints,
   getCompletedStatusSet,
   isItemCompleted,
+  isItemCompletedInSettings,
   getItemWorkMetric,
   doesItemBelongToSprintLane,
 } from '@/lib/sprint-utils';
+import { getItemProjectSettings } from '@/lib/portfolio-merge';
 
 export interface SprintViewContainerProps {
   items: WorkItem[];
@@ -857,13 +859,21 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
             ? (summary.total_tasks || 0)
             : sprintItems.length;
 
-          const completedItems = sprintItems.filter((it) =>
-            isItemCompleted(it.status, completionSet)
+          // Sprint Goal Progress reflects the entire sprint scope (rawSprintItems),
+          // not the filtered view subset, so unchecking Complete hides rows without
+          // falsely resetting Goal: Progress to 0%.
+          const completedItems = rawSprintItems.filter((it) =>
+            isAllProjects
+              ? isItemCompletedInSettings(
+                  it.status,
+                  getItemProjectSettings(it, allProjects, projectSettings, true)
+                )
+              : isItemCompleted(it.status, completionSet)
           );
           const progressPct = isUsingFrozenSummary && summary
             ? (summary.total_tasks > 0 ? Math.round((summary.completed_tasks / summary.total_tasks) * 100) : 100)
-            : sprintItems.length > 0
-            ? Math.round((completedItems.length / sprintItems.length) * 100)
+            : rawSprintItems.length > 0
+            ? Math.round((completedItems.length / rawSprintItems.length) * 100)
             : isCompletedSprint
             ? 100
             : 0;
@@ -995,10 +1005,14 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
                         ]
                       : projectSettings.statuses
                           .map((st) => {
-                            const count = sprintItems.filter(
-                              (it) => (it.status || '').toLowerCase().trim() === st.id.toLowerCase()
+                            const normalizedStatusId = st.id.toLowerCase().trim();
+                            const count = rawSprintItems.filter(
+                              (it) => (it.status || '').toLowerCase().trim() === normalizedStatusId
                             ).length;
-                            const pct = sprintItems.length > 0 ? Math.round((count / sprintItems.length) * 100) : 0;
+                            const pct =
+                              rawSprintItems.length > 0
+                                ? Math.round((count / rawSprintItems.length) * 100)
+                                : 0;
                             return { id: st.id, label: st.label, color: st.color, count, pct };
                           })
                           .filter((s) => s.count > 0);

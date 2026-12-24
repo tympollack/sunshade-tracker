@@ -12,7 +12,7 @@ import {
   isMissingSprintIdColumnError,
   isUuid,
 } from '@/lib/bulk-items';
-import { recordAuditLog, computeChangedFields } from '@/lib/audit-log';
+import { recordAuditLog, recordBulkAuditLogs, computeChangedFields } from '@/lib/audit-log';
 import { dispatchItemNotifications, resolveRecipient } from '@/lib/notifications';
 import { deriveProjectPrefix, generateNextSequentialRef } from '@/lib/ref-generator';
 import {
@@ -36,46 +36,122 @@ import {
   executeNonBlockingCompletionSideEffects,
   hasVerifiedDbArtifactProvenance,
 } from '@/lib/service-refusal-server';
+import {
+  collectAffectedEfficiencyDates,
+  needsAuditCompletionDateLookup,
+  scheduleEfficiencyCacheInvalidation,
+  shouldInvalidateEfficiencyCache,
+} from '@/lib/services/efficiencyCacheInvalidation';
+import { fetchAllRows, fetchDeltaRows } from '@/lib/services/postgrest-pagination';
 
 /**
- * Automatically pages through Supabase PostgREST queries in 1000-row chunks
- * to bypass the default 1000-row ceiling. Falls back to direct awaiting if .range()
- * is not supported (e.g. in unit test mock environments).
+ * Applies a deterministic `(order_index ASC, id ASC)` sort order for stable
+ * offset pagination across ties. Safely tolerates unit test mocks whose `.order()`
+ * returns a terminal promise instead of a chainable builder.
  */
-async function fetchAllRows<T = any>(queryBuilder: any): Promise<{ data: T[]; error: any }> {
-  if (!queryBuilder) {
-    return { data: [], error: null };
+function applyDeterministicItemOrder(queryBuilder: any): any {
+  if (!queryBuilder || typeof queryBuilder.order !== 'function') {
+    return queryBuilder;
+  }
+  const ordered = queryBuilder.order('order_index', { ascending: true });
+  if (ordered && typeof ordered.order === 'function') {
+    return ordered.order('id', { ascending: true });
+  }
+  return ordered;
+}
+
+function parseCsvFilterSet(raw: string | null): Set<string> | null {
+  if (!raw) return null;
+  const values = raw
+    .split(',')
+    .map((v) => v.trim())
+    .filter(Boolean);
+  return values.length > 0 ? new Set(values) : null;
+}
+
+/**
+ * Picks the latest valid ISO timestamp while preserving the raw string
+ * representation (avoiding JS Date.toISOString() microsecond truncation that
+ * can cause Postgres `.gt('updated_at', cursor)` loops).
+ */
+function pickMaxRawTimestamp(
+  candidates: Array<string | null | undefined>
+): { raw: string | null; ms: number } {
+  let maxRaw: string | null = null;
+  let maxMs = 0;
+  for (const raw of candidates) {
+    if (!raw || typeof raw !== 'string') continue;
+    const ms = new Date(raw).getTime();
+    if (Number.isNaN(ms)) continue;
+    if (ms > maxMs || (ms === maxMs && maxRaw === null)) {
+      maxMs = ms;
+      maxRaw = raw;
+    }
+  }
+  return { raw: maxRaw, ms: maxMs };
+}
+
+/**
+ * Classifies delta sync rows into surviving items, soft-delete tombstones, and
+ * non-deleted filter/archive/project-move evictions.
+ *
+ * `deleted_ids` always contains the deduplicated union of `tombstone_ids` and
+ * `evicted_ids` so existing clients keep evicting removed rows cleanly.
+ */
+function classifyDeltaRows(
+  allRows: WorkItem[],
+  options: {
+    includeColdArchive: boolean;
+    isCold: (item: WorkItem) => boolean;
+    statusFilterSet: Set<string> | null;
+    typeFilterSet: Set<string> | null;
+    movedOutIds?: string[];
+  }
+): {
+  items: WorkItem[];
+  deleted_ids: string[];
+  tombstone_ids: string[];
+  evicted_ids: string[];
+} {
+  const items: WorkItem[] = [];
+  const activeIds = new Set<string>();
+  const tombstoneSet = new Set<string>();
+  const evictedSet = new Set<string>();
+
+  for (const row of allRows) {
+    if (!row?.id) continue;
+    if (row.deleted_at) {
+      tombstoneSet.add(row.id);
+      continue;
+    }
+    if (options.statusFilterSet && !options.statusFilterSet.has(row.status)) {
+      evictedSet.add(row.id);
+      continue;
+    }
+    if (options.typeFilterSet && !options.typeFilterSet.has(row.item_type)) {
+      evictedSet.add(row.id);
+      continue;
+    }
+    if (!options.includeColdArchive && options.isCold(row)) {
+      evictedSet.add(row.id);
+      continue;
+    }
+    items.push(row);
+    activeIds.add(row.id);
   }
 
-  if (typeof queryBuilder.range !== 'function') {
-    const res = await queryBuilder;
-    if (res?.error) return { data: [], error: res.error };
-    return { data: (res?.data || []) as T[], error: null };
-  }
-
-  const CHUNK_SIZE = 1000;
-  let allData: T[] = [];
-  let from = 0;
-  let hasMore = true;
-
-  while (hasMore) {
-    const chunkQuery = queryBuilder.range(from, from + CHUNK_SIZE - 1);
-    const { data, error } = await chunkQuery;
-    if (error) {
-      return { data: allData, error };
-    }
-    if (!data || data.length === 0) {
-      break;
-    }
-    allData.push(...data);
-    if (data.length < CHUNK_SIZE) {
-      hasMore = false;
-    } else {
-      from += CHUNK_SIZE;
+  for (const movedId of options.movedOutIds || []) {
+    if (movedId && !activeIds.has(movedId) && !tombstoneSet.has(movedId)) {
+      evictedSet.add(movedId);
     }
   }
 
-  return { data: allData, error: null };
+  const tombstone_ids = Array.from(tombstoneSet);
+  const evicted_ids = Array.from(evictedSet);
+  const deletedSet = new Set<string>([...tombstone_ids, ...evicted_ids]);
+  const deleted_ids = Array.from(deletedSet);
+
+  return { items, deleted_ids, tombstone_ids, evicted_ids };
 }
 
 /**
@@ -346,7 +422,13 @@ export async function GET(req: NextRequest) {
   const format = searchParams.get('format') || 'flat'; // 'flat' | 'tree' | 'board'
   const statusFilter = searchParams.get('status');
   const typeFilter = searchParams.get('item_type');
-  const updatedSince = searchParams.get('updated_since');
+  const statusFilterSet = parseCsvFilterSet(statusFilter);
+  const typeFilterSet = parseCsvFilterSet(typeFilter);
+  const rawUpdatedSince = searchParams.get('updated_since');
+  const updatedSince = rawUpdatedSince && rawUpdatedSince.trim() ? rawUpdatedSince.trim() : null;
+  if (updatedSince && Number.isNaN(new Date(updatedSince).getTime())) {
+    return NextResponse.json({ error: 'Invalid "updated_since" timestamp' }, { status: 400 });
+  }
   const includeColdArchive =
     searchParams.get('include_cold_archive') === 'true' ||
     searchParams.get('include_archived') === 'true';
@@ -444,41 +526,64 @@ export async function GET(req: NextRequest) {
       touchQuery = touchQuery.limit(1);
     }
 
-    let touchData: any = null;
-    if (typeof touchQuery.maybeSingle === 'function') {
-      const res = await touchQuery.maybeSingle();
-      touchData = res?.data;
-    } else if (typeof touchQuery.single === 'function') {
-      const res = await touchQuery.single().catch(() => ({ data: null }));
-      touchData = res?.data;
-    } else if (typeof touchQuery.then === 'function') {
-      const res = await touchQuery.catch(() => ({ data: null }));
-      touchData = Array.isArray(res?.data) ? res.data[0] : res?.data;
-    }
+    const execTouchQuery = async (q: any): Promise<any> => {
+      if (typeof q.maybeSingle === 'function') {
+        const res = await q.maybeSingle();
+        // Compatibility fallback: tolerate touch query errors by falling through to the main query.
+        if (res?.error) return null;
+        return res?.data ?? null;
+      }
+      if (typeof q.single === 'function') {
+        const res = await q.single().catch(() => ({ data: null }));
+        if (res?.error) return null;
+        return res?.data ?? null;
+      }
+      if (typeof q.then === 'function') {
+        const res = await q.catch(() => ({ data: null }));
+        if (res?.error) return null;
+        return Array.isArray(res?.data) ? res.data[0] : res?.data ?? null;
+      }
+      return null;
+    };
 
-    // Check projects updated_at as well for schema/status changes
+    // Check projects updated_at as well for schema/status changes (in parallel with work_items touch query)
     let projTouchQuery: any = supabaseAdmin
       .from('projects')
       .select('updated_at')
       .eq('tenant_id', authCtx.tenant.id);
     if (typeof projTouchQuery.order === 'function') projTouchQuery = projTouchQuery.order('updated_at', { ascending: false });
     if (typeof projTouchQuery.limit === 'function') projTouchQuery = projTouchQuery.limit(1);
-    const { data: projTouchData } = typeof projTouchQuery.maybeSingle === 'function'
-      ? await projTouchQuery.maybeSingle()
-      : typeof projTouchQuery.single === 'function'
-      ? await projTouchQuery.single().catch(() => ({ data: null }))
-      : { data: null };
 
-    const projMs = projTouchData?.updated_at ? new Date(projTouchData.updated_at).getTime() : 0;
-    const itemMs = touchData?.updated_at ? new Date(touchData.updated_at).getTime() : 0;
+    const [touchData, projTouchData] = await Promise.all([
+      execTouchQuery(touchQuery),
+      execTouchQuery(projTouchQuery),
+    ]);
+
+    const projRawUpdatedAt = typeof projTouchData?.updated_at === 'string' ? projTouchData.updated_at : null;
+    const itemRawUpdatedAt = typeof touchData?.updated_at === 'string' ? touchData.updated_at : null;
+    const projMs = projRawUpdatedAt ? new Date(projRawUpdatedAt).getTime() : 0;
+    const itemMs = itemRawUpdatedAt ? new Date(itemRawUpdatedAt).getTime() : 0;
     const maxPortfolioTouchMs = Math.max(projMs, itemMs);
     const latestTouch = maxPortfolioTouchMs > 0 ? new Date(maxPortfolioTouchMs) : new Date();
-    const latestPortfolioItemAt = itemMs > 0 ? new Date(itemMs).toISOString() : new Date().toISOString();
+    const latestPortfolioItemAt = itemRawUpdatedAt || new Date().toISOString();
 
     const responseHeaders: Record<string, string> = {
       'Last-Modified': latestTouch.toUTCString(),
       'Cache-Control': 'private, no-cache',
     };
+
+    // Short-circuit HTTP 304 before querying full project settings, sprints, or work items
+    const clientTimestamp = updatedSince || ifModifiedSince;
+    if (clientTimestamp) {
+      const clientTime = new Date(clientTimestamp).getTime();
+      const compareTime = maxPortfolioTouchMs;
+      if (!isNaN(clientTime) && compareTime <= clientTime && compareTime > 0) {
+        return new Response(null, {
+          status: 304,
+          headers: responseHeaders,
+        });
+      }
+    }
 
     // Build project completion sets and authoritative sprint retention scopes.
     // Relational sprint rows (including completed and workspace-wide rows) take precedence
@@ -580,66 +685,44 @@ export async function GET(req: NextRequest) {
       return isNaN(updatedMs) || updatedMs < portfolioCadenceCutoffMs;
     };
 
-    const clientTimestamp = updatedSince || ifModifiedSince;
-    if (clientTimestamp) {
-      const clientTime = new Date(clientTimestamp).getTime();
-      const compareTime = updatedSince ? itemMs : maxPortfolioTouchMs;
-      if (!isNaN(clientTime) && compareTime <= clientTime && compareTime > 0) {
-        return new Response(null, {
-          status: 304,
-          headers: responseHeaders,
-        });
-      }
-    }
-
     if (updatedSince) {
-      let deltaQuery: any = supabaseAdmin
-        .from('work_items')
-        .select(cardProjection)
-        .eq('tenant_id', authCtx.tenant.id);
+      const updatedSinceMs = new Date(updatedSince).getTime();
+      const upperWatermark =
+        itemRawUpdatedAt && itemMs >= updatedSinceMs ? itemRawUpdatedAt : null;
 
-      if (typeof deltaQuery.gt === 'function') {
-        deltaQuery = deltaQuery.gt('updated_at', updatedSince);
-      }
-      if (statusFilter && typeof deltaQuery.eq === 'function') {
-        deltaQuery = deltaQuery.eq('status', statusFilter);
-      }
-      if (typeFilter && typeof deltaQuery.eq === 'function') {
-        deltaQuery = deltaQuery.eq('item_type', typeFilter);
-      }
-      if (typeof deltaQuery.order === 'function') {
-        deltaQuery = deltaQuery.order('order_index', { ascending: true });
-      }
-
-      const { data: rawDeltaRows, error: deltaErr } = await fetchAllRows<WorkItem>(deltaQuery);
+      // Do NOT filter deltaQuery by status or item_type in SQL: items transitioning
+      // out of a filtered status/type must be returned so the client evicts them.
+      // Page with keyset `(updated_at ASC, id ASC)` and a fixed upper watermark so
+      // concurrent edits never cause offset pagination to skip unread rows.
+      const {
+        data: rawDeltaRows,
+        error: deltaErr,
+        completedCursor,
+      } = await fetchDeltaRows<WorkItem>(
+        () =>
+          supabaseAdmin
+            .from('work_items')
+            .select(cardProjection)
+            .eq('tenant_id', authCtx.tenant.id),
+        { updatedSince, upperWatermark }
+      );
       if (deltaErr) {
         return NextResponse.json({ error: deltaErr.message }, { status: 500 });
       }
 
       const allRows = ((rawDeltaRows || []) as any[]).map(mapThinCard);
-      const deleted_ids = allRows.filter((r) => r.deleted_at).map((r) => r.id);
-      let items: WorkItem[] = [];
+      const { items, deleted_ids, tombstone_ids, evicted_ids } = classifyDeltaRows(allRows, {
+        includeColdArchive,
+        isCold: isPortfolioItemCold,
+        statusFilterSet,
+        typeFilterSet,
+      });
 
-      if (!includeColdArchive) {
-        allRows.forEach((r) => {
-          if (r.deleted_at) return;
-          if (isPortfolioItemCold(r)) {
-            deleted_ids.push(r.id);
-          } else {
-            items.push(r);
-          }
-        });
-      } else {
-        items = allRows.filter((r) => !r.deleted_at);
-      }
-
-      const latestDeltaMs = Math.max(
-        itemMs,
-        allRows.length > 0
-          ? Math.max(...allRows.map((r) => new Date(r.updated_at).getTime()).filter((t) => !isNaN(t)))
-          : 0
-      );
-      const deltaCursor = latestDeltaMs > 0 ? new Date(latestDeltaMs).toISOString() : updatedSince || latestPortfolioItemAt;
+      const maxCursor = pickMaxRawTimestamp([
+        completedCursor,
+        ...allRows.map((r) => r.updated_at),
+      ]);
+      const deltaCursor = maxCursor.raw || updatedSince || latestPortfolioItemAt;
 
       return NextResponse.json(
         {
@@ -647,7 +730,10 @@ export async function GET(req: NextRequest) {
           all_projects: true,
           items,
           deleted_ids,
+          tombstone_ids,
+          evicted_ids,
           latest_at: deltaCursor,
+          cursor: deltaCursor,
           is_delta: true,
           count: items.length,
         },
@@ -663,9 +749,9 @@ export async function GET(req: NextRequest) {
     if (typeof itemsQuery.is === 'function') {
       itemsQuery = itemsQuery.is('deleted_at', null);
     }
-    itemsQuery = itemsQuery.order('order_index', { ascending: true });
     if (statusFilter) itemsQuery = itemsQuery.eq('status', statusFilter);
     if (typeFilter) itemsQuery = itemsQuery.eq('item_type', typeFilter);
+    itemsQuery = applyDeterministicItemOrder(itemsQuery);
 
     const { data: rawItems, error: itemsErr } = await fetchAllRows<WorkItem>(itemsQuery);
     if (itemsErr) {
@@ -839,25 +925,40 @@ export async function GET(req: NextRequest) {
   let touchData: any = null;
   if (typeof touchQuery.maybeSingle === 'function') {
     const res = await touchQuery.maybeSingle();
-    touchData = res?.data;
+    // Compatibility fallback: tolerate touch query errors by falling through to the main query.
+    if (!res?.error) touchData = res?.data;
   } else if (typeof touchQuery.single === 'function') {
     const res = await touchQuery.single().catch(() => ({ data: null }));
-    touchData = res?.data;
+    if (!res?.error) touchData = res?.data;
   } else if (typeof touchQuery.then === 'function') {
     const res = await touchQuery.catch(() => ({ data: null }));
-    touchData = Array.isArray(res?.data) ? res.data[0] : res?.data;
+    if (!res?.error) touchData = Array.isArray(res?.data) ? res.data[0] : res?.data;
   }
 
   const projectUpdatedAt = project.updated_at ? new Date(project.updated_at).getTime() : 0;
-  const itemUpdatedAt = touchData?.updated_at ? new Date(touchData.updated_at).getTime() : 0;
+  const itemRawUpdatedAt = typeof touchData?.updated_at === 'string' ? touchData.updated_at : null;
+  const itemUpdatedAt = itemRawUpdatedAt ? new Date(itemRawUpdatedAt).getTime() : 0;
   const maxTouchMs = Math.max(projectUpdatedAt, itemUpdatedAt);
   const latestTouch = maxTouchMs > 0 ? new Date(maxTouchMs) : new Date();
-  const latestItemAt = itemUpdatedAt > 0 ? new Date(itemUpdatedAt).toISOString() : new Date().toISOString();
+  const latestItemAt = itemRawUpdatedAt || new Date().toISOString();
 
   const responseHeaders: Record<string, string> = {
     'Last-Modified': latestTouch.toUTCString(),
     'Cache-Control': 'private, no-cache',
   };
+
+  // Short-circuit HTTP 304 before querying sprints or full work items
+  const clientTimestamp = updatedSince || ifModifiedSince;
+  if (clientTimestamp) {
+    const clientTime = new Date(clientTimestamp).getTime();
+    const compareTime = maxTouchMs;
+    if (!isNaN(clientTime) && compareTime <= clientTime && compareTime > 0) {
+      return new Response(null, {
+        status: 304,
+        headers: responseHeaders,
+      });
+    }
+  }
 
   // Sprint lifecycle-aware cold partitioning:
   // Active and future/planned/unplanned sprint tasks (including workspace-wide sprints) are never cold.
@@ -914,102 +1015,98 @@ export async function GET(req: NextRequest) {
     return isNaN(updatedMs) || updatedMs < projectCadenceCutoffMs;
   };
 
-  const clientTimestamp = updatedSince || ifModifiedSince;
-  if (clientTimestamp) {
-    const clientTime = new Date(clientTimestamp).getTime();
-    const compareTime = maxTouchMs;
-    if (!isNaN(clientTime) && compareTime <= clientTime && compareTime > 0) {
-      return new Response(null, {
-        status: 304,
-        headers: responseHeaders,
-      });
-    }
-  }
-
   // Incremental Delta Logic
   if (updatedSince) {
-    let deltaQuery: any = supabaseAdmin
-      .from('work_items')
-      .select(cardProjection)
-      .eq('tenant_id', authCtx.tenant.id)
-      .eq('project_id', project.id);
+    const updatedSinceMs = new Date(updatedSince).getTime();
+    const upperWatermark =
+      itemRawUpdatedAt && itemUpdatedAt >= updatedSinceMs ? itemRawUpdatedAt : null;
 
-    if (typeof deltaQuery.gt === 'function') {
-      deltaQuery = deltaQuery.gt('updated_at', updatedSince);
-    }
-    if (statusFilter && typeof deltaQuery.eq === 'function') {
-      deltaQuery = deltaQuery.eq('status', statusFilter);
-    }
-    if (typeFilter && typeof deltaQuery.eq === 'function') {
-      deltaQuery = deltaQuery.eq('item_type', typeFilter);
-    }
-    if (typeof deltaQuery.order === 'function') {
-      deltaQuery = deltaQuery.order('order_index', { ascending: true });
-    }
-
-    const { data: rawDeltaRows, error: deltaErr } = await fetchAllRows<WorkItem>(deltaQuery);
+    // Do NOT filter deltaQuery by status or item_type in SQL: items transitioning
+    // out of a filtered status/type must be returned so the client evicts them.
+    // Page with keyset `(updated_at ASC, id ASC)` and a fixed upper watermark so
+    // concurrent edits never cause offset pagination to skip unread rows.
+    const {
+      data: rawDeltaRows,
+      error: deltaErr,
+      completedCursor,
+    } = await fetchDeltaRows<WorkItem>(
+      () =>
+        supabaseAdmin
+          .from('work_items')
+          .select(cardProjection)
+          .eq('tenant_id', authCtx.tenant.id)
+          .eq('project_id', project.id),
+      { updatedSince, upperWatermark }
+    );
     if (deltaErr) {
       return NextResponse.json({ error: deltaErr.message }, { status: 500 });
     }
 
     const allRows = ((rawDeltaRows || []) as any[]).map(mapThinCard);
-    const deleted_ids = allRows.filter((r) => r.deleted_at).map((r) => r.id);
 
-    // If project metadata or item assignments were updated, discover items moved out of this project
-    const updatedSinceTime = new Date(updatedSince).getTime();
-    if (!isNaN(updatedSinceTime) && projectUpdatedAt > updatedSinceTime) {
-      try {
-        const auditTable = supabaseAdmin.from('audit_logs');
-        if (auditTable && typeof auditTable.select === 'function') {
-          let auditQuery: any = auditTable
-            .select('item_id, changes')
-            .eq('tenant_id', authCtx.tenant.id);
-          if (typeof auditQuery.gt === 'function') {
-            auditQuery = auditQuery.gt('created_at', updatedSince);
-          }
-          const { data: moveLogs } = await auditQuery;
-          if (Array.isArray(moveLogs)) {
-            for (const log of moveLogs) {
-              const beforeProj = log.changes?.project_id?.before;
-              if (beforeProj === project.id && log.item_id && !deleted_ids.includes(log.item_id)) {
-                deleted_ids.push(log.item_id);
-              }
-            }
+    // Discover items moved out of this project since `updatedSince`.
+    // Runs on every delta poll because single-item moves may not bump `projects.updated_at`.
+    // Filter to moves out of this project and paginate past PostgREST's 1,000-row cap
+    // so heavy audit activity never hides a moved card behind unrelated edits.
+    const movedOutIds: string[] = [];
+    const auditTable = supabaseAdmin.from('audit_logs');
+    if (auditTable && typeof auditTable.select === 'function') {
+      let auditQuery: any = auditTable
+        .select('id, item_id, changed_fields, created_at')
+        .eq('tenant_id', authCtx.tenant.id);
+      if (typeof auditQuery.gt === 'function') {
+        auditQuery = auditQuery.gt('created_at', updatedSince);
+      }
+      if (typeof auditQuery.eq === 'function') {
+        auditQuery = auditQuery.eq('changed_fields->project_id->>before', project.id);
+      }
+      if (typeof auditQuery.order === 'function') {
+        const ordered = auditQuery.order('created_at', { ascending: true });
+        auditQuery =
+          ordered && typeof ordered.order === 'function'
+            ? ordered.order('id', { ascending: true })
+            : ordered;
+      }
+      const auditRes = await fetchAllRows(auditQuery);
+      if (auditRes?.error) {
+        return NextResponse.json(
+          { error: auditRes.error.message || 'Failed to read move audit logs' },
+          { status: 500 }
+        );
+      }
+      if (Array.isArray(auditRes?.data)) {
+        for (const log of auditRes.data) {
+          const beforeProj = log.changed_fields?.project_id?.before;
+          if (beforeProj === project.id && log.item_id) {
+            movedOutIds.push(log.item_id);
           }
         }
-      } catch {
-        // Fallback: non-fatal
       }
     }
-    let items: WorkItem[] = [];
 
-    if (!includeColdArchive) {
-      allRows.forEach((r) => {
-        if (r.deleted_at) return;
-        if (isProjectItemCold(r)) {
-          deleted_ids.push(r.id);
-        } else {
-          items.push(r);
-        }
-      });
-    } else {
-      items = allRows.filter((r) => !r.deleted_at);
-    }
+    const { items, deleted_ids, tombstone_ids, evicted_ids } = classifyDeltaRows(allRows, {
+      includeColdArchive,
+      isCold: isProjectItemCold,
+      statusFilterSet,
+      typeFilterSet,
+      movedOutIds,
+    });
 
-    const latestDeltaMs = Math.max(
-      itemUpdatedAt,
-      allRows.length > 0
-        ? Math.max(...allRows.map((r) => new Date(r.updated_at).getTime()).filter((t) => !isNaN(t)))
-        : 0
-    );
-    const deltaCursor = latestDeltaMs > 0 ? new Date(latestDeltaMs).toISOString() : updatedSince || latestItemAt;
+    const maxCursor = pickMaxRawTimestamp([
+      completedCursor,
+      ...allRows.map((r) => r.updated_at),
+    ]);
+    const deltaCursor = maxCursor.raw || updatedSince || latestItemAt;
 
     return NextResponse.json(
       {
         project: { id: project.id, slug: project.slug, name: project.name },
         items,
         deleted_ids,
+        tombstone_ids,
+        evicted_ids,
         latest_at: deltaCursor,
+        cursor: deltaCursor,
         is_delta: true,
         count: items.length,
       },
@@ -1028,10 +1125,9 @@ export async function GET(req: NextRequest) {
     itemsQuery = itemsQuery.is('deleted_at', null);
   }
 
-  itemsQuery = itemsQuery.order('order_index', { ascending: true });
-
   if (statusFilter) itemsQuery = itemsQuery.eq('status', statusFilter);
   if (typeFilter) itemsQuery = itemsQuery.eq('item_type', typeFilter);
+  itemsQuery = applyDeterministicItemOrder(itemsQuery);
 
   const { data: rawItems, error: itemsErr } = await fetchAllRows<WorkItem>(itemsQuery);
 
@@ -1355,6 +1451,21 @@ export async function POST(req: NextRequest) {
           }
         })
         .catch(() => {});
+    }
+
+    // Non-blocking efficiency statement cache invalidation if created directly as completed
+    if (
+      shouldInvalidateEfficiencyCache({
+        priorItem: null,
+        nextItem: created,
+        nextSettings: resolvedProject?.settings,
+      })
+    ) {
+      scheduleEfficiencyCacheInvalidation({
+        supabaseClient: supabaseAdmin,
+        tenantId: authCtx.tenant.id,
+        dates: collectAffectedEfficiencyDates({ nextItem: created }),
+      });
     }
 
     return NextResponse.json({ success: true, item: created }, { status: 201 });
@@ -2130,10 +2241,11 @@ export async function PATCH(req: NextRequest) {
 
     // Preflight descendant project reassignment and reference collisions before writing root edits
     let preflightDescendantIds: string[] = [];
+    const preflightSourceProjectById = new Map<string, string | null>();
     if (isProjectReassignment && project_id) {
       let tenantItemsQuery: any = supabaseAdmin
         .from('work_items')
-        .select('id, parent_id, external_ref_id, deleted_at')
+        .select('id, project_id, parent_id, external_ref_id, deleted_at')
         .eq('tenant_id', authCtx.tenant.id);
       if (typeof tenantItemsQuery?.is === 'function') {
         tenantItemsQuery = tenantItemsQuery.is('deleted_at', null);
@@ -2141,6 +2253,11 @@ export async function PATCH(req: NextRequest) {
       const { data: tenantItems } = await tenantItemsQuery;
       const activeTenantItems = (tenantItems || []).filter((it: any) => !it?.deleted_at);
       preflightDescendantIds = getDescendantIds(activeTenantItems, id);
+      for (const it of activeTenantItems) {
+        if (it?.id) {
+          preflightSourceProjectById.set(it.id, it.project_id ?? null);
+        }
+      }
 
       if (preflightDescendantIds.length > 0) {
         const descendantIdSet = new Set(preflightDescendantIds);
@@ -2311,6 +2428,27 @@ export async function PATCH(req: NextRequest) {
     });
     updated = completionSideEffects.item;
     const warnings = completionSideEffects.warnings;
+
+    // Non-blocking efficiency statement cache invalidation on completion, reopen,
+    // story_points, completed_at, artifact proof, or cross-project move (skips drag-and-drop)
+    if (
+      shouldInvalidateEfficiencyCache({
+        priorItem: existingItem,
+        nextItem: updated,
+        priorSettings: projectSettings,
+        nextSettings: effectiveProjectSettings,
+      })
+    ) {
+      scheduleEfficiencyCacheInvalidation({
+        supabaseClient: supabaseAdmin,
+        tenantId: authCtx.tenant.id,
+        dates: collectAffectedEfficiencyDates({ priorItem: existingItem, nextItem: updated }),
+        auditLookupItems:
+          existingItem?.id && needsAuditCompletionDateLookup(existingItem, updated)
+            ? [{ itemId: existingItem.id, settings: projectSettings || effectiveProjectSettings }]
+            : undefined,
+      });
+    }
 
     // Cascade sprint change to all mutable descendants only when the caller intentionally changed sprint
     const nextSprintName = updated.metadata?.sprint || null;
@@ -2495,6 +2633,24 @@ export async function PATCH(req: NextRequest) {
         changed_fields: diff,
       }).catch(() => {});
 
+      if (isProjectReassignment && project_id && preflightDescendantIds.length > 0) {
+        const descEntries = preflightDescendantIds.map((descId) => ({
+          tenant_id: authCtx.tenant.id,
+          project_id,
+          item_id: descId,
+          actor_id: authCtx.userId || null,
+          actor_name: authCtx.userName || (authCtx.userId ? 'User' : 'API Client'),
+          action: 'update' as const,
+          changed_fields: {
+            project_id: {
+              before: preflightSourceProjectById.get(descId) ?? existingItem.project_id ?? null,
+              after: project_id,
+            },
+          },
+        }));
+        await recordBulkAuditLogs(descEntries).catch(() => {});
+      }
+
       const targetAssignee = updated.assignee || existingItem.assignee;
       if (targetAssignee) {
         resolveRecipient(authCtx.tenant.id, targetAssignee)
@@ -2601,17 +2757,19 @@ export async function DELETE(req: NextRequest) {
     // Check immutability if item was completed in a closed sprint
     const { data: existingItem } = await supabaseAdmin
       .from('work_items')
-      .select('id, project_id, title, status, metadata')
+      .select('id, project_id, title, status, metadata, created_at')
       .eq('id', id)
       .eq('tenant_id', authCtx.tenant.id)
       .single();
 
+    let existingProjectSettings: any = null;
     if (existingItem) {
       const { data: proj } = await supabaseAdmin
         .from('projects')
         .select('id, settings')
         .eq('id', existingItem.project_id)
         .single();
+      existingProjectSettings = proj?.settings || null;
       if (isItemImmutableDueToCompletedSprint(existingItem as any, proj?.settings)) {
         return NextResponse.json(
           { error: `Item "${existingItem.title || existingItem.id}" was completed in closed sprint "${existingItem.metadata?.sprint}" and is immutable.` },
@@ -2661,6 +2819,30 @@ export async function DELETE(req: NextRequest) {
         deleted_at: { before: null, after: softDeleted.deleted_at },
       },
     }).catch(() => {});
+
+    // Non-blocking efficiency cache invalidation on soft-delete
+    if (
+      shouldInvalidateEfficiencyCache({
+        priorItem: existingItem,
+        nextItem: { ...(existingItem || {}), deleted_at: softDeleted.deleted_at },
+        priorSettings: existingProjectSettings,
+        nextSettings: existingProjectSettings,
+        isDelete: true,
+      })
+    ) {
+      scheduleEfficiencyCacheInvalidation({
+        supabaseClient: supabaseAdmin,
+        tenantId: authCtx.tenant.id,
+        dates: collectAffectedEfficiencyDates({
+          priorItem: existingItem,
+          nextItem: softDeleted,
+        }),
+        auditLookupItems:
+          id && needsAuditCompletionDateLookup(existingItem, null)
+            ? [{ itemId: id, settings: existingProjectSettings }]
+            : undefined,
+      });
+    }
 
     return NextResponse.json({
       success: true,
