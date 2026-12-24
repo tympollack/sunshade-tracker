@@ -90,6 +90,36 @@ describe('@digitalcanopy/supabase adapter adoption', () => {
     expect(mockCookiesSet.mock.calls[1][2].domain).toBe('.sunshade.icu');
   });
 
+  it('emits both host-only and .sunshade.icu Set-Cookie deletions on logout redirect without calling cookieStore.set', async () => {
+    mockHeadersGet.mockImplementation((name: string) =>
+      name === 'host' ? 'track.sunshade.icu' : null
+    );
+    mockCreateServerClient.mockImplementation((_url: string, _key: string, opts: any) => ({
+      auth: {
+        signOut: async () => {
+          await opts.cookies.setAll([
+            { name: 'sb-ref-auth-token.1', value: '', options: { path: '/', maxAge: 0, sameSite: 'lax', secure: true } },
+            { name: 'sb-ref-auth-token.1', value: '', options: { path: '/', domain: '.sunshade.icu', maxAge: 0, sameSite: 'lax', secure: true } },
+          ]);
+          return { error: null };
+        },
+      },
+    }));
+
+    const { GET } = await import('@/app/api/auth/logout/route');
+    const res = await GET();
+
+    // Must not route through Next.js cookieStore.set (which deduplicates by cookie name)
+    expect(mockCookiesSet).not.toHaveBeenCalled();
+
+    const setCookies = res.headers.getSetCookie();
+    expect(setCookies).toHaveLength(2);
+    expect(setCookies[0]).toContain('sb-ref-auth-token.1=');
+    expect(setCookies[0]).not.toContain('Domain=');
+    expect(setCookies[1]).toContain('sb-ref-auth-token.1=');
+    expect(setCookies[1]).toContain('Domain=.sunshade.icu');
+  });
+
   it('uses applySetCookiesToHeaders in middleware so duplicate cookie-name deletions survive', async () => {
     mockCreateServerClient.mockImplementation((_url: string, _key: string, opts: any) => {
       return {

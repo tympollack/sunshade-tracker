@@ -1,15 +1,16 @@
 import { NextResponse } from 'next/server';
-import { createServerClient } from '@/lib/supabase-server';
+import { createRouteHandlerClient } from '@/lib/supabase-server';
 import { getHubBaseUrl } from '@/lib/env';
 import { headers } from 'next/headers';
 
 /**
  * Sign out the current user.
- * Clears the Supabase session cookies and redirects to the Hub logout page,
- * which in turn clears the Hub SSO session and returns to Hub's sign-in page.
+ * Clears the Supabase session cookies (preserving both host-only and
+ * `.sunshade.icu` deletions on the redirect response) and redirects to
+ * the Hub logout page.
  */
 export async function GET() {
-  const supabase = await createServerClient();
+  const { supabase, applyCookies } = await createRouteHandlerClient();
   await supabase.auth.signOut();
 
   const headersList = await headers();
@@ -17,5 +18,5 @@ export async function GET() {
   const hubBase = getHubBaseUrl(host);
 
   // Redirect to Hub's logout endpoint so the SSO session is also cleared
-  return NextResponse.redirect(`${hubBase}/logout`);
+  return applyCookies(NextResponse.redirect(`${hubBase}/logout`));
 }
