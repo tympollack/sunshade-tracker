@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { createServerClient } from '@/lib/supabase-server';
+import { createRouteHandlerClient } from '@/lib/supabase-server';
 import { sanitizeNextUrl } from '@/lib/env';
 import { resolvePostAuthDestination } from '@/lib/auth';
 
@@ -17,7 +17,7 @@ export async function GET(request: Request) {
   const refreshToken = requestUrl.searchParams.get('refresh_token');
   const next = sanitizeNextUrl(requestUrl.searchParams.get('next'), '');
 
-  const supabase = await createServerClient();
+  const { supabase, applyCookies } = await createRouteHandlerClient();
 
   // ── PKCE code exchange (standard OAuth flow) ──────────────────────────
   if (code) {
@@ -27,7 +27,7 @@ export async function GET(request: Request) {
       const { data: { user } } = await supabase.auth.getUser();
       if (user) {
         const destination = await resolvePostAuthDestination(user.id, next, requestUrl.origin);
-        return NextResponse.redirect(destination);
+        return applyCookies(NextResponse.redirect(destination));
       }
     } else {
       console.error('[Auth Callback] Code exchange error:', error.message);
@@ -44,7 +44,7 @@ export async function GET(request: Request) {
       const { data: { user } } = await supabase.auth.getUser();
       if (user) {
         const destination = await resolvePostAuthDestination(user.id, next, requestUrl.origin);
-        return NextResponse.redirect(destination);
+        return applyCookies(NextResponse.redirect(destination));
       }
     } else {
       console.error('[Auth Callback] Token injection error:', error.message);
@@ -52,5 +52,7 @@ export async function GET(request: Request) {
   }
 
   // Auth failed — redirect back to login with error signal
-  return NextResponse.redirect(new URL('/login?error=auth-callback-failed', requestUrl.origin));
+  return applyCookies(
+    NextResponse.redirect(new URL('/login?error=auth-callback-failed', requestUrl.origin))
+  );
 }

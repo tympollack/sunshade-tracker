@@ -8,7 +8,11 @@
  * For Client Components, import from '@/lib/supabase-browser' instead.
  */
 import { createClient as createSupabaseClient } from '@supabase/supabase-js';
-import { createServerClient as createSSRServerClient } from '@supabase/ssr';
+import {
+  applySetCookiesToHeaders,
+  createServerClient as createCanopyServerClient,
+} from '@digitalcanopy/supabase/server';
+import type { NormalizedCookieToSet } from '@digitalcanopy/supabase';
 import { cookies, headers } from 'next/headers';
 import { isLocalDevelopment } from '@/lib/env';
 
@@ -24,18 +28,13 @@ function requireEnv(name: string): string {
   return value;
 }
 
-// ---------------------------------------------------------------------------
-// SSR Server Client (Server Components, Actions, Route Handlers)
-// Cookie-based auth via @supabase/ssr — respects RLS.
-// ---------------------------------------------------------------------------
-export async function createServerClient() {
-  const cookieStore = await cookies();
-
+async function resolveServerCookieContext() {
+  let host = '';
   let isSunShadeDomain = false;
   let isLocal = false;
   try {
     const headersList = await headers();
-    const host = headersList.get('x-forwarded-host') || headersList.get('host') || '';
+    host = headersList.get('x-forwarded-host') || headersList.get('host') || '';
     isSunShadeDomain = host === 'sunshade.icu' || host.endsWith('.sunshade.icu');
     isLocal = isLocalDevelopment(host);
   } catch {
@@ -44,17 +43,37 @@ export async function createServerClient() {
 
   const isSecure = process.env.NODE_ENV === 'production' && !isLocal;
 
-  return createSSRServerClient(
+  return {
+    host,
+    isSunShadeDomain,
+    isSecure,
+    cookieOptions: {
+      path: '/',
+      sameSite: 'lax' as const,
+      secure: isSecure,
+      ...(isSunShadeDomain ? { domain: '.sunshade.icu' } : {}),
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// SSR Server Client (Server Components, Actions, Route Handlers)
+// Cookie-based auth via @digitalcanopy/supabase/server — respects RLS and
+// handles orphaned auth-token chunk cleanup + cookie size telemetry.
+// ---------------------------------------------------------------------------
+export async function createServerClient() {
+  const cookieStore = await cookies();
+  const { host, isSunShadeDomain, isSecure, cookieOptions } = await resolveServerCookieContext();
+
+  return createCanopyServerClient(
     requireEnv('NEXT_PUBLIC_SUPABASE_URL'),
     requireEnv('NEXT_PUBLIC_SUPABASE_ANON_KEY'),
     {
       db: { schema: 'public' }, // auth is always public schema
-      cookieOptions: {
-        path: '/',
-        sameSite: 'lax',
-        secure: isSecure,
-        ...(isSunShadeDomain ? { domain: '.sunshade.icu' } : {}),
-      },
+      host,
+      isSunShadeDomain,
+      isSecure,
+      cookieOptions,
       cookies: {
         getAll() {
           return cookieStore.getAll();
@@ -62,13 +81,9 @@ export async function createServerClient() {
         setAll(cookiesToSet) {
           try {
             cookiesToSet.forEach(({ name, value, options }) =>
-              cookieStore.set(name, value, {
-                ...options,
-                path: '/',
-                sameSite: 'lax',
-                secure: isSecure,
-                ...(isSunShadeDomain ? { domain: '.sunshade.icu' } : {}),
-              })
+              // Options are already normalized by @digitalcanopy/supabase/server,
+              // preserving host-only vs .sunshade.icu scopes on orphaned deletions.
+              cookieStore.set(name, value, options)
             );
           } catch {
             // setAll can throw in read-only Server Component context — safe to ignore
@@ -77,6 +92,64 @@ export async function createServerClient() {
       },
     }
   );
+}
+
+// ---------------------------------------------------------------------------
+// Route Handler SSR Client
+// Buffers cookie mutations instead of writing through Next.js cookieStore.set()
+// (which deduplicates by cookie name and drops host-only deletions when a
+// matching .sunshade.icu deletion is emitted for the same cookie name).
+// Call `applyCookies(response)` on the returned Response/NextResponse.
+// ---------------------------------------------------------------------------
+export async function createRouteHandlerClient() {
+  const cookieStore = await cookies();
+  const { host, isSunShadeDomain, isSecure, cookieOptions } = await resolveServerCookieContext();
+  const pendingCookies: NormalizedCookieToSet[] = [];
+  const latestValues = new Map<string, string>();
+
+  const supabase = createCanopyServerClient(
+    requireEnv('NEXT_PUBLIC_SUPABASE_URL'),
+    requireEnv('NEXT_PUBLIC_SUPABASE_ANON_KEY'),
+    {
+      db: { schema: 'public' }, // auth is always public schema
+      host,
+      isSunShadeDomain,
+      isSecure,
+      cookieOptions,
+      cookies: {
+        getAll() {
+          const base = cookieStore.getAll();
+          if (latestValues.size === 0) return base;
+          const merged = new Map<string, string>();
+          for (const c of base) {
+            merged.set(c.name, c.value);
+          }
+          for (const [name, value] of latestValues.entries()) {
+            if (value === '') {
+              merged.delete(name);
+            } else {
+              merged.set(name, value);
+            }
+          }
+          return Array.from(merged.entries()).map(([name, value]) => ({ name, value }));
+        },
+        setAll(cookiesToSet) {
+          for (const entry of cookiesToSet) {
+            pendingCookies.push(entry);
+            latestValues.set(entry.name, entry.value);
+          }
+        },
+      },
+    }
+  );
+
+  return {
+    supabase,
+    applyCookies<T extends Response>(response: T): T {
+      applySetCookiesToHeaders(response.headers, pendingCookies);
+      return response;
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------
