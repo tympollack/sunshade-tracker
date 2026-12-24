@@ -4,7 +4,18 @@ import React, { createContext, useContext, ReactNode, useEffect } from 'react';
 import { WorkItem, ProjectSettings } from '@/types/tracker';
 import { useProjectItems, UseProjectItemsOptions, UseProjectItemsResult, dedupeItemsById } from '@/hooks/useProjectItems';
 import { DEFAULT_PROJECT_SETTINGS, normalizeProjectSettings } from '@/hooks/useProjectSettings';
-import { wipeWorkItemStore } from '@/lib/cache/workItemStore';
+import {
+  PORTFOLIO_CURSOR_SCOPE,
+  isWorkItemStoreAvailable,
+  replaceScopeWorkItems,
+  wipeWorkItemStore,
+} from '@/lib/cache/workItemStore';
+import {
+  hydrateFromStore,
+  optimisticUpsertWorkItem,
+  resetInFlightDeltaSyncs,
+  runDeltaSync,
+} from '@/lib/cache/syncOrchestrator';
 
 export type WorkItemCard = WorkItem;
 
@@ -273,6 +284,7 @@ export function clearProjectCache(): void {
   }
 
   if (typeof window !== 'undefined') {
+    resetInFlightDeltaSyncs();
     void wipeWorkItemStore();
   }
 }
@@ -309,6 +321,8 @@ export function syncOptimisticMutationToCache(
   projectId?: string,
   tenantSlug?: string
 ): void {
+  let updatedForStore: WorkItemCard | null = null;
+  let effectiveTenant = tenantSlug;
   for (const [scopedKey, entry] of projectCacheMap.entries()) {
     if (tenantSlug && entry.tenantSlug && entry.tenantSlug !== tenantSlug) {
       continue;
@@ -316,11 +330,14 @@ export function syncOptimisticMutationToCache(
     const idx = entry.items.findIndex((i) => i.id === item.id);
     if (idx !== -1) {
       const updatedList = [...entry.items];
-      updatedList[idx] = {
+      const nextCard: WorkItemCard = {
         ...updatedList[idx],
         ...item,
         updated_at: new Date().toISOString(),
       };
+      updatedList[idx] = nextCard;
+      updatedForStore = nextCard;
+      effectiveTenant = effectiveTenant || entry.tenantSlug;
       const nextEntry: ProjectCacheEntry = {
         ...entry,
         items: updatedList,
@@ -329,6 +346,9 @@ export function syncOptimisticMutationToCache(
       projectCacheMap.set(scopedKey, nextEntry);
       safeSaveToStorage(scopedKey, nextEntry);
     }
+  }
+  if (updatedForStore && effectiveTenant && isWorkItemStoreAvailable()) {
+    void optimisticUpsertWorkItem(effectiveTenant, updatedForStore);
   }
 }
 
@@ -342,6 +362,7 @@ export function syncOptimisticCreationToCache(
 ): void {
   if (!projectIdOrSlug) return;
   const entry = getProjectCache(projectIdOrSlug, tenantSlug);
+  const effectiveTenant = tenantSlug || entry?.tenantSlug;
   if (entry) {
     if (!entry.items.some((i) => i.id === item.id)) {
       setProjectCache(
@@ -352,9 +373,12 @@ export function syncOptimisticCreationToCache(
           latestAt: new Date().toISOString(),
         },
         undefined,
-        tenantSlug || entry.tenantSlug
+        effectiveTenant
       );
     }
+  }
+  if (effectiveTenant && isWorkItemStoreAvailable()) {
+    void optimisticUpsertWorkItem(effectiveTenant, item);
   }
 }
 
@@ -430,6 +454,73 @@ export async function preloadPortfolioItems(tenantSlug?: string): Promise<void> 
 
   const promise = (async () => {
     try {
+      // Stale-while-revalidate: hydrate immediately from durable IndexedDB if available
+      if (tenantSlug && isWorkItemStoreAvailable()) {
+        const hydrated = await hydrateFromStore({ tenantSlug, isAllProjects: true });
+        if (hydrated.hasCache && hydrated.cursor) {
+          hydratePortfolioProjectCaches(
+            hydrated.items,
+            hydrated.cursor.latest_at,
+            tenantSlug,
+            !hydrated.cursor.include_cold_archive
+          );
+          const deltaResult = await runDeltaSync({
+            tenantSlug,
+            isAllProjects: true,
+            includeColdArchive: Boolean(hydrated.cursor.include_cold_archive),
+            updatedSince: hydrated.cursor.latest_at,
+          });
+          if (deltaResult.status === 'updated' && deltaResult.items) {
+            const deletedSet = new Set(deltaResult.deletedIds);
+            const deltaById = new Map(deltaResult.items.map((it) => [it.id, it]));
+            const merged = [
+              ...hydrated.items
+                .filter((it) => !deletedSet.has(it.id))
+                .map((it) => deltaById.get(it.id) ?? it),
+              ...deltaResult.items.filter(
+                (it) => !hydrated.items.some((cur) => cur.id === it.id) && !deletedSet.has(it.id)
+              ),
+            ];
+            const grouped = new Map<string, WorkItemCard[]>();
+            const isPartial = !hydrated.cursor.include_cold_archive;
+            for (const item of dedupeItemsById(merged)) {
+              if (isPartial && item.status === 'complete') continue;
+              if (!item.project_id) continue;
+              const list = grouped.get(item.project_id) || [];
+              list.push(item);
+              grouped.set(item.project_id, list);
+            }
+            const affectedProjects = new Set<string>();
+            for (const item of hydrated.items) {
+              if (item.project_id) affectedProjects.add(item.project_id);
+            }
+            for (const item of deltaResult.items) {
+              if (item.project_id) affectedProjects.add(item.project_id);
+            }
+            for (const projId of affectedProjects) {
+              const projItems = grouped.get(projId) || [];
+              const existing = getProjectCache(projId, tenantSlug);
+              setProjectCache(
+                projId,
+                {
+                  items: projItems,
+                  settings: existing?.settings || DEFAULT_PROJECT_SETTINGS,
+                  latestAt: deltaResult.latestAt,
+                  tenantSlug,
+                  isPartial: existing ? existing.isPartial : isPartial,
+                  hasSchema: existing?.hasSchema ?? false,
+                },
+                undefined,
+                tenantSlug
+              );
+            }
+          } else if (deltaResult.status === 'replaced' && deltaResult.items) {
+            hydratePortfolioProjectCaches(deltaResult.items, deltaResult.latestAt, tenantSlug, true);
+          }
+          return;
+        }
+      }
+
       const params = new URLSearchParams();
       params.set('all_projects', 'true');
       if (tenantSlug) params.set('tenant_slug', tenantSlug);
@@ -449,6 +540,17 @@ export async function preloadPortfolioItems(tenantSlug?: string): Promise<void> 
       const data = await res.json();
       const items = (data.items || []) as WorkItemCard[];
       const latestAt = data.latest_at || new Date().toISOString();
+
+      if (tenantSlug && isWorkItemStoreAvailable()) {
+        void replaceScopeWorkItems(tenantSlug, PORTFOLIO_CURSOR_SCOPE, items, {
+          latest_at: data.cursor || latestAt,
+          include_cold_archive: false,
+          cold_count: typeof data.cold_count === 'number' ? data.cold_count : undefined,
+          cold_backlog_count:
+            typeof data.cold_backlog_count === 'number' ? data.cold_backlog_count : undefined,
+          has_hydrated_full: true,
+        });
+      }
 
       hydratePortfolioProjectCaches(items, latestAt, tenantSlug, true);
     } catch {

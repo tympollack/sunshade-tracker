@@ -73,6 +73,12 @@ import {
   preloadPortfolioItems,
   syncOptimisticMutationToCache,
 } from '@/context/ProjectDataContext';
+import {
+  applyDeltaToStore,
+  isWorkItemStoreAvailable,
+  replaceScopeWorkItems,
+} from '@/lib/cache/workItemStore';
+import { hydrateFromStore, resolveSyncScope } from '@/lib/cache/syncOrchestrator';
 import { resolveTargetSprint, UUID_REGEX } from '@/lib/sprint-resolver';
 import {
   expandMutableSprintMoveItems,
@@ -677,8 +683,33 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       itemsLoadedKeyRef.current = null;
       setItemsLoadedKey(null);
       setSchemaLoadedKey(null);
+
+      // Durable SWR fallback: hydrate immediately from IndexedDB on full reload
+      if (!isOverviewSlug && tenantSlug && isWorkItemStoreAvailable()) {
+        let cancelled = false;
+        const cachedKey = `${tenantSlug}:${projectSlug}`;
+        void hydrateFromStore({
+          tenantSlug,
+          projectSlug: isAllProjects ? undefined : projectSlug,
+          projectId: isAllProjects ? undefined : currentProjectId,
+          isAllProjects,
+        }).then((hydrated) => {
+          if (cancelled || itemsLoadedKeyRef.current === cachedKey) return;
+          if (hydrated.hasCache && hydrated.cursor && hydrated.items.length > 0) {
+            _setItems(dedupeItemsById(hydrated.items));
+            itemsRef.current = dedupeItemsById(hydrated.items);
+            lastSyncedAtRef.current = hydrated.cursor.latest_at;
+            setLoading(false);
+            itemsLoadedKeyRef.current = cachedKey;
+            setItemsLoadedKey(cachedKey);
+          }
+        });
+        return () => {
+          cancelled = true;
+        };
+      }
     }
-  }, [projectSlug, tenantSlug, isOverviewSlug]);
+  }, [projectSlug, tenantSlug, isOverviewSlug, isAllProjects, currentProjectId]);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [fetchError, setFetchError] = useState<string | null>(null);
 
@@ -1637,8 +1668,32 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         }
         itemsLoadedKeyRef.current = activeKey;
         setItemsLoadedKey(activeKey);
-        if (iData.latest_at) {
-          lastSyncedAtRef.current = iData.latest_at;
+        const nextCursor = iData.cursor || iData.latest_at;
+        if (nextCursor) {
+          lastSyncedAtRef.current = nextCursor;
+        }
+        if (tenantSlug && isWorkItemStoreAvailable() && !preserveColdFromRace) {
+          const scope = resolveSyncScope({
+            projectId: isAllProjects ? undefined : targetProjectId,
+            projectSlug: isAllProjects ? undefined : projectSlug,
+            isAllProjects,
+          });
+          void replaceScopeWorkItems(
+            tenantSlug,
+            scope,
+            nextItems,
+            {
+              latest_at: nextCursor || new Date().toISOString(),
+              project_id: isAllProjects ? undefined : targetProjectId || iData.project?.id,
+              project_slug: isAllProjects ? undefined : projectSlug || iData.project?.slug,
+              include_cold_archive: requestedCold,
+              cold_count: typeof iData.cold_count === 'number' ? iData.cold_count : undefined,
+              cold_backlog_count:
+                typeof iData.cold_backlog_count === 'number' ? iData.cold_backlog_count : undefined,
+              has_hydrated_full: true,
+            },
+            isAllProjects ? undefined : targetProjectId || iData.project?.id
+          );
         }
         if (isAllProjects && !preserveColdFromRace) {
           hydratePortfolioProjectCaches(
@@ -1723,13 +1778,39 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.items)) {
-          setItems((prev) => mergeColdArchive(prev, data.items));
+          setItems((prev) => {
+            const merged = mergeColdArchive(prev, data.items);
+            if (tenantSlug && isWorkItemStoreAvailable()) {
+              const targetId = currentProjectId || allProjectsRef.current.find((p) => p.slug === projectSlug)?.id;
+              const scope = resolveSyncScope({
+                projectId: isAllProjects ? undefined : targetId,
+                projectSlug: isAllProjects ? undefined : projectSlug,
+                isAllProjects,
+              });
+              void replaceScopeWorkItems(
+                tenantSlug,
+                scope,
+                merged,
+                {
+                  latest_at: data.cursor || data.latest_at || lastSyncedAtRef.current || new Date().toISOString(),
+                  project_id: isAllProjects ? undefined : targetId || data.project?.id,
+                  project_slug: isAllProjects ? undefined : projectSlug || data.project?.slug,
+                  include_cold_archive: true,
+                  cold_count: 0,
+                  cold_backlog_count: 0,
+                  has_hydrated_full: true,
+                },
+                isAllProjects ? undefined : targetId || data.project?.id
+              );
+            }
+            return merged;
+          });
           setColdCount(0);
           setColdBacklogCount(0);
           hasLoadedColdArchiveRef.current = true;
         }
-        if (data.latest_at) {
-          lastSyncedAtRef.current = data.latest_at;
+        if (data.cursor || data.latest_at) {
+          lastSyncedAtRef.current = data.cursor || data.latest_at;
         }
       }
     } catch (err) {
@@ -1824,9 +1905,33 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       if (res.ok) {
         const data = await res.json();
         if (data.is_delta) {
-          setItems((prev) => reconcileDelta(prev, data.items || [], data.deleted_ids || []));
-          if (data.latest_at) {
-            lastSyncedAtRef.current = data.latest_at;
+          const deltaItems = data.items || [];
+          const deletedIds = Array.from(
+            new Set([
+              ...(data.deleted_ids || []),
+              ...(data.tombstone_ids || []),
+              ...(data.evicted_ids || []),
+            ])
+          );
+          const nextCursor = data.cursor || data.latest_at;
+          if (tenantSlug && isWorkItemStoreAvailable()) {
+            const scope = resolveSyncScope({
+              projectId: isAllProjects ? undefined : targetId,
+              projectSlug: isAllProjects ? undefined : projectSlug,
+              isAllProjects,
+            });
+            void applyDeltaToStore(tenantSlug, scope, {
+              items: deltaItems,
+              deleted_ids: deletedIds,
+              latest_at: nextCursor || syncedAt,
+              project_id: isAllProjects ? undefined : targetId || data.project?.id,
+              project_slug: isAllProjects ? undefined : projectSlug || data.project?.slug,
+              include_cold_archive: hasLoadedColdArchiveRef.current,
+            });
+          }
+          setItems((prev) => reconcileDelta(prev, deltaItems, deletedIds));
+          if (nextCursor) {
+            lastSyncedAtRef.current = nextCursor;
           }
         }
       }
