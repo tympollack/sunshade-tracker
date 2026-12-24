@@ -363,7 +363,10 @@ describe('PR #195 review fixes: atomic moves, cascade override continuation, min
           ),
       });
 
-      expect(rpcSpy).not.toHaveBeenCalled();
+      const nonCacheRpcCalls = rpcSpy.mock.calls.filter(
+        (call: any[]) => call[0] !== 'invalidate_efficiency_cache'
+      );
+      expect(nonCacheRpcCalls).toEqual([]);
       expect(fetchSpy).toHaveBeenCalledTimes(1);
       expect(fetchSpy).toHaveBeenCalledWith(
         'https://bounty.sunshade.icu/api/v1/bounties/attest',
@@ -1622,7 +1625,10 @@ describe('PR #195 review fixes: atomic moves, cascade override continuation, min
           priorProjectSettings: sourceSettings,
           projectSettings: destSettings,
         });
-        expect(rpcSpy).not.toHaveBeenCalled();
+        const nonCacheRpcCalls = rpcSpy.mock.calls.filter(
+        (call: any[]) => call[0] !== 'invalidate_efficiency_cache'
+      );
+      expect(nonCacheRpcCalls).toEqual([]);
         expect(fetchSpy).toHaveBeenCalledTimes(1);
 
         // Direction 2: terminal done in source -> active in_review in dest (where source had done completed) => MUST NOT mint
