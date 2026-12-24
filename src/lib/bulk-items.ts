@@ -18,6 +18,11 @@ import {
   executeNonBlockingCompletionSideEffects,
   hasVerifiedDbArtifactProvenance,
 } from '@/lib/service-refusal-server';
+import {
+  collectAffectedEfficiencyDates,
+  scheduleEfficiencyCacheInvalidation,
+  shouldInvalidateEfficiencyCache,
+} from '@/lib/services/efficiencyCacheInvalidation';
 
 
 export const MAX_BULK_ITEMS = 100;
@@ -1170,6 +1175,33 @@ export async function handleBulkUpdateItems(
     }
 
     await dispatchBulkNotifications(tenantId, finalItems, getBefore, options);
+
+    // Non-blocking batched efficiency cache invalidation across bulk updated items
+    const invalidatedDates = new Set<string>();
+    for (const updated of finalItems) {
+      const before = getBefore(updated.id);
+      const beforeSettings = before?.project_id ? projectSettingsCache.get(before.project_id) : undefined;
+      const afterSettings = updated.project_id ? projectSettingsCache.get(updated.project_id) : undefined;
+      if (
+        shouldInvalidateEfficiencyCache({
+          priorItem: before,
+          nextItem: updated,
+          priorSettings: beforeSettings,
+          nextSettings: afterSettings,
+        })
+      ) {
+        for (const d of collectAffectedEfficiencyDates({ priorItem: before, nextItem: updated })) {
+          invalidatedDates.add(d);
+        }
+      }
+    }
+    if (invalidatedDates.size > 0) {
+      scheduleEfficiencyCacheInvalidation({
+        supabaseClient: supabaseAdmin,
+        tenantId,
+        dates: Array.from(invalidatedDates),
+      });
+    }
 
     return { items: finalItems, warnings: allWarnings };
   }
@@ -2552,16 +2584,18 @@ export async function handleBulkDeleteItems(
   }
 
   // Prevent deleting items completed in closed sprints
+  let deletedCandidates: any[] = [];
   const workItemsTable = supabaseAdmin.from('work_items');
   if (typeof workItemsTable?.select === 'function') {
     let checkQuery: any = workItemsTable
-      .select('id, title, status, metadata, project_id')
+      .select('id, title, status, metadata, project_id, created_at')
       .in('id', payload.ids)
       .eq('tenant_id', tenantId);
     if (typeof checkQuery?.is === 'function') {
       checkQuery = checkQuery.is('deleted_at', null);
     }
     const { data: itemsToCheck } = (await checkQuery) || {};
+    deletedCandidates = itemsToCheck || [];
     if (itemsToCheck && itemsToCheck.length > 0) {
       const projSettingsCache = new Map<string, ProjectSettings>();
       for (const it of itemsToCheck) {
@@ -2628,6 +2662,31 @@ export async function handleBulkDeleteItems(
         changed_fields: { deleted_at: { before: null, after: d.deleted_at } },
       }))
     ).catch(() => {});
+
+    // Non-blocking efficiency cache invalidation for soft-deleted items
+    const delMap = new Map(deletedCandidates.map((it: any) => [it.id, it]));
+    const delDates = new Set<string>();
+    for (const row of deletedRows) {
+      const prior = delMap.get(row.id);
+      if (
+        shouldInvalidateEfficiencyCache({
+          priorItem: prior,
+          nextItem: { ...(prior || {}), deleted_at: row.deleted_at },
+          isDelete: true,
+        })
+      ) {
+        for (const d of collectAffectedEfficiencyDates({ priorItem: prior, nextItem: row })) {
+          delDates.add(d);
+        }
+      }
+    }
+    if (delDates.size > 0) {
+      scheduleEfficiencyCacheInvalidation({
+        supabaseClient: supabaseAdmin,
+        tenantId,
+        dates: Array.from(delDates),
+      });
+    }
   }
 
   const deletedIds = deletedRows.map((d) => d.id);
