@@ -8,7 +8,7 @@
  * For Client Components, import from '@/lib/supabase-browser' instead.
  */
 import { createClient as createSupabaseClient } from '@supabase/supabase-js';
-import { createServerClient as createSSRServerClient } from '@supabase/ssr';
+import { createServerClient as createCanopyServerClient } from '@digitalcanopy/supabase/server';
 import { cookies, headers } from 'next/headers';
 import { isLocalDevelopment } from '@/lib/env';
 
@@ -26,16 +26,18 @@ function requireEnv(name: string): string {
 
 // ---------------------------------------------------------------------------
 // SSR Server Client (Server Components, Actions, Route Handlers)
-// Cookie-based auth via @supabase/ssr — respects RLS.
+// Cookie-based auth via @digitalcanopy/supabase/server — respects RLS and
+// handles orphaned auth-token chunk cleanup + cookie size telemetry.
 // ---------------------------------------------------------------------------
 export async function createServerClient() {
   const cookieStore = await cookies();
 
+  let host = '';
   let isSunShadeDomain = false;
   let isLocal = false;
   try {
     const headersList = await headers();
-    const host = headersList.get('x-forwarded-host') || headersList.get('host') || '';
+    host = headersList.get('x-forwarded-host') || headersList.get('host') || '';
     isSunShadeDomain = host === 'sunshade.icu' || host.endsWith('.sunshade.icu');
     isLocal = isLocalDevelopment(host);
   } catch {
@@ -44,11 +46,14 @@ export async function createServerClient() {
 
   const isSecure = process.env.NODE_ENV === 'production' && !isLocal;
 
-  return createSSRServerClient(
+  return createCanopyServerClient(
     requireEnv('NEXT_PUBLIC_SUPABASE_URL'),
     requireEnv('NEXT_PUBLIC_SUPABASE_ANON_KEY'),
     {
       db: { schema: 'public' }, // auth is always public schema
+      host,
+      isSunShadeDomain,
+      isSecure,
       cookieOptions: {
         path: '/',
         sameSite: 'lax',
@@ -62,13 +67,9 @@ export async function createServerClient() {
         setAll(cookiesToSet) {
           try {
             cookiesToSet.forEach(({ name, value, options }) =>
-              cookieStore.set(name, value, {
-                ...options,
-                path: '/',
-                sameSite: 'lax',
-                secure: isSecure,
-                ...(isSunShadeDomain ? { domain: '.sunshade.icu' } : {}),
-              })
+              // Options are already normalized by @digitalcanopy/supabase/server,
+              // preserving host-only vs .sunshade.icu scopes on orphaned deletions.
+              cookieStore.set(name, value, options)
             );
           } catch {
             // setAll can throw in read-only Server Component context — safe to ignore
