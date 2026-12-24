@@ -214,8 +214,9 @@ describe('BUG-TRK-ITEMS-PAGINATION-TIEBREAKER', () => {
     expect(res.status).toBe(200);
     const json = await res.json();
 
+    // Delta sync orders by (updated_at ASC, id ASC) to align with idx_tracker_items_tenant_delta_sync.
     expect(orderCalls).toEqual([
-      ['order_index', { ascending: true }],
+      ['updated_at', { ascending: true }],
       ['id', { ascending: true }],
     ]);
     expect(new Set(json.items.map((i: any) => i.id)).size).toBe(json.items.length);
