@@ -64,11 +64,12 @@ import {
   updateSprintAction,
   deleteSprintAction,
 } from '@/app/actions/sprintActions';
-import { mergeColdArchive, reconcileDelta } from '@/hooks/useProjectItems';
+import { dedupeItemsById, mergeColdArchive, reconcileDelta } from '@/hooks/useProjectItems';
 import {
   getProjectCache,
   setProjectCache,
   clearProjectCache,
+  hydratePortfolioProjectCaches,
   preloadPortfolioItems,
   syncOptimisticMutationToCache,
 } from '@/context/ProjectDataContext';
@@ -939,10 +940,20 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     (itemsList: WorkItem[]) => {
       let res = itemsList;
       if (sprintSelectedStatuses !== null) {
-        res = res.filter((it) => effectiveSprintStatuses.includes(it.status));
+        const normalizedStatuses = new Set(
+          effectiveSprintStatuses.map((s) => (s || '').toLowerCase().trim())
+        );
+        res = res.filter((it) =>
+          normalizedStatuses.has((it.status || '').toLowerCase().trim())
+        );
       }
       if (sprintSelectedLevels !== null) {
-        res = res.filter((it) => effectiveSprintLevels.includes(it.item_type));
+        const normalizedLevels = new Set(
+          effectiveSprintLevels.map((l) => (l || '').toLowerCase().trim())
+        );
+        res = res.filter((it) =>
+          normalizedLevels.has((it.item_type || '').toLowerCase().trim())
+        );
       }
       return [...res].sort(sprintComparator);
     },
@@ -1617,7 +1628,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       // 3. Process Work Items
       if (itemsRes.ok) {
         const iData = await itemsRes.json();
-        const nextItems = iData.items || [];
+        const nextItems = dedupeItemsById(iData.items || []);
         const preserveColdFromRace = !requestedCold && hasLoadedColdArchiveRef.current;
         if (preserveColdFromRace) {
           setItems((prev) => mergeColdArchive(prev, nextItems));
@@ -1629,7 +1640,14 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         if (iData.latest_at) {
           lastSyncedAtRef.current = iData.latest_at;
         }
-        if (projectSlug && projectSlug !== 'all' && !preserveColdFromRace) {
+        if (isAllProjects && !preserveColdFromRace) {
+          hydratePortfolioProjectCaches(
+            nextItems,
+            iData.latest_at || new Date().toISOString(),
+            tenantSlug,
+            !requestedCold
+          );
+        } else if (projectSlug && projectSlug !== 'all' && !preserveColdFromRace) {
           setProjectCache(
             projectSlug,
             {
@@ -1889,8 +1907,11 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   }, [fetchData]);
 
   useEffect(() => {
+    // In portfolio overview mode, fetchData() already loads all_projects=true items
+    // and hydrates per-project caches, so skip firing a duplicate concurrent preload.
+    if (isOverviewSlug) return;
     preloadPortfolioItems(tenantSlug);
-  }, [tenantSlug]);
+  }, [tenantSlug, isOverviewSlug]);
 
   const isCompleteStatus = useCallback((statusId: string) => {
     const norm = (statusId || '').toLowerCase().trim();
@@ -3811,21 +3832,27 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
 
   // Filter Options and Lookups
   const statusFilterOptions = useMemo(() => {
-    return projectSettings.statuses.map((s) => ({
-      id: s.id,
-      label: s.label,
-      color: s.color,
-      count: items.filter((it) => it.status === s.id).length,
-    }));
+    return projectSettings.statuses.map((s) => {
+      const normalizedId = (s.id || '').toLowerCase().trim();
+      return {
+        id: s.id,
+        label: s.label,
+        color: s.color,
+        count: items.filter((it) => (it.status || '').toLowerCase().trim() === normalizedId).length,
+      };
+    });
   }, [projectSettings.statuses, items]);
 
   const levelFilterOptions = useMemo(() => {
-    return projectSettings.hierarchy.map((h) => ({
-      id: h.type,
-      label: h.label,
-      color: getHierarchyLevelColor(h.type, projectSettings.hierarchy).hex,
-      count: items.filter((it) => it.item_type === h.type).length,
-    }));
+    return projectSettings.hierarchy.map((h) => {
+      const normalizedType = (h.type || '').toLowerCase().trim();
+      return {
+        id: h.type,
+        label: h.label,
+        color: getHierarchyLevelColor(h.type, projectSettings.hierarchy).hex,
+        count: items.filter((it) => (it.item_type || '').toLowerCase().trim() === normalizedType).length,
+      };
+    });
   }, [projectSettings.hierarchy, items]);
 
   const assigneeFilterOptions = useMemo(() => {

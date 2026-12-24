@@ -1,6 +1,7 @@
 import { supabaseAdmin } from '@/lib/db';
 import { SprintDefinition, HistoricalSprintSummary } from '@/types/tracker';
 import { calculateSprintLeafPoints, getCompletedStatusSet, isItemCompleted } from '@/lib/sprint-utils';
+import { fetchAllRows } from '@/lib/services/postgrest-pagination';
 
 export interface CreateSprintInput {
   name: string;
@@ -121,6 +122,65 @@ export function validateSprintInput(
 
 export class SprintRelationalService {
   /**
+   * Computes a HistoricalSprintSummary from already-fetched work items and project settings.
+   */
+  private static buildHistoricalSummaryFromRows(
+    sprint: {
+      id: string;
+      name: string;
+      project_id?: string | null;
+      committed_points?: number;
+      ends_at?: string | null;
+      updated_at?: string | null;
+    },
+    workItems: any[],
+    projectSettings: any
+  ): HistoricalSprintSummary {
+    const matchingItems = workItems.filter((it: any) => {
+      if (sprint.project_id && it.project_id && it.project_id !== sprint.project_id) {
+        return false;
+      }
+      const meta = it.metadata;
+      const metaSprint = meta?.sprint;
+      const metaSprintId = meta?.sprint_id;
+      // When metadata carries a sprint assignment, treat it as authoritative so items moved
+      // via metadata-only writers (e.g. ingest) are not double-counted under a stale sprint_id.
+      if (metaSprint || metaSprintId) {
+        return metaSprint === sprint.name || metaSprintId === sprint.id;
+      }
+      // If metadata explicitly cleared sprint keys (moved to backlog), never match stale sprint_id.
+      if (meta && ('sprint' in meta || 'sprint_id' in meta)) {
+        return false;
+      }
+      // Fallback to relational sprint_id only when metadata omits sprint keys.
+      return Boolean(it.sprint_id && it.sprint_id === sprint.id);
+    });
+
+    const completedStatusSet = getCompletedStatusSet(projectSettings?.statuses);
+    const totalTasks = matchingItems.length;
+    const completedItems = matchingItems.filter((it: any) =>
+      isItemCompleted(it.status, completedStatusSet)
+    );
+    const completedTasks = completedItems.length;
+
+    const committedPoints =
+      sprint.committed_points && sprint.committed_points > 0
+        ? sprint.committed_points
+        : calculateSprintLeafPoints(matchingItems as any, projectSettings);
+
+    const completedPoints = calculateSprintLeafPoints(completedItems as any, projectSettings);
+
+    return {
+      total_tasks: totalTasks,
+      completed_tasks: completedTasks,
+      committed_points: committedPoints,
+      completed_points: completedPoints,
+      velocity: completedPoints,
+      closed_at: sprint.ends_at || sprint.updated_at || new Date().toISOString(),
+    };
+  }
+
+  /**
    * Compute and freeze historical sprint summary into metadata.summary for completed sprints.
    */
   static async computeHistoricalSprintSummary(
@@ -138,7 +198,7 @@ export class SprintRelationalService {
     try {
       let itemsQuery: any = supabaseAdmin
         .from('work_items')
-        .select('id, status, metadata, project_id')
+        .select('id, parent_id, external_ref_id, status, sprint_id, metadata, project_id')
         .eq('tenant_id', tenantId);
 
       if (typeof itemsQuery.is === 'function') {
@@ -148,12 +208,7 @@ export class SprintRelationalService {
         itemsQuery = itemsQuery.eq('project_id', sprint.project_id);
       }
 
-      const { data: sprintWorkItems } = await itemsQuery;
-      const matchingItems = (sprintWorkItems || []).filter(
-        (it: any) =>
-          it.metadata?.sprint === sprint.name ||
-          it.metadata?.sprint_id === sprint.id
-      );
+      const { data: sprintWorkItems } = await fetchAllRows(itemsQuery);
 
       let projectSettings: any = null;
       if (sprint.project_id) {
@@ -170,30 +225,7 @@ export class SprintRelationalService {
         }
       }
 
-      const completedStatusSet = getCompletedStatusSet(projectSettings?.statuses);
-      const totalTasks = matchingItems.length;
-      const completedTasks = matchingItems.filter((it: any) =>
-        isItemCompleted(it.status, completedStatusSet)
-      ).length;
-
-      const committedPoints =
-        (sprint.committed_points && sprint.committed_points > 0)
-          ? sprint.committed_points
-          : calculateSprintLeafPoints(matchingItems as any, projectSettings);
-
-      const completedItems = matchingItems.filter((it: any) =>
-        isItemCompleted(it.status, completedStatusSet)
-      );
-      const completedPoints = calculateSprintLeafPoints(completedItems as any, projectSettings);
-
-      return {
-        total_tasks: totalTasks,
-        completed_tasks: completedTasks,
-        committed_points: committedPoints,
-        completed_points: completedPoints,
-        velocity: completedPoints,
-        closed_at: sprint.ends_at || sprint.updated_at || new Date().toISOString(),
-      };
+      return this.buildHistoricalSummaryFromRows(sprint, sprintWorkItems || [], projectSettings);
     } catch {
       return {
         total_tasks: 0,
@@ -329,10 +361,139 @@ export class SprintRelationalService {
       }
 
       const sprintRecords = ((data || []) as RelationalSprintRecord[]);
-      for (const record of sprintRecords) {
-        if (record.status === 'completed' && !record.metadata?.summary) {
-          const summary = await this.computeHistoricalSprintSummary(tenantId, record);
-          record.metadata = { ...(record.metadata || {}), summary };
+      const missingSummaryRecords = sprintRecords.filter(
+        (record) => record.status === 'completed' && !record.metadata?.summary
+      );
+
+      if (missingSummaryRecords.length > 0) {
+        // Batch-fetch work items and project settings once instead of N+1 sequential queries
+        const uniqueProjectIds = Array.from(
+          new Set(
+            missingSummaryRecords
+              .map((r) => r.project_id)
+              .filter((id): id is string => Boolean(id))
+          )
+        );
+        const allScopedToProjects = missingSummaryRecords.every((r) => Boolean(r.project_id));
+
+        const fetchBatchWorkItems = async (): Promise<{ data: any[]; ok: boolean }> => {
+          try {
+            let itemsQuery: any = supabaseAdmin
+              .from('work_items')
+              .select('id, parent_id, external_ref_id, status, sprint_id, metadata, project_id')
+              .eq('tenant_id', tenantId);
+            if (typeof itemsQuery.is === 'function') {
+              itemsQuery = itemsQuery.is('deleted_at', null);
+            }
+            if (allScopedToProjects && uniqueProjectIds.length === 1 && typeof itemsQuery.eq === 'function') {
+              itemsQuery = itemsQuery.eq('project_id', uniqueProjectIds[0]);
+            } else if (allScopedToProjects && uniqueProjectIds.length > 1 && typeof itemsQuery.in === 'function') {
+              itemsQuery = itemsQuery.in('project_id', uniqueProjectIds);
+            }
+            if (typeof itemsQuery.order === 'function') {
+              itemsQuery = itemsQuery.order('id', { ascending: true });
+            }
+            const { data: rows, error: rowsErr } = await fetchAllRows(itemsQuery);
+            if (rowsErr) return { data: [], ok: false };
+            return { data: rows || [], ok: true };
+          } catch {
+            return { data: [], ok: false };
+          }
+        };
+
+        const fetchBatchProjectSettings = async (): Promise<{ map: Map<string, any>; ok: boolean }> => {
+          const settingsMap = new Map<string, any>();
+          if (uniqueProjectIds.length === 0) return { map: settingsMap, ok: true };
+          try {
+            let projQuery: any = supabaseAdmin
+              .from('projects')
+              .select('id, settings')
+              .eq('tenant_id', tenantId);
+            if (typeof projQuery.in === 'function') {
+              projQuery = projQuery.in('id', uniqueProjectIds);
+            }
+            const { data: projRows, error: projErr } = await projQuery;
+            if (projErr || !Array.isArray(projRows)) {
+              return { map: settingsMap, ok: false };
+            }
+            for (const p of projRows) {
+              if (p?.id) settingsMap.set(p.id, p.settings);
+            }
+            return { map: settingsMap, ok: true };
+          } catch {
+            // Non-fatal for display; callers skip persisting summaries when ok is false
+            return { map: settingsMap, ok: false };
+          }
+        };
+
+        const [batchItemsResult, projectSettingsResult] = await Promise.all([
+          fetchBatchWorkItems(),
+          fetchBatchProjectSettings(),
+        ]);
+
+        const persistTasks: Promise<unknown>[] = [];
+        if (batchItemsResult.ok) {
+          for (const record of missingSummaryRecords) {
+            const hasAuthoritativeSettings =
+              !record.project_id ||
+              (projectSettingsResult.ok && projectSettingsResult.map.has(record.project_id));
+            const projectSettings = record.project_id
+              ? projectSettingsResult.map.get(record.project_id)
+              : null;
+            const summary = this.buildHistoricalSummaryFromRows(
+              record,
+              batchItemsResult.data,
+              projectSettings
+            );
+            const nextMetadata = { ...(record.metadata || {}), summary };
+            record.metadata = nextMetadata;
+
+            // Only persist summary when all required inputs were fetched cleanly and we have
+            // an optimistic concurrency token (updated_at) so concurrent sprint edits are never clobbered.
+            if (
+              options?.allowBackfill !== false &&
+              hasAuthoritativeSettings &&
+              Boolean(record.updated_at)
+            ) {
+              try {
+                const sprintTable = supabaseAdmin.from('sprints');
+                if (sprintTable && typeof sprintTable.update === 'function') {
+                  let updChain: any = sprintTable
+                    .update({ metadata: nextMetadata })
+                    .eq('tenant_id', tenantId)
+                    .eq('id', record.id);
+                  if (typeof updChain?.eq === 'function') {
+                    updChain = updChain
+                      .eq('status', 'completed')
+                      .eq('updated_at', record.updated_at);
+                  }
+                  if (typeof updChain?.is === 'function') {
+                    updChain = updChain.is('metadata->summary', null);
+                  }
+                  if (updChain && typeof updChain.then === 'function') {
+                    // Compatibility fallback: summary persistence is an opportunistic read-through
+                    // cache backfill; tolerating write errors keeps GET /api/v1/sprints succeeding.
+                    persistTasks.push(
+                      Promise.resolve(updChain)
+                        .then((res: any) => {
+                          if (res?.error) {
+                            console.warn(`Failed to persist summary for sprint ${record.id}:`, res.error.message);
+                          }
+                        })
+                        .catch(() => {
+                          // Non-fatal in test doubles or transient DB errors
+                        })
+                    );
+                  }
+                }
+              } catch {
+                // Compatibility fallback for unit test doubles without update()
+              }
+            }
+          }
+        }
+        if (persistTasks.length > 0) {
+          await Promise.allSettled(persistTasks);
         }
       }
 

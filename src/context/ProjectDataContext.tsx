@@ -2,7 +2,7 @@
 
 import React, { createContext, useContext, ReactNode, useEffect } from 'react';
 import { WorkItem, ProjectSettings } from '@/types/tracker';
-import { useProjectItems, UseProjectItemsOptions, UseProjectItemsResult } from '@/hooks/useProjectItems';
+import { useProjectItems, UseProjectItemsOptions, UseProjectItemsResult, dedupeItemsById } from '@/hooks/useProjectItems';
 import { DEFAULT_PROJECT_SETTINGS, normalizeProjectSettings } from '@/hooks/useProjectSettings';
 
 export type WorkItemCard = WorkItem;
@@ -353,73 +353,109 @@ export function syncOptimisticCreationToCache(
   }
 }
 
-let hasPreloadedPortfolio = false;
+const preloadedPortfolioTenants = new Set<string>();
+const inFlightPortfolioPreloads = new Map<string, Promise<void>>();
 
 /** Resets preload guard (useful in test suites) */
 export function resetPortfolioPreloadState(): void {
-  hasPreloadedPortfolio = false;
+  preloadedPortfolioTenants.clear();
+  inFlightPortfolioPreloads.clear();
+}
+
+/**
+ * Partitions an already-fetched cross-project items payload into per-project
+ * cache entries and marks the tenant as preloaded so subsequent views skip
+ * issuing a redundant full portfolio GET /api/v1/items request.
+ */
+export function hydratePortfolioProjectCaches(
+  items: WorkItemCard[],
+  latestAt: string,
+  tenantSlug?: string,
+  isPartial = true
+): void {
+  const tenantKey = tenantSlug || '__default__';
+  preloadedPortfolioTenants.add(tenantKey);
+
+  const grouped = new Map<string, WorkItemCard[]>();
+  for (const item of dedupeItemsById(items)) {
+    if (isPartial && item.status === 'complete') continue;
+    if (!item.project_id) continue;
+    const list = grouped.get(item.project_id) || [];
+    list.push(item);
+    grouped.set(item.project_id, list);
+  }
+
+  for (const [projId, projItems] of grouped.entries()) {
+    const existing = getProjectCache(projId, tenantSlug);
+    if (!existing) {
+      setProjectCache(
+        projId,
+        {
+          items: projItems,
+          settings: DEFAULT_PROJECT_SETTINGS,
+          latestAt,
+          tenantSlug,
+          isPartial,
+          hasSchema: false,
+        },
+        undefined,
+        tenantSlug
+      );
+    }
+  }
 }
 
 /**
  * Triggers a background fetch on initial workspace mount for active cross-project
  * items (status != 'complete') so initial switches across portfolio projects resolve
- * directly from the client cache with zero skeleton flash.
+ * directly from the client cache with zero skeleton flash. Deduplicates concurrent
+ * calls per tenant.
  */
 export async function preloadPortfolioItems(tenantSlug?: string): Promise<void> {
-  if (hasPreloadedPortfolio || typeof window === 'undefined') return;
-  hasPreloadedPortfolio = true;
+  if (typeof window === 'undefined') return;
+  const tenantKey = tenantSlug || '__default__';
+  if (preloadedPortfolioTenants.has(tenantKey)) return;
 
-  try {
-    const params = new URLSearchParams();
-    params.set('all_projects', 'true');
-    params.set('status_filter', 'active');
-    if (tenantSlug) params.set('tenant_slug', tenantSlug);
-
-    const headers: Record<string, string> = {};
-    if (tenantSlug) headers['x-tenant-slug'] = tenantSlug;
-
-    const res = await fetch(`/api/v1/items?${params.toString()}`, {
-      credentials: 'include',
-      headers,
-    });
-    if (!res.ok) return;
-
-    const data = await res.json();
-    const items = (data.items || []) as WorkItemCard[];
-    const latestAt = data.latest_at || new Date().toISOString();
-
-    // Group items by project_id
-    const grouped = new Map<string, WorkItemCard[]>();
-    for (const item of items) {
-      if (item.status === 'complete') continue;
-      if (!item.project_id) continue;
-      const list = grouped.get(item.project_id) || [];
-      list.push(item);
-      grouped.set(item.project_id, list);
-    }
-
-    // Populate cache for each project_id
-    for (const [projId, projItems] of grouped.entries()) {
-      const existing = getProjectCache(projId, tenantSlug);
-      if (!existing) {
-        setProjectCache(
-          projId,
-          {
-            items: projItems,
-            settings: DEFAULT_PROJECT_SETTINGS,
-            latestAt,
-            tenantSlug,
-            isPartial: true,
-            hasSchema: false,
-          },
-          undefined,
-          tenantSlug
-        );
-      }
-    }
-  } catch {
-    // Non-blocking background preload silently ignores failures
+  const existingInFlight = inFlightPortfolioPreloads.get(tenantKey);
+  if (existingInFlight) {
+    return existingInFlight;
   }
+
+  preloadedPortfolioTenants.add(tenantKey);
+
+  const promise = (async () => {
+    try {
+      const params = new URLSearchParams();
+      params.set('all_projects', 'true');
+      if (tenantSlug) params.set('tenant_slug', tenantSlug);
+
+      const headers: Record<string, string> = {};
+      if (tenantSlug) headers['x-tenant-slug'] = tenantSlug;
+
+      const res = await fetch(`/api/v1/items?${params.toString()}`, {
+        credentials: 'include',
+        headers,
+      });
+      if (!res.ok) {
+        preloadedPortfolioTenants.delete(tenantKey);
+        return;
+      }
+
+      const data = await res.json();
+      const items = (data.items || []) as WorkItemCard[];
+      const latestAt = data.latest_at || new Date().toISOString();
+
+      hydratePortfolioProjectCaches(items, latestAt, tenantSlug, true);
+    } catch {
+      preloadedPortfolioTenants.delete(tenantKey);
+      // Non-blocking background preload silently ignores failures
+    } finally {
+      inFlightPortfolioPreloads.delete(tenantKey);
+    }
+  })();
+
+  inFlightPortfolioPreloads.set(tenantKey, promise);
+  return promise;
 }
 
 /**
@@ -447,7 +483,7 @@ export async function prefetchProjectData(projectIdOrSlug: string, tenantSlug?: 
     });
     if (res.ok) {
       const data = await res.json();
-      const items = (data.items || []) as WorkItemCard[];
+      const items = dedupeItemsById((data.items || []) as WorkItemCard[]);
       const latestAt = data.latest_at || new Date().toISOString();
       const projId = data.project?.id || projectIdOrSlug;
       const projSlug = data.project?.slug || projectIdOrSlug;

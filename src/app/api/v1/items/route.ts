@@ -36,46 +36,22 @@ import {
   executeNonBlockingCompletionSideEffects,
   hasVerifiedDbArtifactProvenance,
 } from '@/lib/service-refusal-server';
+import { fetchAllRows } from '@/lib/services/postgrest-pagination';
 
 /**
- * Automatically pages through Supabase PostgREST queries in 1000-row chunks
- * to bypass the default 1000-row ceiling. Falls back to direct awaiting if .range()
- * is not supported (e.g. in unit test mock environments).
+ * Applies a deterministic `(order_index ASC, id ASC)` sort order for stable
+ * offset pagination across ties. Safely tolerates unit test mocks whose `.order()`
+ * returns a terminal promise instead of a chainable builder.
  */
-async function fetchAllRows<T = any>(queryBuilder: any): Promise<{ data: T[]; error: any }> {
-  if (!queryBuilder) {
-    return { data: [], error: null };
+function applyDeterministicItemOrder(queryBuilder: any): any {
+  if (!queryBuilder || typeof queryBuilder.order !== 'function') {
+    return queryBuilder;
   }
-
-  if (typeof queryBuilder.range !== 'function') {
-    const res = await queryBuilder;
-    if (res?.error) return { data: [], error: res.error };
-    return { data: (res?.data || []) as T[], error: null };
+  const ordered = queryBuilder.order('order_index', { ascending: true });
+  if (ordered && typeof ordered.order === 'function') {
+    return ordered.order('id', { ascending: true });
   }
-
-  const CHUNK_SIZE = 1000;
-  let allData: T[] = [];
-  let from = 0;
-  let hasMore = true;
-
-  while (hasMore) {
-    const chunkQuery = queryBuilder.range(from, from + CHUNK_SIZE - 1);
-    const { data, error } = await chunkQuery;
-    if (error) {
-      return { data: allData, error };
-    }
-    if (!data || data.length === 0) {
-      break;
-    }
-    allData.push(...data);
-    if (data.length < CHUNK_SIZE) {
-      hasMore = false;
-    } else {
-      from += CHUNK_SIZE;
-    }
-  }
-
-  return { data: allData, error: null };
+  return ordered;
 }
 
 /**
@@ -444,30 +420,34 @@ export async function GET(req: NextRequest) {
       touchQuery = touchQuery.limit(1);
     }
 
-    let touchData: any = null;
-    if (typeof touchQuery.maybeSingle === 'function') {
-      const res = await touchQuery.maybeSingle();
-      touchData = res?.data;
-    } else if (typeof touchQuery.single === 'function') {
-      const res = await touchQuery.single().catch(() => ({ data: null }));
-      touchData = res?.data;
-    } else if (typeof touchQuery.then === 'function') {
-      const res = await touchQuery.catch(() => ({ data: null }));
-      touchData = Array.isArray(res?.data) ? res.data[0] : res?.data;
-    }
+    const execTouchQuery = async (q: any): Promise<any> => {
+      if (typeof q.maybeSingle === 'function') {
+        const res = await q.maybeSingle();
+        return res?.data ?? null;
+      }
+      if (typeof q.single === 'function') {
+        const res = await q.single().catch(() => ({ data: null }));
+        return res?.data ?? null;
+      }
+      if (typeof q.then === 'function') {
+        const res = await q.catch(() => ({ data: null }));
+        return Array.isArray(res?.data) ? res.data[0] : res?.data ?? null;
+      }
+      return null;
+    };
 
-    // Check projects updated_at as well for schema/status changes
+    // Check projects updated_at as well for schema/status changes (in parallel with work_items touch query)
     let projTouchQuery: any = supabaseAdmin
       .from('projects')
       .select('updated_at')
       .eq('tenant_id', authCtx.tenant.id);
     if (typeof projTouchQuery.order === 'function') projTouchQuery = projTouchQuery.order('updated_at', { ascending: false });
     if (typeof projTouchQuery.limit === 'function') projTouchQuery = projTouchQuery.limit(1);
-    const { data: projTouchData } = typeof projTouchQuery.maybeSingle === 'function'
-      ? await projTouchQuery.maybeSingle()
-      : typeof projTouchQuery.single === 'function'
-      ? await projTouchQuery.single().catch(() => ({ data: null }))
-      : { data: null };
+
+    const [touchData, projTouchData] = await Promise.all([
+      execTouchQuery(touchQuery),
+      execTouchQuery(projTouchQuery),
+    ]);
 
     const projMs = projTouchData?.updated_at ? new Date(projTouchData.updated_at).getTime() : 0;
     const itemMs = touchData?.updated_at ? new Date(touchData.updated_at).getTime() : 0;
@@ -479,6 +459,19 @@ export async function GET(req: NextRequest) {
       'Last-Modified': latestTouch.toUTCString(),
       'Cache-Control': 'private, no-cache',
     };
+
+    // Short-circuit HTTP 304 before querying full project settings, sprints, or work items
+    const clientTimestamp = updatedSince || ifModifiedSince;
+    if (clientTimestamp) {
+      const clientTime = new Date(clientTimestamp).getTime();
+      const compareTime = updatedSince ? itemMs : maxPortfolioTouchMs;
+      if (!isNaN(clientTime) && compareTime <= clientTime && compareTime > 0) {
+        return new Response(null, {
+          status: 304,
+          headers: responseHeaders,
+        });
+      }
+    }
 
     // Build project completion sets and authoritative sprint retention scopes.
     // Relational sprint rows (including completed and workspace-wide rows) take precedence
@@ -580,18 +573,6 @@ export async function GET(req: NextRequest) {
       return isNaN(updatedMs) || updatedMs < portfolioCadenceCutoffMs;
     };
 
-    const clientTimestamp = updatedSince || ifModifiedSince;
-    if (clientTimestamp) {
-      const clientTime = new Date(clientTimestamp).getTime();
-      const compareTime = updatedSince ? itemMs : maxPortfolioTouchMs;
-      if (!isNaN(clientTime) && compareTime <= clientTime && compareTime > 0) {
-        return new Response(null, {
-          status: 304,
-          headers: responseHeaders,
-        });
-      }
-    }
-
     if (updatedSince) {
       let deltaQuery: any = supabaseAdmin
         .from('work_items')
@@ -607,9 +588,7 @@ export async function GET(req: NextRequest) {
       if (typeFilter && typeof deltaQuery.eq === 'function') {
         deltaQuery = deltaQuery.eq('item_type', typeFilter);
       }
-      if (typeof deltaQuery.order === 'function') {
-        deltaQuery = deltaQuery.order('order_index', { ascending: true });
-      }
+      deltaQuery = applyDeterministicItemOrder(deltaQuery);
 
       const { data: rawDeltaRows, error: deltaErr } = await fetchAllRows<WorkItem>(deltaQuery);
       if (deltaErr) {
@@ -663,9 +642,9 @@ export async function GET(req: NextRequest) {
     if (typeof itemsQuery.is === 'function') {
       itemsQuery = itemsQuery.is('deleted_at', null);
     }
-    itemsQuery = itemsQuery.order('order_index', { ascending: true });
     if (statusFilter) itemsQuery = itemsQuery.eq('status', statusFilter);
     if (typeFilter) itemsQuery = itemsQuery.eq('item_type', typeFilter);
+    itemsQuery = applyDeterministicItemOrder(itemsQuery);
 
     const { data: rawItems, error: itemsErr } = await fetchAllRows<WorkItem>(itemsQuery);
     if (itemsErr) {
@@ -859,6 +838,19 @@ export async function GET(req: NextRequest) {
     'Cache-Control': 'private, no-cache',
   };
 
+  // Short-circuit HTTP 304 before querying sprints or full work items
+  const clientTimestamp = updatedSince || ifModifiedSince;
+  if (clientTimestamp) {
+    const clientTime = new Date(clientTimestamp).getTime();
+    const compareTime = maxTouchMs;
+    if (!isNaN(clientTime) && compareTime <= clientTime && compareTime > 0) {
+      return new Response(null, {
+        status: 304,
+        headers: responseHeaders,
+      });
+    }
+  }
+
   // Sprint lifecycle-aware cold partitioning:
   // Active and future/planned/unplanned sprint tasks (including workspace-wide sprints) are never cold.
   // Relational sprint rows (including completed rows) take precedence over stale settings copies.
@@ -914,18 +906,6 @@ export async function GET(req: NextRequest) {
     return isNaN(updatedMs) || updatedMs < projectCadenceCutoffMs;
   };
 
-  const clientTimestamp = updatedSince || ifModifiedSince;
-  if (clientTimestamp) {
-    const clientTime = new Date(clientTimestamp).getTime();
-    const compareTime = maxTouchMs;
-    if (!isNaN(clientTime) && compareTime <= clientTime && compareTime > 0) {
-      return new Response(null, {
-        status: 304,
-        headers: responseHeaders,
-      });
-    }
-  }
-
   // Incremental Delta Logic
   if (updatedSince) {
     let deltaQuery: any = supabaseAdmin
@@ -943,9 +923,7 @@ export async function GET(req: NextRequest) {
     if (typeFilter && typeof deltaQuery.eq === 'function') {
       deltaQuery = deltaQuery.eq('item_type', typeFilter);
     }
-    if (typeof deltaQuery.order === 'function') {
-      deltaQuery = deltaQuery.order('order_index', { ascending: true });
-    }
+    deltaQuery = applyDeterministicItemOrder(deltaQuery);
 
     const { data: rawDeltaRows, error: deltaErr } = await fetchAllRows<WorkItem>(deltaQuery);
     if (deltaErr) {
@@ -1028,10 +1006,9 @@ export async function GET(req: NextRequest) {
     itemsQuery = itemsQuery.is('deleted_at', null);
   }
 
-  itemsQuery = itemsQuery.order('order_index', { ascending: true });
-
   if (statusFilter) itemsQuery = itemsQuery.eq('status', statusFilter);
   if (typeFilter) itemsQuery = itemsQuery.eq('item_type', typeFilter);
+  itemsQuery = applyDeterministicItemOrder(itemsQuery);
 
   const { data: rawItems, error: itemsErr } = await fetchAllRows<WorkItem>(itemsQuery);
 
