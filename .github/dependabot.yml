@@ -25,6 +25,15 @@ updates:
       - dependency-name: '*'
         update-types:
           - version-update:semver-major
+      - dependency-name: 'react-native'
+        update-types:
+          - version-update:semver-minor
+      - dependency-name: 'react-native-web'
+        update-types:
+          - version-update:semver-minor
+      - dependency-name: 'lucide-react'
+        update-types:
+          - version-update:semver-minor
 
   - package-ecosystem: github-actions
     directory: /
