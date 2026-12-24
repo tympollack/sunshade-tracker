@@ -35,6 +35,23 @@ const ALIAS_PREFIX = 'sunshade_project_alias_';
 const projectCacheMap = new Map<string, ProjectCacheEntry>();
 // Slug-to-id and id-to-slug alias mappings
 const projectAliasMap = new Map<string, string>();
+// Tenants verified as authorized in this tab's JS runtime (never persisted across reloads)
+const authorizedTenantSessions = new Set<string>();
+
+export function isTenantSessionAuthorized(tenantSlug?: string): boolean {
+  if (!tenantSlug) return false;
+  return authorizedTenantSessions.has(tenantSlug);
+}
+
+export function markTenantSessionAuthorized(tenantSlug?: string): void {
+  if (!tenantSlug) return;
+  authorizedTenantSessions.add(tenantSlug);
+}
+
+export function revokeTenantSessionAuthorized(tenantSlug?: string): void {
+  if (!tenantSlug) return;
+  authorizedTenantSessions.delete(tenantSlug);
+}
 
 function safeGetStorage(): Storage | null {
   if (typeof window === 'undefined') return null;
@@ -266,6 +283,7 @@ export function setProjectCache(
 export function clearProjectCache(): void {
   projectCacheMap.clear();
   projectAliasMap.clear();
+  authorizedTenantSessions.clear();
 
   const storage = safeGetStorage();
   if (storage) {

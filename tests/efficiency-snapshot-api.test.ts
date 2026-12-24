@@ -122,6 +122,8 @@ describe('Efficiency Snapshot API, Rollup Aggregation & ETag 304', () => {
       [mockProject.id, resolveProjectCompletionStatuses(mockProject.settings)],
     ]);
     const configVersion = computeEfficiencyConfigVersion({
+      tenantName: mockTenant.name,
+      tenantTier: mockTenant.tier,
       projects: [mockProject],
       projectCompletionMap: completionMap,
     });
@@ -248,6 +250,8 @@ describe('Efficiency Snapshot API, Rollup Aggregation & ETag 304', () => {
       [mockProject.id, resolveProjectCompletionStatuses(mockProject.settings)],
     ]);
     const configVersion = computeEfficiencyConfigVersion({
+      tenantName: mockTenant.name,
+      tenantTier: mockTenant.tier,
       projects: [mockProject],
       projectCompletionMap: completionMap,
     });
@@ -513,7 +517,7 @@ describe('Efficiency Snapshot API, Rollup Aggregation & ETag 304', () => {
       }
       if (table === 'work_items') {
         return {
-          select: (_cols: string, opts?: any) => {
+          select: (cols: string, opts?: any) => {
             if (opts?.head) {
               return {
                 eq: () => ({
@@ -521,7 +525,19 @@ describe('Efficiency Snapshot API, Rollup Aggregation & ETag 304', () => {
                 }),
               };
             }
-            throw new Error('Should not scan work_items rows when rollups are clean');
+            // Allow scoped activity-month lookup (created_at/updated_at in window), still reject full scans
+            if (cols === 'id, project_id, created_at, updated_at') {
+              return {
+                eq: () => ({
+                  is: () => ({
+                    or: () => ({
+                      order: async () => ({ data: [], error: null }),
+                    }),
+                  }),
+                }),
+              };
+            }
+            throw new Error('Should not scan full work_items rows when rollups are clean');
           },
         };
       }
@@ -577,6 +593,8 @@ describe('Efficiency Snapshot API, Rollup Aggregation & ETag 304', () => {
       [mockProject.id, resolveProjectCompletionStatuses(mockProject.settings)],
     ]);
     const configVersion = computeEfficiencyConfigVersion({
+      tenantName: mockTenant.name,
+      tenantTier: mockTenant.tier,
       projects: [mockProject],
       projectCompletionMap: completionMap,
     });

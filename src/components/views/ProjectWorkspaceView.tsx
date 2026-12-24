@@ -70,11 +70,15 @@ import {
   setProjectCache,
   clearProjectCache,
   hydratePortfolioProjectCaches,
+  isTenantSessionAuthorized,
+  markTenantSessionAuthorized,
   preloadPortfolioItems,
+  revokeTenantSessionAuthorized,
   syncOptimisticMutationToCache,
 } from '@/context/ProjectDataContext';
 import {
   applyDeltaToStore,
+  clearTenantStore,
   isWorkItemStoreAvailable,
   replaceScopeWorkItems,
 } from '@/lib/cache/workItemStore';
@@ -152,7 +156,9 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     initialTab: typeof searchParams?.tab === 'string' ? searchParams.tab : null,
   });
 
-  const initialCache = getProjectCache(projectSlug, tenantSlug);
+  const initialCache = isTenantSessionAuthorized(tenantSlug)
+    ? getProjectCache(projectSlug, tenantSlug)
+    : undefined;
 
   const syncFilterToUrl = useCallback((key: string, value: string | string[] | null) => {
     if (typeof window === 'undefined') return;
@@ -661,9 +667,11 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     }
   }, [tenantSlug]);
 
-  // Synchronize state immediately if projectSlug changes to a cached project
+  // Synchronize state immediately if projectSlug changes to a cached project within an authorized session
   useEffect(() => {
-    const cached = !isOverviewSlug ? getProjectCache(projectSlug, tenantSlug) : undefined;
+    const isAuthorized = isTenantSessionAuthorized(tenantSlug);
+    const cached =
+      !isOverviewSlug && isAuthorized ? getProjectCache(projectSlug, tenantSlug) : undefined;
     if (cached) {
       _setItems(cached.items);
       _setProjectSettings(cached.settings);
@@ -684,8 +692,8 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       setItemsLoadedKey(null);
       setSchemaLoadedKey(null);
 
-      // Durable SWR fallback: hydrate immediately from IndexedDB on full reload
-      if (!isOverviewSlug && tenantSlug && isWorkItemStoreAvailable()) {
+      // Durable SWR fallback: hydrate from IndexedDB only once membership is authorized in this tab
+      if (!isOverviewSlug && isAuthorized && tenantSlug && isWorkItemStoreAvailable()) {
         let cancelled = false;
         const cachedKey = `${tenantSlug}:${projectSlug}`;
         void hydrateFromStore({
@@ -695,6 +703,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
           isAllProjects,
         }).then((hydrated) => {
           if (cancelled || itemsLoadedKeyRef.current === cachedKey) return;
+          if (!isTenantSessionAuthorized(tenantSlug)) return;
           if (hydrated.hasCache && hydrated.cursor && hydrated.items.length > 0) {
             _setItems(dedupeItemsById(hydrated.items));
             itemsRef.current = dedupeItemsById(hydrated.items);
@@ -1658,6 +1667,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
 
       // 3. Process Work Items
       if (itemsRes.ok) {
+        markTenantSessionAuthorized(tenantSlug);
         const iData = await itemsRes.json();
         const nextItems = dedupeItemsById(iData.items || []);
         const preserveColdFromRace = !requestedCold && hasLoadedColdArchiveRef.current;
@@ -1728,8 +1738,22 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
             setColdBacklogCount(iData.cold_backlog_count);
           }
         }
-      } else if (itemsRes.status === 401) {
-        setFetchError('Session expired. Please sign in again.');
+      } else if (itemsRes.status === 401 || itemsRes.status === 403) {
+        revokeTenantSessionAuthorized(tenantSlug);
+        clearProjectCache();
+        if (tenantSlug && isWorkItemStoreAvailable()) {
+          void clearTenantStore(tenantSlug);
+        }
+        _setItems([]);
+        itemsRef.current = [];
+        itemsLoadedKeyRef.current = null;
+        setItemsLoadedKey(null);
+        setSchemaLoadedKey(null);
+        setFetchError(
+          itemsRes.status === 401
+            ? 'Session expired. Please sign in again.'
+            : 'Unauthorized: You no longer have access to this workspace.'
+        );
       } else {
         const err = await itemsRes.json().catch(() => ({}));
         setFetchError(err.error || `Failed to load items (${itemsRes.status})`);
