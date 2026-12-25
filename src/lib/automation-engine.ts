@@ -667,6 +667,7 @@ export interface ExecuteAutomationsOptions {
   source?: string;
   event_type?: string;
   payload?: Record<string, any>;
+  crossProjectDepth?: number;
 }
 
 export interface ExecuteAutomationsResult {
@@ -1306,6 +1307,38 @@ export async function executeProjectAutomations(
 
             if (!result.updatedItems.some((u) => u.id === item.id)) {
               result.updatedItems.push(item);
+            }
+          } else if (actionType === 'emit_cross_project_event') {
+            const targetProjectSlug = String((action as any).target_project_slug || '').trim();
+            const emittedEvent = String((action as any).event || '').trim();
+            if (!targetProjectSlug || !emittedEvent) continue;
+
+            const { emitCrossProjectEvent } = await import('@/lib/automation/crossProjectBus');
+            const busResult = await emitCrossProjectEvent({
+              tenantId,
+              sourceProjectId: projectId,
+              targetProjectSlug,
+              event: emittedEvent,
+              payload: (action as any).payload || {},
+              contextItem,
+              actorId,
+              actorName,
+              depth: options.crossProjectDepth ?? 0,
+              interpolateFn: interpolate,
+              executeAutomationsFn: executeProjectAutomations,
+            });
+
+            if (busResult.dispatched) {
+              result.createdItems.push(...busResult.createdItems);
+              for (const u of busResult.updatedItems) {
+                if (!result.updatedItems.some((ex) => ex.id === u.id)) {
+                  result.updatedItems.push(u);
+                }
+              }
+            } else if (busResult.error) {
+              console.warn(
+                `[tracker:automation] Cross-project event skipped in rule "${rule.name || rule.id}": ${busResult.error}`
+              );
             }
           }
         } catch (actionErr) {
