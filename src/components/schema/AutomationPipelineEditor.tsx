@@ -15,6 +15,7 @@ import {
   Sparkles,
   Sliders,
   Check,
+  Package,
 } from 'lucide-react';
 import type {
   ProjectSettings,
@@ -25,6 +26,7 @@ import type {
   HierarchyLevel,
 } from '@/types/tracker';
 import { TokenCatalogPopover } from './TokenCatalogPopover';
+import { RecipeExportModal } from './RecipeExportModal';
 
 export const EVENT_TYPES = [
   {
@@ -96,13 +98,16 @@ export interface AutomationPipelineEditorProps {
   settings: ProjectSettings;
   onChange: (updatedSettings: ProjectSettings) => void;
   readOnly?: boolean;
+  tenantSlug?: string;
 }
 
 export function AutomationPipelineEditor({
   settings,
   onChange,
   readOnly = false,
+  tenantSlug,
 }: AutomationPipelineEditorProps) {
+  const [exportRule, setExportRule] = useState<AutomationRule | null>(null);
   const rules = useMemo<AutomationRule[]>(() => {
     return Array.isArray(settings.automations) ? settings.automations : [];
   }, [settings.automations]);
@@ -525,6 +530,19 @@ export function AutomationPipelineEditor({
                         />
                       </div>
                     </label>
+
+                    {!readOnly && (
+                      <button
+                        type="button"
+                        onClick={() => setExportRule(rule)}
+                        data-testid={`export-rule-recipe-${ruleId}`}
+                        className="p-1.5 rounded-lg text-slate-400 hover:text-emerald-300 hover:bg-emerald-950/30 transition-colors"
+                        title="Export as Recipe"
+                        aria-label={`Export ${rule.name || ruleId} as Recipe`}
+                      >
+                        <Package className="w-3.5 h-3.5" />
+                      </button>
+                    )}
 
                     {!readOnly && (
                       <button
@@ -1311,6 +1329,13 @@ export function AutomationPipelineEditor({
           })}
         </div>
       )}
+
+      <RecipeExportModal
+        isOpen={Boolean(exportRule)}
+        rule={exportRule}
+        tenantSlug={tenantSlug}
+        onClose={() => setExportRule(null)}
+      />
     </div>
   );
 }

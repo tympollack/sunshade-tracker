@@ -49,6 +49,7 @@ export interface ProjectSchemaEditorProps {
   readOnly?: boolean;
   hideValidationBanner?: boolean;
   locale?: string;
+  tenantSlug?: string;
 }
 
 export function ProjectSchemaEditor({
@@ -58,6 +59,7 @@ export function ProjectSchemaEditor({
   readOnly = false,
   hideValidationBanner = false,
   locale,
+  tenantSlug,
 }: ProjectSchemaEditorProps) {
   const effectiveLocale =
     locale || (typeof navigator !== 'undefined' ? navigator.language : undefined);
@@ -642,6 +644,7 @@ export function ProjectSchemaEditor({
         settings={settings}
         onChange={onChange}
         readOnly={readOnly}
+        tenantSlug={tenantSlug}
       />
     </div>
   );
