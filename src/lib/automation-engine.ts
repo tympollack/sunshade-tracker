@@ -4,10 +4,14 @@ import { supabaseAdmin } from '@/lib/db';
 import { computeChangedFields, recordBulkAuditLogs } from '@/lib/audit-log';
 import { isUuid, isMissingSprintIdColumnError } from '@/lib/bulk-items';
 import { matchesCondition } from '@/lib/automation/predicateEvaluator';
+import { evaluateTransitionGuards } from '@/lib/automation/guardEvaluator';
+import { executeNonBlockingCompletionSideEffects } from '@/lib/service-refusal-server';
 import {
   DEFAULT_GITHUB_AUTOMATIONS,
   resolveWorkflowStatus,
 } from '@/lib/seeds/defaultAutomations';
+
+const MAX_TRANSITION_DEPTH = 2;
 import {
   formatCiBugRefId,
   sanitizeLogSecrets,
@@ -688,6 +692,7 @@ export interface ExecuteAutomationsOptions {
   source?: string;
   event_type?: string;
   payload?: Record<string, any>;
+  transitionDepth?: number;
 }
 
 export interface ExecuteAutomationsResult {
@@ -882,7 +887,18 @@ export async function provisionCiFailureBugItem(options: {
 export async function executeProjectAutomations(
   options: ExecuteAutomationsOptions
 ): Promise<ExecuteAutomationsResult | void> {
-  const { tenantId, projectId, settings, items = [], itemMutationSnapshots, actorId, actorName, eventType: explicitEventType, eventPayload } = options;
+  const {
+    tenantId,
+    projectId,
+    settings,
+    items = [],
+    itemMutationSnapshots,
+    actorId,
+    actorName,
+    eventType: explicitEventType,
+    eventPayload,
+    transitionDepth = 0,
+  } = options;
   const result: ExecuteAutomationsResult = {
     executedRuleIds: [],
     updatedItems: [],
@@ -1056,6 +1072,7 @@ export async function executeProjectAutomations(
               nextMetadata.approval_badges = existingBadges;
             }
             item.metadata = nextMetadata;
+            contextItem.metadata = nextMetadata;
 
             if (item.id && supabaseAdmin && typeof supabaseAdmin.from === 'function') {
               let updateBuilder: any = supabaseAdmin
@@ -1313,6 +1330,7 @@ export async function executeProjectAutomations(
 
             const nextMetadata = { ...(item.metadata || {}), ...patchedFields };
             item.metadata = nextMetadata;
+            contextItem.metadata = nextMetadata;
 
             if (item.id && supabaseAdmin && typeof supabaseAdmin.from === 'function') {
               let updateBuilder: any = supabaseAdmin
@@ -1341,22 +1359,63 @@ export async function executeProjectAutomations(
           } else if (actionType === 'transition_status') {
             const rawTarget = String((action as any).status || '').trim();
             const interpolatedStatus = interpolate(rawTarget, contextItem).trim();
-            if (!interpolatedStatus) continue;
+            let nextStatus: string | null = interpolatedStatus || null;
+            const configuredStatuses = Array.isArray(settings?.statuses) ? settings.statuses : [];
 
-            let nextStatus = interpolatedStatus;
-            if (Array.isArray(settings?.statuses) && settings.statuses.length > 0) {
-              const exists = settings.statuses.some((s) => s?.id === nextStatus);
-              if (!exists && rawTarget.includes('staging_status')) {
+            if (!nextStatus) {
+              if (rawTarget.includes('staging_status')) {
                 nextStatus = resolveWorkflowStatus(settings, 'staging_status');
-              } else if (!exists && rawTarget.includes('review_status')) {
+              } else if (rawTarget.includes('review_status')) {
                 nextStatus = resolveWorkflowStatus(settings, 'review_status');
-              } else if (!exists && rawTarget.includes('blocked_status')) {
+              } else if (rawTarget.includes('blocked_status')) {
                 nextStatus = resolveWorkflowStatus(settings, 'blocked_status');
               }
             }
 
+            if (configuredStatuses.length > 0 && nextStatus) {
+              const exists = configuredStatuses.some((s) => s?.id === nextStatus);
+              if (!exists) {
+                if (rawTarget.includes('staging_status')) {
+                  nextStatus = resolveWorkflowStatus(settings, 'staging_status');
+                } else if (rawTarget.includes('review_status')) {
+                  nextStatus = resolveWorkflowStatus(settings, 'review_status');
+                } else if (rawTarget.includes('blocked_status')) {
+                  nextStatus = resolveWorkflowStatus(settings, 'blocked_status');
+                } else {
+                  nextStatus = null;
+                }
+              }
+            }
+
+            if (
+              !nextStatus ||
+              (configuredStatuses.length > 0 && !configuredStatuses.some((s) => s?.id === nextStatus))
+            ) {
+              console.warn(
+                '[tracker:automation] Skipping transition_status because resolved status is not configured in project settings:',
+                rule.name || rule.id,
+                interpolatedStatus || rawTarget
+              );
+              continue;
+            }
+
             const priorStatus = item.status;
             if (nextStatus !== priorStatus) {
+              const guardResult = evaluateTransitionGuards(item, nextStatus, settings);
+              if (!guardResult.allowed) {
+                console.warn(
+                  '[tracker:automation] Skipping transition_status blocked by project transition guard:',
+                  rule.name || rule.id,
+                  guardResult.violations.join('; ')
+                );
+                continue;
+              }
+
+              const priorSnapshot = {
+                ...item,
+                metadata: { ...(item.metadata || {}) },
+              };
+
               if (item.id && supabaseAdmin && typeof supabaseAdmin.from === 'function') {
                 let updateBuilder: any = supabaseAdmin
                   .from('work_items')
@@ -1378,7 +1437,8 @@ export async function executeProjectAutomations(
                 const { error: statusErr } = await updateBuilder;
                 if (statusErr) {
                   console.error(
-                    `[tracker:automation] Failed to transition status in rule "${rule.name || rule.id}":`,
+                    '[tracker:automation] Failed to transition status in rule:',
+                    rule.name || rule.id,
                     statusErr
                   );
                   continue;
@@ -1386,6 +1446,7 @@ export async function executeProjectAutomations(
               }
 
               item.status = nextStatus;
+              contextItem.status = nextStatus;
               if (item.id) {
                 await recordBulkAuditLogs([
                   {
@@ -1402,8 +1463,47 @@ export async function executeProjectAutomations(
                 ]).catch(() => {});
               }
 
+              const sideEffects = await executeNonBlockingCompletionSideEffects({
+                supabaseClient: supabaseAdmin,
+                tenantId,
+                priorItem: priorSnapshot,
+                updatedItem: item,
+                projectSettings: settings,
+              });
+              if (sideEffects?.item?.metadata && sideEffects.item.metadata !== item.metadata) {
+                item.metadata = sideEffects.item.metadata;
+                contextItem.metadata = sideEffects.item.metadata;
+              }
+
               if (!result.updatedItems.some((u) => u.id === item.id)) {
                 result.updatedItems.push(item);
+              }
+
+              if (transitionDepth < MAX_TRANSITION_DEPTH && settings?.automations?.length) {
+                const followUp = await executeProjectAutomations({
+                  tenantId,
+                  projectId,
+                  settings,
+                  items: [item],
+                  itemMutationSnapshots: [{ item, prior: priorSnapshot }],
+                  eventType: 'status_transition',
+                  actorId,
+                  actorName,
+                  transitionDepth: transitionDepth + 1,
+                });
+                if (followUp) {
+                  for (const ruleId of followUp.executedRuleIds || []) {
+                    if (!result.executedRuleIds.includes(ruleId)) {
+                      result.executedRuleIds.push(ruleId);
+                    }
+                  }
+                  for (const u of followUp.updatedItems || []) {
+                    if (!result.updatedItems.some((existing) => existing.id === u.id)) {
+                      result.updatedItems.push(u);
+                    }
+                  }
+                  result.createdItems.push(...(followUp.createdItems || []));
+                }
               }
             }
           } else if (actionType === 'add_comment') {
@@ -1422,14 +1522,15 @@ export async function executeProjectAutomations(
                 });
               if (commentErr) {
                 console.error(
-                  `[tracker:automation] Failed to insert comment in rule "${rule.name || rule.id}":`,
+                  '[tracker:automation] Failed to insert comment in rule:',
+                  rule.name || rule.id,
                   commentErr
                 );
               }
             }
           }
         } catch (actionErr) {
-          console.error(`[tracker:automation] Error executing action in rule "${rule.name || rule.id}":`, actionErr);
+          console.error('[tracker:automation] Error executing action in rule:', rule.name || rule.id, actionErr);
         }
       }
     }

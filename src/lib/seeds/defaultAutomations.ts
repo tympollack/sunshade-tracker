@@ -9,14 +9,20 @@ export type WorkflowStatusKey = 'staging_status' | 'review_status' | 'blocked_st
 export function resolveWorkflowStatus(
   settings: ProjectSettings | Record<string, any> | null | undefined,
   key: WorkflowStatusKey
-): string {
-  const configured = settings?.workflow?.[key];
-  if (typeof configured === 'string' && configured.trim().length > 0) {
-    return configured.trim();
-  }
-
+): string | null {
   const statuses: Array<{ id?: string; lifecycle_category?: string; is_completed?: boolean }> =
     Array.isArray(settings?.statuses) ? settings.statuses : [];
+  const hasStatuses = statuses.length > 0;
+  const isValidStatus = (candidate: string) =>
+    !hasStatuses || statuses.some((s) => s?.id === candidate);
+
+  const configured = settings?.workflow?.[key];
+  if (typeof configured === 'string' && configured.trim().length > 0) {
+    const trimmed = configured.trim();
+    if (isValidStatus(trimmed)) {
+      return trimmed;
+    }
+  }
 
   if (key === 'staging_status') {
     const byLifecycle = statuses.find((s) => s?.lifecycle_category === 'staging' && s?.id);
@@ -25,7 +31,7 @@ export function resolveWorkflowStatus(
     if (byId?.id) return byId.id;
     const firstCompleted = statuses.find((s) => s?.is_completed === true && s?.id);
     if (firstCompleted?.id) return firstCompleted.id;
-    return 'complete';
+    return hasStatuses ? null : 'complete';
   }
 
   if (key === 'review_status') {
@@ -35,12 +41,12 @@ export function resolveWorkflowStatus(
       ['in_review', 'review', 'code_review', 'peer_review'].includes(String(s?.id || '').toLowerCase())
     );
     if (byId?.id) return byId.id;
-    return 'in_review';
+    return hasStatuses ? null : 'in_review';
   }
 
   const blocked = statuses.find((s) => String(s?.id || '').toLowerCase() === 'blocked');
   if (blocked?.id) return blocked.id;
-  return 'blocked';
+  return hasStatuses ? null : 'blocked';
 }
 
 /**

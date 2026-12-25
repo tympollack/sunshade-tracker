@@ -10,19 +10,43 @@ let mockWorkItems: any[] = [];
 
 function createChainableQuery(rows: any[], tableName: string) {
   let filtered = [...rows];
+  let rangeBounds: [number, number] | null = null;
+  const resolveRows = () => {
+    if (rangeBounds) {
+      return filtered.slice(rangeBounds[0], rangeBounds[1] + 1);
+    }
+    return filtered;
+  };
   const q: any = {
     select: () => q,
     eq: (col: string, val: any) => {
       filtered = filtered.filter((r) => r[col] === val);
       return q;
     },
+    in: (col: string, vals: any[]) => {
+      filtered = filtered.filter((r) => vals.includes(r[col]));
+      return q;
+    },
     is: (col: string, val: any) => {
       filtered = filtered.filter((r) => (val === null ? r[col] === null || r[col] === undefined : r[col] === val));
       return q;
     },
-    maybeSingle: async () => ({ data: filtered[0] ?? null, error: null }),
-    single: async () => ({ data: filtered[0] ?? null, error: null }),
-    then: (resolve: any, reject: any) => Promise.resolve({ data: filtered, error: null }).then(resolve, reject),
+    order: (col: string, opts?: { ascending?: boolean }) => {
+      const asc = opts?.ascending !== false;
+      filtered = [...filtered].sort((a, b) => {
+        const av = String(a[col] ?? '');
+        const bv = String(b[col] ?? '');
+        return asc ? av.localeCompare(bv) : bv.localeCompare(av);
+      });
+      return q;
+    },
+    range: async (from: number, to: number) => ({
+      data: filtered.slice(from, to + 1),
+      error: null,
+    }),
+    maybeSingle: async () => ({ data: resolveRows()[0] ?? null, error: null }),
+    single: async () => ({ data: resolveRows()[0] ?? null, error: null }),
+    then: (resolve: any, reject: any) => Promise.resolve({ data: resolveRows(), error: null }).then(resolve, reject),
   };
   return q;
 }
@@ -267,5 +291,174 @@ describe('POST /api/v1/webhooks/github', () => {
         }),
       })
     );
+  });
+
+  it('ignores viewer-readable project.settings.github_webhook_secret', async () => {
+    mockTenants = [
+      {
+        id: 'tenant-sec',
+        slug: 'viewer-org',
+        name: 'Viewer Org',
+        tier: 'standard',
+        metadata: {},
+        deleted_at: null,
+      },
+    ];
+    mockProjects = [
+      {
+        id: 'proj-sec',
+        tenant_id: 'tenant-sec',
+        slug: 'alpha',
+        name: 'Alpha',
+        settings: {
+          github_repo: 'org/shared',
+          github_webhook_secret: 'viewer-exposed-secret',
+        },
+        deleted_at: null,
+      },
+    ];
+    const payload = {
+      action: 'opened',
+      repository: { full_name: 'org/shared' },
+      pull_request: { number: 7, title: 'Leak test', state: 'open', head: { ref: 'feat/TASK-1', sha: '111' } },
+    };
+    const raw = JSON.stringify(payload);
+    const res = await POST(
+      makeReq(payload, {
+        'x-github-event': 'pull_request',
+        'x-tenant-slug': 'viewer-org',
+        'x-hub-signature-256': sign(raw, 'viewer-exposed-secret'),
+      })
+    );
+    expect(res.status).toBe(401);
+    expect(mockTriggerAutomationEvent).not.toHaveBeenCalled();
+  });
+
+  it('authorizes only projects matching per-project webhook secrets in tenant.metadata', async () => {
+    mockTenants = [
+      {
+        id: 'tenant-shared',
+        slug: 'shared-org',
+        name: 'Shared Org',
+        tier: 'standard',
+        metadata: {
+          project_webhook_secrets: {
+            'proj-a': 'secret-a',
+            'proj-b': 'secret-b',
+          },
+        },
+        deleted_at: null,
+      },
+    ];
+    mockProjects = [
+      {
+        id: 'proj-a',
+        tenant_id: 'tenant-shared',
+        slug: 'proj-a',
+        name: 'Project A',
+        settings: { github_repo: 'org/monorepo' },
+        deleted_at: null,
+      },
+      {
+        id: 'proj-b',
+        tenant_id: 'tenant-shared',
+        slug: 'proj-b',
+        name: 'Project B',
+        settings: { github_repo: 'org/monorepo' },
+        deleted_at: null,
+      },
+    ];
+    mockWorkItems = [
+      {
+        id: 'item-a',
+        tenant_id: 'tenant-shared',
+        project_id: 'proj-a',
+        external_ref_id: 'TASK-SHARED-1',
+        status: 'in_progress',
+        title: 'Item A',
+        metadata: {},
+        deleted_at: null,
+      },
+      {
+        id: 'item-b',
+        tenant_id: 'tenant-shared',
+        project_id: 'proj-b',
+        external_ref_id: 'TASK-SHARED-1',
+        status: 'in_progress',
+        title: 'Item B',
+        metadata: {},
+        deleted_at: null,
+      },
+    ];
+
+    const payload = {
+      action: 'opened',
+      repository: { full_name: 'org/monorepo' },
+      pull_request: {
+        number: 12,
+        title: 'Shared repo PR',
+        html_url: 'https://github.com/org/monorepo/pull/12',
+        state: 'open',
+        merged: false,
+        head: { ref: 'feat/TASK-SHARED-1', sha: 'deadbeef' },
+      },
+    };
+    const raw = JSON.stringify(payload);
+    const res = await POST(
+      makeReq(payload, {
+        'x-github-event': 'pull_request',
+        'x-tenant-slug': 'shared-org',
+        'x-hub-signature-256': sign(raw, 'secret-b'),
+      })
+    );
+    expect(res.status).toBe(200);
+    const json = await res.json();
+    expect(json.matched_count).toBe(1);
+    expect(mockTriggerAutomationEvent).toHaveBeenCalledTimes(1);
+    expect(mockTriggerAutomationEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ projectId: 'proj-b' })
+    );
+  });
+
+  it('paginates work_items past the 1,000-row PostgREST cap to match late items', async () => {
+    mockWorkItems = [];
+    for (let i = 0; i < 1205; i++) {
+      mockWorkItems.push({
+        id: `item-${String(i).padStart(4, '0')}`,
+        tenant_id: 'tenant-1',
+        project_id: 'proj-1',
+        external_ref_id: i === 1150 ? 'TASK-LATE-999' : `TASK-NOISE-${i}`,
+        status: 'in_progress',
+        title: `Item ${i}`,
+        metadata: {},
+        deleted_at: null,
+      });
+    }
+
+    const payload = {
+      action: 'closed',
+      repository: { full_name: 'tympollack/sunshade-tracker' },
+      pull_request: {
+        number: 250,
+        title: 'Late page merge',
+        html_url: 'https://github.com/tympollack/sunshade-tracker/pull/250',
+        state: 'closed',
+        merged: true,
+        merge_commit_sha: 'cafebabe',
+        head: { ref: 'feat/TASK-LATE-999', sha: 'cafebabe' },
+      },
+    };
+    const raw = JSON.stringify(payload);
+    const res = await POST(
+      makeReq(payload, {
+        'x-github-event': 'pull_request',
+        'x-tenant-slug': 'pym-energy',
+        'x-hub-signature-256': sign(raw, 'tenant-secret-123'),
+      })
+    );
+    expect(res.status).toBe(200);
+    const json = await res.json();
+    expect(json.matched_count).toBe(1);
+    expect(json.matched_refs).toEqual(['TASK-LATE-999']);
   });
 });

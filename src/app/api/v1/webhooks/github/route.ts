@@ -6,6 +6,7 @@ import {
   extractGithubWebhookPayload,
   itemMatchesGithubPr,
 } from '@/lib/webhooks/github';
+import { fetchAllRows } from '@/lib/services/postgrest-pagination';
 import { triggerAutomationEvent } from '@/lib/automation-engine';
 
 /**
@@ -111,18 +112,31 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  // 3. Enforce HMAC SHA-256 verification (project -> tenant -> platform-scoped fallback)
-  const matchedProjectSecret =
-    candidateProjects.length === 1
-      ? candidateProjects[0]?.settings?.github_webhook_secret
-      : candidateProjects.find((p) => Boolean(p?.settings?.github_webhook_secret))?.settings
-          ?.github_webhook_secret;
+  // 3. Enforce HMAC SHA-256 verification using server-side tenant metadata secrets only
+  // (never read viewer-readable project.settings.github_webhook_secret).
+  const getTenantProjectSecret = (project: any): string => {
+    const slug = project?.slug;
+    if (!slug || typeof slug !== 'string') return '';
+    const fromProjectMap = tenant?.metadata?.project_webhook_secrets?.[slug];
+    if (typeof fromProjectMap === 'string' && fromProjectMap.trim().length > 0) {
+      return fromProjectMap.trim();
+    }
+    const fromGithubMap = tenant?.metadata?.github_webhook_secrets?.[slug];
+    if (typeof fromGithubMap === 'string' && fromGithubMap.trim().length > 0) {
+      return fromGithubMap.trim();
+    }
+    return '';
+  };
 
-  const tenantSecret = tenant?.metadata?.github_webhook_secret;
-  const globalSecret =
+  const tenantSecret =
+    typeof tenant?.metadata?.github_webhook_secret === 'string'
+      ? tenant.metadata.github_webhook_secret.trim()
+      : '';
+  const globalSecret = (
     process.env.GITHUB_WEBHOOK_SECRET ||
     process.env.SUNSHADE_WEBHOOK_SECRET ||
-    '';
+    ''
+  ).trim();
 
   const isPlatformWorkspace =
     tenant.slug === 'pym-energy' ||
@@ -130,12 +144,21 @@ export async function POST(req: NextRequest) {
     tenant.tier === 'demo' ||
     Boolean(tenant.metadata?.allow_global_webhook_secret);
 
-  const effectiveSecret =
-    matchedProjectSecret ||
-    tenantSecret ||
-    (isPlatformWorkspace ? globalSecret : '');
+  const workspaceSecret = tenantSecret || (isPlatformWorkspace ? globalSecret : '');
 
-  if (!effectiveSecret) {
+  let hasAnyConfiguredSecret = Boolean(workspaceSecret);
+  const projectSecretAuthorizedProjects: any[] = [];
+
+  for (const proj of candidateProjects) {
+    const projSecret = getTenantProjectSecret(proj);
+    if (!projSecret) continue;
+    hasAnyConfiguredSecret = true;
+    if (signature && verifyHmacSignature(rawBody, signature, projSecret)) {
+      projectSecretAuthorizedProjects.push(proj);
+    }
+  }
+
+  if (!hasAnyConfiguredSecret) {
     return NextResponse.json(
       {
         error:
@@ -145,9 +168,21 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const isValidSig = Boolean(
-    signature && verifyHmacSignature(rawBody, signature, effectiveSecret)
-  );
+  let authorizedProjects: any[] = [];
+  let isValidSig = false;
+
+  if (projectSecretAuthorizedProjects.length > 0) {
+    isValidSig = true;
+    authorizedProjects = projectSecretAuthorizedProjects;
+  } else if (
+    workspaceSecret &&
+    signature &&
+    verifyHmacSignature(rawBody, signature, workspaceSecret)
+  ) {
+    isValidSig = true;
+    authorizedProjects = candidateProjects;
+  }
+
   if (!isValidSig) {
     return NextResponse.json(
       { error: 'Unauthorized: Invalid or missing GitHub webhook HMAC signature' },
@@ -174,21 +209,41 @@ export async function POST(req: NextRequest) {
     });
   }
 
-  // 5. Query work items scoped to tenant (and single matched project when known)
+  // 5. Query work items strictly scoped to authorized projects and paginated past PostgREST cap
+  if (authorizedProjects.length === 0) {
+    return NextResponse.json({
+      success: true,
+      event: 'github_pr_updated',
+      github_event: extracted.githubEvent,
+      matched_count: 0,
+      matched_refs: [],
+      executed_rules: [],
+      updated_items: [],
+      pr: extracted.pr,
+    });
+  }
+
+  const authorizedProjectIds = authorizedProjects.map((p) => p.id);
+
   let itemsQuery: any = supabaseAdmin
     .from('work_items')
     .select('*')
     .eq('tenant_id', tenant.id);
 
-  if (candidateProjects.length === 1) {
-    itemsQuery = itemsQuery.eq('project_id', candidateProjects[0].id);
+  if (authorizedProjectIds.length === 1) {
+    itemsQuery = itemsQuery.eq('project_id', authorizedProjectIds[0]);
+  } else if (typeof itemsQuery.in === 'function') {
+    itemsQuery = itemsQuery.in('project_id', authorizedProjectIds);
   }
 
   if (typeof itemsQuery.is === 'function') {
     itemsQuery = itemsQuery.is('deleted_at', null);
   }
+  if (typeof itemsQuery.order === 'function') {
+    itemsQuery = itemsQuery.order('id', { ascending: true });
+  }
 
-  const { data: itemsData, error: itemsErr } = await itemsQuery;
+  const { data: itemsData, error: itemsErr } = await fetchAllRows<any>(itemsQuery);
   if (itemsErr) {
     return NextResponse.json(
       { error: `Database error querying work items: ${itemsErr.message}` },
@@ -196,7 +251,10 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const candidateItems: any[] = Array.isArray(itemsData) ? itemsData : [];
+  const authorizedProjectIdSet = new Set(authorizedProjectIds);
+  const candidateItems: any[] = (Array.isArray(itemsData) ? itemsData : []).filter((item) =>
+    authorizedProjectIdSet.has(item.project_id)
+  );
   const matchedItems = candidateItems.filter((item) =>
     itemMatchesGithubPr(item, extracted.pr, extracted.candidateRefIds)
   );

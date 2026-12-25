@@ -2,6 +2,14 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const mockUpdates: Array<{ table: string; payload: any; filters: Record<string, any> }> = [];
 const mockInserts: Array<{ table: string; payload: any }> = [];
+const mockCompletionSideEffects = vi.fn(async ({ updatedItem }: any) => ({
+  item: updatedItem,
+  warnings: [],
+}));
+
+vi.mock('@/lib/service-refusal-server', () => ({
+  executeNonBlockingCompletionSideEffects: (args: any) => mockCompletionSideEffects(args),
+}));
 
 vi.mock('@/lib/db', () => ({
   supabaseAdmin: {
@@ -78,6 +86,7 @@ describe('DEFAULT_GITHUB_AUTOMATIONS via triggerAutomationEvent', () => {
   beforeEach(() => {
     mockUpdates.length = 0;
     mockInserts.length = 0;
+    mockCompletionSideEffects.mockClear();
   });
 
   it('Rule A: transitions merged PR to settings.workflow.staging_status and stamps merged_at', async () => {
@@ -190,5 +199,131 @@ describe('DEFAULT_GITHUB_AUTOMATIONS via triggerAutomationEvent', () => {
     expect(item.status).toBe('in_review');
     expect(item.metadata.pr_url).toBe('https://github.com/tympollack/sunshade-tracker/pull/58');
     expect(item.metadata.commit_hash).toBe('def987654');
+  });
+
+  it('skips invalid workflow status write on Custom template while still syncing metadata', async () => {
+    const customSettings: ProjectSettings = {
+      schema_version: '1.0',
+      hierarchy: [{ type: 'task', label: 'Task', level: 1, allowed_parents: [] }],
+      statuses: [
+        { id: 'todo', label: 'To Do', color: '#94a3b8', order: 1 },
+        { id: 'doing', label: 'Doing', color: '#38bdf8', order: 2 },
+        { id: 'done', label: 'Done', color: '#22c55e', order: 3, is_completed: true },
+      ],
+      custom_fields: [],
+    };
+    const item = makeItem({ status: 'doing' });
+
+    const res = await triggerAutomationEvent({
+      tenantId: 'tenant-1',
+      projectId: 'proj-1',
+      settings: customSettings,
+      event: 'github_pr_updated',
+      matchedItems: [item],
+      payload: {
+        pr: {
+          number: 59,
+          merged: false,
+          raw_state: 'open',
+          state: 'open',
+          action: 'opened',
+          commit_sha: '11223344',
+          html_url: 'https://github.com/tympollack/sunshade-tracker/pull/59',
+        },
+      },
+    });
+
+    expect(res.executedRules).toContain('default-github-pr-opened');
+    expect(item.status).toBe('doing');
+    expect(item.metadata.pr_url).toBe('https://github.com/tympollack/sunshade-tracker/pull/59');
+    expect(mockUpdates.some((u) => u.table === 'work_items' && u.payload.status === 'in_review')).toBe(false);
+  });
+
+  it('blocks transition_status when project transition guard fails', async () => {
+    const guardedSettings: ProjectSettings = {
+      ...baseSettings,
+      transition_guards: [
+        {
+          id: 'guard-review-assignee',
+          target_status: 'in_review',
+          conditions: [{ field: 'metadata.assignee', operator: '$exists', value: true, message: 'Assignee required' }],
+        },
+      ],
+    };
+    const item = makeItem({ status: 'in_progress', metadata: {} });
+
+    await triggerAutomationEvent({
+      tenantId: 'tenant-1',
+      projectId: 'proj-1',
+      settings: guardedSettings,
+      event: 'github_pr_updated',
+      matchedItems: [item],
+      payload: {
+        pr: {
+          number: 60,
+          merged: false,
+          raw_state: 'open',
+          state: 'open',
+          action: 'opened',
+          html_url: 'https://github.com/tympollack/sunshade-tracker/pull/60',
+        },
+      },
+    });
+
+    expect(item.status).toBe('in_progress');
+    expect(item.metadata.pr_url).toBe('https://github.com/tympollack/sunshade-tracker/pull/60');
+    expect(mockUpdates.some((u) => u.table === 'work_items' && u.payload.status === 'in_review')).toBe(false);
+  });
+
+  it('runs completion side effects and follow-up status_transition rules when transition_status completes an item', async () => {
+    const settingsWithFollowUp: ProjectSettings = {
+      schema_version: '1.0',
+      hierarchy: [{ type: 'task', label: 'Task', level: 1, allowed_parents: [] }],
+      statuses: [
+        { id: 'in_progress', label: 'In Progress', color: '#38bdf8', order: 1 },
+        { id: 'in_review', label: 'In Review', color: '#f59e0b', order: 2, lifecycle_category: 'verification' },
+        { id: 'complete', label: 'Complete', color: '#22c55e', order: 3, is_completed: true },
+      ],
+      custom_fields: [],
+      automations: [
+        {
+          id: 'custom-gh-merge',
+          name: 'Custom GH merge',
+          enabled: true,
+          trigger: { event: 'github_pr_updated' },
+          actions: [{ type: 'transition_status', status: 'complete' }],
+        },
+        {
+          id: 'follow-up-on-complete',
+          name: 'Stamp completed_via',
+          enabled: true,
+          trigger: { event: 'status_transition', status: 'complete' },
+          actions: [{ type: 'patch_metadata', metadata: { completed_via: 'follow_up' } }],
+        },
+      ],
+    };
+    const item = makeItem({ status: 'in_review' });
+
+    const res = await triggerAutomationEvent({
+      tenantId: 'tenant-1',
+      projectId: 'proj-1',
+      settings: settingsWithFollowUp,
+      event: 'github_pr_updated',
+      matchedItems: [item],
+      payload: {
+        pr: { number: 61, merged: true, raw_state: 'closed', state: 'merged', action: 'closed' },
+      },
+    });
+
+    expect(item.status).toBe('complete');
+    expect(mockCompletionSideEffects).toHaveBeenCalledTimes(1);
+    expect(mockCompletionSideEffects).toHaveBeenCalledWith(
+      expect.objectContaining({
+        priorItem: expect.objectContaining({ status: 'in_review' }),
+        updatedItem: expect.objectContaining({ status: 'complete' }),
+      })
+    );
+    expect(res.executedRules).toContain('follow-up-on-complete');
+    expect(item.metadata.completed_via).toBe('follow_up');
   });
 });
