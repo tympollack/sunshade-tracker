@@ -183,9 +183,67 @@ export function isGuardApplicable(
   return evaluateGuardWhenClause(guard, item);
 }
 
+export interface PrerequisiteStatusEntry {
+  status: string;
+  isCompleted: boolean;
+  projectSlug?: string;
+}
+
+export interface EvaluateTransitionGuardsOptions {
+  /**
+   * Optional pre-fetched map of prerequisite external_ref_id (UPPERCASE or `projectSlug:REF`)
+   * to completion status, supplied by server-side callers for `$prerequisite_complete`.
+   */
+  prerequisiteStatuses?: Record<string, PrerequisiteStatusEntry>;
+}
+
+/**
+ * Parses a prerequisite reference field value (string, comma-separated list, or string array)
+ * into clean deduplicated reference tokens.
+ */
+export function parsePrerequisiteRefs(rawValue: any): string[] {
+  if (rawValue === null || rawValue === undefined) return [];
+  const rawList = Array.isArray(rawValue)
+    ? rawValue
+    : typeof rawValue === 'string'
+    ? rawValue.split(',')
+    : [rawValue];
+
+  const seen = new Set<string>();
+  const refs: string[] = [];
+  for (const entry of rawList) {
+    const trimmed = String(entry ?? '').trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    refs.push(trimmed);
+  }
+  return refs;
+}
+
+function isPrerequisiteCompleteOperator(operator?: string): boolean {
+  const op = String(operator || '').trim().toLowerCase();
+  return op === '$prerequisite_complete' || op === 'prerequisite_complete';
+}
+
+function formatPrerequisiteMessage(
+  template: string | undefined,
+  incompleteRefs: string[],
+  field: string
+): string {
+  const joined = incompleteRefs.join(', ');
+  if (template && template.trim().length > 0) {
+    return template
+      .trim()
+      .replace(/\{\{\s*value\s*\}\}/gi, joined)
+      .replace(/\{\s*value\s*\}/gi, joined);
+  }
+  return `Prerequisite ${joined} (${field}) must be complete first.`;
+}
+
 /**
  * Evaluates all active TransitionGuards configured for `newStatus` against `item`.
- * Supports arbitrary metadata predicates, nested dot notation, and `when` applicability filters.
+ * Supports arbitrary metadata predicates, nested dot notation, `when` applicability filters,
+ * and optional pre-resolved `$prerequisite_complete` checks.
  * Returns `{ allowed: true, violations: [], errors: [] }` when all conditions pass, or
  * `{ allowed: false, violations: string[], errors: string[] }` when one or more conditions fail.
  */
@@ -193,7 +251,8 @@ export function evaluateTransitionGuards(
   item: Record<string, any> | null | undefined,
   newStatus: string,
   projectSettings?: ProjectSettings | { settings?: ProjectSettings } | TransitionGuard[] | null,
-  patchOrMetadata?: Record<string, any> | null
+  patchOrMetadata?: Record<string, any> | null,
+  options?: EvaluateTransitionGuardsOptions
 ): TransitionGuardValidationResult {
   if (!newStatus || typeof newStatus !== 'string') {
     return { allowed: true, violations: [], errors: [] };
@@ -228,6 +287,34 @@ export function evaluateTransitionGuards(
 
     for (const condition of conditions) {
       if (!condition || typeof condition !== 'object' || !condition.field) continue;
+
+      if (isPrerequisiteCompleteOperator(condition.operator)) {
+        const refs = parsePrerequisiteRefs(resolveFieldValue(candidateItem, condition.field));
+        if (refs.length === 0) continue;
+
+        // Synchronous client-side callers omit prerequisiteStatuses; defer network assertion to server.
+        if (!options?.prerequisiteStatuses) continue;
+
+        const prereqMap = options.prerequisiteStatuses;
+        const incomplete: string[] = [];
+        for (const ref of refs) {
+          const upperRef = ref.toUpperCase();
+          const bareRef = upperRef.includes(':') ? upperRef.slice(upperRef.indexOf(':') + 1) : upperRef;
+          const entry = prereqMap[ref] || prereqMap[upperRef] || prereqMap[bareRef];
+          if (!entry || !entry.isCompleted) {
+            incomplete.push(ref);
+          }
+        }
+
+        if (incomplete.length > 0) {
+          const message = formatPrerequisiteMessage(condition.message, incomplete, condition.field);
+          if (!violations.includes(message)) {
+            violations.push(message);
+          }
+        }
+        continue;
+      }
+
       const passed = matchesCondition(candidateItem, condition);
       if (!passed) {
         const message =

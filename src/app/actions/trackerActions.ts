@@ -322,7 +322,7 @@ export async function reassignWorkItemProject(
     }
 
     if (overrides?.status && overrides.status !== targetItem.status) {
-      const { evaluateTransitionGuards } = await import('@/lib/automation/guardEvaluator');
+      const { evaluateTransitionGuardsWithPrerequisites } = await import('@/lib/automation/crossProjectGuard');
       const candidateItem = {
         ...targetItem,
         status: overrides.status,
@@ -333,7 +333,12 @@ export async function reassignWorkItemProject(
           ...(overrides.metadata || {}),
         },
       };
-      const guardRes = evaluateTransitionGuards(candidateItem, overrides.status, destProject.settings);
+      const guardRes = await evaluateTransitionGuardsWithPrerequisites({
+        tenantId: targetItem.tenant_id,
+        item: candidateItem,
+        newStatus: overrides.status,
+        projectSettings: destProject.settings,
+      });
       if (!guardRes.allowed) {
         if (isGuardOverridden) {
           overriddenGuards.push({
