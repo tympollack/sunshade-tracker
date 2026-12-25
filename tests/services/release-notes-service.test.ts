@@ -1,0 +1,156 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+
+let mockProjects: any[] = [];
+let mockWorkItems: any[] = [];
+
+function makeQuery(rows: any[]) {
+  let filtered = [...rows];
+  const q: any = {
+    select: () => q,
+    eq: (col: string, val: any) => {
+      filtered = filtered.filter((r) => r[col] === val);
+      return q;
+    },
+    in: (col: string, vals: any[]) => {
+      filtered = filtered.filter((r) => vals.includes(r[col]));
+      return q;
+    },
+    is: (col: string, val: any) => {
+      filtered = filtered.filter((r) => (val === null ? r[col] === null || r[col] === undefined : r[col] === val));
+      return q;
+    },
+    gte: (col: string, val: any) => {
+      filtered = filtered.filter((r) => new Date(r[col]).getTime() >= new Date(val).getTime());
+      return q;
+    },
+    maybeSingle: async () => ({ data: filtered[0] ?? null, error: null }),
+    then: (resolve: any, reject: any) =>
+      Promise.resolve({ data: filtered, error: null }).then(resolve, reject),
+  };
+  return q;
+}
+
+vi.mock('@/lib/db', () => ({
+  supabaseAdmin: {
+    from: (table: string) => {
+      if (table === 'projects') return makeQuery(mockProjects);
+      if (table === 'work_items') return makeQuery(mockWorkItems);
+      return makeQuery([]);
+    },
+  },
+}));
+
+import { getCompletedReleaseScope } from '@/lib/services/releaseNotesService';
+
+describe('getCompletedReleaseScope', () => {
+  beforeEach(() => {
+    mockProjects = [
+      {
+        id: 'proj-1',
+        tenant_id: 'tenant-1',
+        name: 'Editorial Portal',
+        slug: 'editorial',
+        deleted_at: null,
+        settings: {
+          schema_version: '1.0',
+          hierarchy: [],
+          statuses: [
+            { id: 'draft', label: 'Draft', color: '#94a3b8', order: 1 },
+            { id: 'published', label: 'Published', color: '#22c55e', order: 2, is_completed: true },
+          ],
+          custom_fields: [],
+          release_notes_config: {
+            enabled: true,
+            cadence: 'weekly',
+            tracked_statuses: ['published'],
+            categories: ['New Capabilities', 'Refinements', 'Bug Fixes'],
+            tone: 'peplink_plain',
+            destinations: [],
+          },
+        },
+      },
+    ];
+    mockWorkItems = [
+      {
+        id: 'story-1',
+        tenant_id: 'tenant-1',
+        project_id: 'proj-1',
+        parent_id: null,
+        external_ref_id: 'STORY-1',
+        item_type: 'article',
+        status: 'draft',
+        title: 'Release Cadence Automation',
+        updated_at: '2026-12-24T12:00:00Z',
+        metadata: {},
+        deleted_at: null,
+      },
+      {
+        id: 'task-child',
+        tenant_id: 'tenant-1',
+        project_id: 'proj-1',
+        parent_id: 'story-1',
+        external_ref_id: 'TASK-1',
+        item_type: 'deliverable',
+        status: 'published',
+        title: 'Added weekly schedule picker',
+        updated_at: '2026-12-24T12:00:00Z',
+        metadata: { completed_at: '2026-12-24T12:00:00Z' },
+        deleted_at: null,
+      },
+      {
+        id: 'task-suppressed',
+        tenant_id: 'tenant-1',
+        project_id: 'proj-1',
+        parent_id: null,
+        external_ref_id: 'TASK-INTERNAL',
+        item_type: 'chore',
+        status: 'published',
+        title: 'Internal cleanup',
+        updated_at: '2026-12-24T12:00:00Z',
+        metadata: { suppress_changelog: true },
+        deleted_at: null,
+      },
+      {
+        id: 'task-deleted',
+        tenant_id: 'tenant-1',
+        project_id: 'proj-1',
+        parent_id: null,
+        external_ref_id: 'TASK-DEL',
+        item_type: 'chore',
+        status: 'published',
+        title: 'Deleted item',
+        updated_at: '2026-12-24T12:00:00Z',
+        metadata: {},
+        deleted_at: '2026-12-24T13:00:00Z',
+      },
+      {
+        id: 'task-outside',
+        tenant_id: 'tenant-1',
+        project_id: 'proj-1',
+        parent_id: null,
+        external_ref_id: 'TASK-OLD',
+        item_type: 'deliverable',
+        status: 'published',
+        title: 'Old item',
+        updated_at: '2026-11-01T12:00:00Z',
+        metadata: {},
+        deleted_at: null,
+      },
+    ];
+  });
+
+  it('uses configured tracked_statuses, excludes suppressed/deleted/out-of-window items, and rolls children under parent', async () => {
+    const harvest = await getCompletedReleaseScope(
+      'tenant-1',
+      'proj-1',
+      '2026-12-18T00:00:00Z',
+      '2026-12-25T23:59:59Z'
+    );
+
+    expect(harvest.totalItems).toBe(1);
+    expect(harvest.items).toHaveLength(1);
+    expect(harvest.items[0].id).toBe('story-1');
+    expect(harvest.items[0].children).toHaveLength(1);
+    expect(harvest.items[0].children[0].id).toBe('task-child');
+  });
+});
