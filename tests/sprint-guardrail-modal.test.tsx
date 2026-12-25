@@ -150,4 +150,36 @@ describe('TASK-TRK-SPRINT-ANALYTICS-UI: SprintGuardrailModal Component', () => {
     fireEvent.click(screen.getByText('Cancel'));
     expect(handleClose).toHaveBeenCalledTimes(2);
   });
+
+  it('displays recommended zero-sum trades and pre-selects exact item IDs on click', () => {
+    const handleConfirm = vi.fn();
+
+    render(
+      <SprintGuardrailModal
+        isOpen={true}
+        onClose={vi.fn()}
+        onConfirmSwap={handleConfirm}
+        incomingItem={mockIncomingItem}
+        sprintName="Sprint 2026-Q4"
+        requiredEjectionPoints={5}
+        availableUnstartedItems={mockAvailableItems}
+      />
+    );
+
+    const panel = screen.getByTestId('swap-recommendations-panel');
+    expect(panel).toBeInTheDocument();
+    expect(panel).toHaveTextContent('Recommended Zero-Sum Trades');
+
+    const recBtn = screen.getByTestId('swap-recommendation-0');
+    fireEvent.click(recBtn);
+
+    expect(screen.getByTestId('points-selected')).toHaveTextContent('5 pts');
+    expect(screen.getByTestId('points-deficit')).toHaveTextContent('0 pts');
+    const swapBtn = screen.getByTestId('guardrail-confirm-swap-button');
+    expect(swapBtn).not.toBeDisabled();
+    fireEvent.click(swapBtn);
+    expect(handleConfirm).toHaveBeenCalledWith(
+      expect.arrayContaining(['unstarted-1', 'unstarted-2'])
+    );
+  });
 });
