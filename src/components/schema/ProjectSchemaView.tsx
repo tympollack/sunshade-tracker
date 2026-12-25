@@ -12,12 +12,13 @@ import {
   AlertCircle,
   ChevronsLeftRight,
   X,
-  Copy,
+  FlaskConical,
 } from 'lucide-react';
 import { ProjectSettings, WorkItem } from '@/types/tracker';
 import { lintProjectSettings, SchemaLintError } from '@/lib/project-settings-schema';
 import { ProjectSchemaEditor } from './ProjectSchemaEditor';
 import { JsonTreeNode } from './JsonTreeNode';
+import { AutomationSimulatorDrawer } from './AutomationSimulatorDrawer';
 import {
   SchemaKeyCascadeModal,
   OrphanStatusEntry,
@@ -65,6 +66,7 @@ export function ProjectSchemaView({
   // Cascade remap migration state
   const [isCascadeModalOpen, setIsCascadeModalOpen] = useState(false);
   const [isCascadeMigrating, setIsCascadeMigrating] = useState(false);
+  const [isSimulatorOpen, setIsSimulatorOpen] = useState(false);
   const [pendingPayloadToSave, setPendingPayloadToSave] = useState<ProjectSettings | null>(null);
   const [pendingOrphanStatuses, setPendingOrphanStatuses] = useState<OrphanStatusEntry[]>([]);
   const [pendingOrphanHierarchies, setPendingOrphanHierarchies] = useState<OrphanHierarchyEntry[]>([]);
@@ -558,6 +560,18 @@ export function ProjectSchemaView({
             </div>
           )}
 
+          {/* Test & Simulate Dry-Run Sandbox button */}
+          <button
+            type="button"
+            onClick={() => setIsSimulatorOpen(true)}
+            data-testid="open-automation-simulator-button"
+            className="px-2.5 py-1.5 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 text-emerald-300 text-xs font-medium flex items-center space-x-1 transition-colors"
+            title="Test and simulate automation rules and transition guards without saving"
+          >
+            <FlaskConical className="w-3.5 h-3.5" />
+            <span>Test &amp; Simulate</span>
+          </button>
+
           {/* Format button pinned across modes */}
           <button
             type="button"
@@ -746,6 +760,12 @@ export function ProjectSchemaView({
           isMigrating={isCascadeMigrating}
         />
       )}
+
+      <AutomationSimulatorDrawer
+        isOpen={isSimulatorOpen}
+        onClose={() => setIsSimulatorOpen(false)}
+        schemaDraft={draftData}
+      />
     </div>
   );
 }
