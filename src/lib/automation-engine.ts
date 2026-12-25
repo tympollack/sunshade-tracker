@@ -5,6 +5,10 @@ import { computeChangedFields, recordBulkAuditLogs } from '@/lib/audit-log';
 import { isUuid, isMissingSprintIdColumnError } from '@/lib/bulk-items';
 import { matchesCondition } from '@/lib/automation/predicateEvaluator';
 import {
+  DEFAULT_GITHUB_AUTOMATIONS,
+  resolveWorkflowStatus,
+} from '@/lib/seeds/defaultAutomations';
+import {
   formatCiBugRefId,
   sanitizeLogSecrets,
   synthesizeCiAgentPrompt,
@@ -130,6 +134,23 @@ export function interpolate(templateString: string, contextItem: Record<string, 
     } else if (lookupPath.startsWith('settings.')) {
       const settingsKey = lookupPath.slice('settings.'.length);
       resolved = getByDotPath(contextItem.settings, settingsKey);
+      if (
+        (resolved === undefined || resolved === null || String(resolved).trim() === '') &&
+        (settingsKey === 'workflow.staging_status' ||
+          settingsKey === 'workflow.review_status' ||
+          settingsKey === 'workflow.blocked_status')
+      ) {
+        const wfKey = settingsKey.slice('workflow.'.length) as
+          | 'staging_status'
+          | 'review_status'
+          | 'blocked_status';
+        resolved = resolveWorkflowStatus(contextItem.settings, wfKey);
+      }
+    } else if (lookupPath.includes('.')) {
+      resolved = getByDotPath(contextItem, lookupPath);
+      if (resolved === undefined && contextItem.metadata) {
+        resolved = getByDotPath(contextItem.metadata, lookupPath);
+      }
     } else {
       resolved = contextItem[lookupPath];
       if (resolved === undefined && contextItem.metadata) {
@@ -1024,6 +1045,16 @@ export async function executeProjectAutomations(
             }
 
             const nextMetadata = { ...(item.metadata || {}), ...patchedFields };
+            if (typeof patchedFields.approval_badge === 'string' && patchedFields.approval_badge.trim()) {
+              const badge = patchedFields.approval_badge.trim();
+              const existingBadges = Array.isArray(item.metadata?.approval_badges)
+                ? [...item.metadata.approval_badges]
+                : [];
+              if (!existingBadges.includes(badge)) {
+                existingBadges.push(badge);
+              }
+              nextMetadata.approval_badges = existingBadges;
+            }
             item.metadata = nextMetadata;
 
             if (item.id && supabaseAdmin && typeof supabaseAdmin.from === 'function') {
@@ -1307,6 +1338,95 @@ export async function executeProjectAutomations(
             if (!result.updatedItems.some((u) => u.id === item.id)) {
               result.updatedItems.push(item);
             }
+          } else if (actionType === 'transition_status') {
+            const rawTarget = String((action as any).status || '').trim();
+            const interpolatedStatus = interpolate(rawTarget, contextItem).trim();
+            if (!interpolatedStatus) continue;
+
+            let nextStatus = interpolatedStatus;
+            if (Array.isArray(settings?.statuses) && settings.statuses.length > 0) {
+              const exists = settings.statuses.some((s) => s?.id === nextStatus);
+              if (!exists && rawTarget.includes('staging_status')) {
+                nextStatus = resolveWorkflowStatus(settings, 'staging_status');
+              } else if (!exists && rawTarget.includes('review_status')) {
+                nextStatus = resolveWorkflowStatus(settings, 'review_status');
+              } else if (!exists && rawTarget.includes('blocked_status')) {
+                nextStatus = resolveWorkflowStatus(settings, 'blocked_status');
+              }
+            }
+
+            const priorStatus = item.status;
+            if (nextStatus !== priorStatus) {
+              if (item.id && supabaseAdmin && typeof supabaseAdmin.from === 'function') {
+                let updateBuilder: any = supabaseAdmin
+                  .from('work_items')
+                  .update({
+                    status: nextStatus,
+                    updated_at: new Date().toISOString(),
+                  });
+
+                if (typeof updateBuilder?.eq === 'function') {
+                  updateBuilder = updateBuilder.eq('id', item.id);
+                }
+                if (tenantId && typeof updateBuilder?.eq === 'function') {
+                  updateBuilder = updateBuilder.eq('tenant_id', tenantId);
+                }
+                if (projectId && typeof updateBuilder?.eq === 'function') {
+                  updateBuilder = updateBuilder.eq('project_id', projectId);
+                }
+
+                const { error: statusErr } = await updateBuilder;
+                if (statusErr) {
+                  console.error(
+                    `[tracker:automation] Failed to transition status in rule "${rule.name || rule.id}":`,
+                    statusErr
+                  );
+                  continue;
+                }
+              }
+
+              item.status = nextStatus;
+              if (item.id) {
+                await recordBulkAuditLogs([
+                  {
+                    tenant_id: tenantId,
+                    project_id: projectId,
+                    item_id: item.id,
+                    actor_id: actorId || null,
+                    actor_name: actorName || 'GitHub Automation',
+                    action: 'update',
+                    changed_fields: {
+                      status: { before: priorStatus, after: nextStatus },
+                    },
+                  },
+                ]).catch(() => {});
+              }
+
+              if (!result.updatedItems.some((u) => u.id === item.id)) {
+                result.updatedItems.push(item);
+              }
+            }
+          } else if (actionType === 'add_comment') {
+            const rawContent = String((action as any).content || '').trim();
+            const content = interpolate(rawContent, contextItem).trim();
+            if (!content || !item.id) continue;
+
+            if (supabaseAdmin && typeof supabaseAdmin.from === 'function') {
+              const { error: commentErr } = await supabaseAdmin
+                .from('work_item_comments')
+                .insert({
+                  item_id: item.id,
+                  author_id: actorId || null,
+                  author_name: actorName || 'GitHub Automation',
+                  content,
+                });
+              if (commentErr) {
+                console.error(
+                  `[tracker:automation] Failed to insert comment in rule "${rule.name || rule.id}":`,
+                  commentErr
+                );
+              }
+            }
           }
         } catch (actionErr) {
           console.error(`[tracker:automation] Error executing action in rule "${rule.name || rule.id}":`, actionErr);
@@ -1386,10 +1506,33 @@ export async function triggerAutomationEvent(
     effectiveSettings = {} as ProjectSettings;
   }
 
+  // Apply declarative default GitHub PR reconciliation rules when no custom rule handles github_pr_updated
+  const hasCustomGithubRule =
+    Array.isArray(effectiveSettings.automations) &&
+    effectiveSettings.automations.some(
+      (r) =>
+        r &&
+        r.enabled !== false &&
+        (r.trigger?.event === 'github_pr_updated' || r.trigger?.type === 'github_pr_updated')
+    );
+
+  const settingsForExecution: ProjectSettings =
+    event === 'github_pr_updated' &&
+    !hasCustomGithubRule &&
+    effectiveSettings.workflow?.disable_default_github_automations !== true
+      ? {
+          ...effectiveSettings,
+          automations: [
+            ...(Array.isArray(effectiveSettings.automations) ? effectiveSettings.automations : []),
+            ...DEFAULT_GITHUB_AUTOMATIONS,
+          ],
+        }
+      : effectiveSettings;
+
   const result = await executeProjectAutomations({
     tenantId,
     projectId,
-    settings: effectiveSettings,
+    settings: settingsForExecution,
     items: matchedItems,
     eventType: event,
     eventPayload: payload,
