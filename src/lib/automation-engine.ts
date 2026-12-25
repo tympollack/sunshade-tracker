@@ -893,6 +893,7 @@ export async function executeProjectAutomations(
   }
 
   // If items array is empty but an eventPayload is supplied, treat eventPayload as a context item
+  const isSyntheticPayloadItem = items.length === 0;
   const targetItems: any[] = items.length > 0 ? items : (effectivePayload ? [effectivePayload] : []);
   if (targetItems.length === 0) {
     if (isCiFailure && result.createdItems.length === 0) {
@@ -1024,7 +1025,45 @@ export async function executeProjectAutomations(
               patchedFields.deployment_status = eventPayload.deployment_status;
             }
 
-            const nextMetadata = { ...(item.metadata || {}), ...patchedFields };
+            let baseMetadata: Record<string, any> = { ...(item.metadata || {}) };
+            if (
+              isSyntheticPayloadItem &&
+              item.id &&
+              supabaseAdmin &&
+              typeof supabaseAdmin.from === 'function'
+            ) {
+              let existingQuery: any = supabaseAdmin
+                .from('work_items')
+                .select('metadata')
+                .eq('id', item.id);
+              if (tenantId && typeof existingQuery?.eq === 'function') {
+                existingQuery = existingQuery.eq('tenant_id', tenantId);
+              }
+              if (projectId && typeof existingQuery?.eq === 'function') {
+                existingQuery = existingQuery.eq('project_id', projectId);
+              }
+              if (typeof existingQuery?.is === 'function') {
+                existingQuery = existingQuery.is('deleted_at', null);
+              }
+              if (typeof existingQuery?.maybeSingle === 'function') {
+                const { data: existingRow, error: existingErr } = await existingQuery.maybeSingle();
+                if (existingErr) {
+                  console.error(
+                    '[tracker:automation] Failed to read persisted metadata before patch:',
+                    rule.name || rule.id,
+                    existingErr
+                  );
+                  continue;
+                }
+                if (existingRow && typeof existingRow.metadata === 'object' && existingRow.metadata !== null) {
+                  baseMetadata = { ...existingRow.metadata };
+                } else {
+                  baseMetadata = {};
+                }
+              }
+            }
+
+            const nextMetadata = { ...baseMetadata, ...patchedFields };
             item.metadata = nextMetadata;
 
             if (item.id && supabaseAdmin && typeof supabaseAdmin.from === 'function') {
@@ -1281,7 +1320,45 @@ export async function executeProjectAutomations(
               calculated_at: new Date().toISOString(),
             };
 
-            const nextMetadata = { ...(item.metadata || {}), ...patchedFields };
+            let baseMetadata: Record<string, any> = { ...(item.metadata || {}) };
+            if (
+              isSyntheticPayloadItem &&
+              item.id &&
+              supabaseAdmin &&
+              typeof supabaseAdmin.from === 'function'
+            ) {
+              let existingQuery: any = supabaseAdmin
+                .from('work_items')
+                .select('metadata')
+                .eq('id', item.id);
+              if (tenantId && typeof existingQuery?.eq === 'function') {
+                existingQuery = existingQuery.eq('tenant_id', tenantId);
+              }
+              if (projectId && typeof existingQuery?.eq === 'function') {
+                existingQuery = existingQuery.eq('project_id', projectId);
+              }
+              if (typeof existingQuery?.is === 'function') {
+                existingQuery = existingQuery.is('deleted_at', null);
+              }
+              if (typeof existingQuery?.maybeSingle === 'function') {
+                const { data: existingRow, error: existingErr } = await existingQuery.maybeSingle();
+                if (existingErr) {
+                  console.error(
+                    '[tracker:automation] Failed to read persisted metadata before patch:',
+                    rule.name || rule.id,
+                    existingErr
+                  );
+                  continue;
+                }
+                if (existingRow && typeof existingRow.metadata === 'object' && existingRow.metadata !== null) {
+                  baseMetadata = { ...existingRow.metadata };
+                } else {
+                  baseMetadata = {};
+                }
+              }
+            }
+
+            const nextMetadata = { ...baseMetadata, ...patchedFields };
             item.metadata = nextMetadata;
 
             if (item.id && supabaseAdmin && typeof supabaseAdmin.from === 'function') {

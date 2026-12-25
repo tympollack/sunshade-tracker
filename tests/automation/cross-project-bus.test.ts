@@ -1,13 +1,16 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 let mockProjects: any[] = [];
+let mockWorkItems: any[] = [];
 let mockInsertedItems: any[] = [];
+let mockUpdatedItems: Array<{ id?: string; payload: any }> = [];
 
 vi.mock('@/lib/db', () => ({
   supabaseAdmin: {
     from: (table: string) => {
       const filters: Array<[string, any]> = [];
       let isNullCols: string[] = [];
+      let pendingUpdate: any = null;
       const builder: any = {
         select: () => builder,
         eq: (col: string, val: any) => {
@@ -16,6 +19,10 @@ vi.mock('@/lib/db', () => ({
         },
         is: (col: string, val: any) => {
           if (val === null) isNullCols.push(col);
+          return builder;
+        },
+        update: (payload: any) => {
+          pendingUpdate = payload;
           return builder;
         },
         insert: (record: any) => {
@@ -28,18 +35,24 @@ vi.mock('@/lib/db', () => ({
           };
         },
         maybeSingle: async () => {
-          if (table === 'projects') {
-            const matched = mockProjects.find((p) => {
-              const matchesEq = filters.every(([c, v]) => p[c] === v);
-              const matchesNull = isNullCols.every((c) => p[c] === null || p[c] === undefined);
-              return matchesEq && matchesNull;
-            });
-            return { data: matched ?? null, error: null };
-          }
-          return { data: null, error: null };
+          const sourceRows =
+            table === 'projects' ? mockProjects : table === 'work_items' ? mockWorkItems : [];
+          const matched = sourceRows.find((r) => {
+            const matchesEq = filters.every(([c, v]) => r[c] === v);
+            const matchesNull = isNullCols.every((c) => r[c] === null || r[c] === undefined);
+            return matchesEq && matchesNull;
+          });
+          return { data: matched ?? null, error: null };
         },
-        then: (resolve: any, reject: any) =>
-          Promise.resolve({ data: [], error: null }).then(resolve, reject),
+        then: (resolve: any, reject: any) => {
+          if (pendingUpdate && table === 'work_items') {
+            const idFilter = filters.find(([c]) => c === 'id')?.[1];
+            mockUpdatedItems.push({ id: idFilter, payload: pendingUpdate });
+            const row = mockWorkItems.find((r) => filters.every(([c, v]) => r[c] === v));
+            if (row) Object.assign(row, pendingUpdate);
+          }
+          return Promise.resolve({ data: [], error: null }).then(resolve, reject);
+        },
       };
       return builder;
     },
@@ -52,6 +65,8 @@ import { executeProjectAutomations } from '@/lib/automation-engine';
 describe('crossProjectBus & emit_cross_project_event', () => {
   beforeEach(() => {
     mockInsertedItems = [];
+    mockUpdatedItems = [];
+    mockWorkItems = [];
     mockProjects = [
       {
         id: 'proj-db',
@@ -189,5 +204,104 @@ describe('crossProjectBus & emit_cross_project_event', () => {
 
     expect(busRes.dispatched).toBe(false);
     expect(busRes.skippedReason).toBe('MAX_DEPTH_EXCEEDED');
+  });
+
+  it('merges routed patch_metadata into existing destination metadata instead of wiping fields', async () => {
+    mockProjects.push({
+      id: 'proj-patch',
+      tenant_id: 'tenant-1',
+      slug: 'target-patch',
+      name: 'Target Patch',
+      deleted_at: null,
+      settings: {
+        schema_version: '1.0',
+        hierarchy: [{ type: 'task', label: 'Task', level: 1, allowed_parents: [] }],
+        statuses: [{ id: 'not_started', label: 'Not Started', color: '#94a3b8', order: 1 }],
+        custom_fields: [],
+        automations: [
+          {
+            id: 'rule-patch-dest',
+            name: 'Flag migration ready',
+            enabled: true,
+            trigger: { event: 'dependency_migrated' },
+            actions: [
+              {
+                type: 'patch_metadata',
+                metadata: { migration_ready: true },
+              },
+            ],
+          },
+        ],
+      },
+    });
+    mockWorkItems.push({
+      id: 'dest-item-1',
+      tenant_id: 'tenant-1',
+      project_id: 'proj-patch',
+      external_ref_id: 'TASK-HUB-42',
+      item_type: 'task',
+      status: 'not_started',
+      title: 'Destination task',
+      metadata: { story_points: 5, tags: ['core'] },
+      deleted_at: null,
+    });
+
+    const busRes = await emitCrossProjectEvent({
+      tenantId: 'tenant-1',
+      sourceProjectId: 'proj-db',
+      targetProjectSlug: 'target-patch',
+      event: 'dependency_migrated',
+      payload: { target_item_id: 'dest-item-1' },
+    });
+
+    expect(busRes.dispatched).toBe(true);
+    expect(mockUpdatedItems).toHaveLength(1);
+    expect(mockUpdatedItems[0].payload.metadata).toEqual({
+      story_points: 5,
+      tags: ['core'],
+      migration_ready: true,
+    });
+  });
+
+  it('reads persisted metadata before patch_metadata when executeProjectAutomations receives a synthetic payload with id', async () => {
+    mockWorkItems.push({
+      id: 'synth-item-1',
+      tenant_id: 'tenant-1',
+      project_id: 'proj-hub',
+      external_ref_id: 'TASK-SYNTH-1',
+      status: 'not_started',
+      metadata: { estimate: 3, owner: 'alice' },
+      deleted_at: null,
+    });
+
+    await executeProjectAutomations({
+      tenantId: 'tenant-1',
+      projectId: 'proj-hub',
+      settings: {
+        schema_version: '1.0',
+        hierarchy: [{ type: 'task', label: 'Task', level: 1, allowed_parents: [] }],
+        statuses: [{ id: 'not_started', label: 'Not Started', color: '#94a3b8', order: 1 }],
+        custom_fields: [],
+        automations: [
+          {
+            id: 'rule-synth-patch',
+            name: 'Patch synthetic item',
+            enabled: true,
+            trigger: { event: 'dependency_migrated' },
+            actions: [{ type: 'patch_metadata', metadata: { synced: true } }],
+          },
+        ],
+      },
+      items: [],
+      eventType: 'dependency_migrated',
+      eventPayload: { id: 'synth-item-1' },
+    });
+
+    expect(mockUpdatedItems).toHaveLength(1);
+    expect(mockUpdatedItems[0].payload.metadata).toEqual({
+      estimate: 3,
+      owner: 'alice',
+      synced: true,
+    });
   });
 });

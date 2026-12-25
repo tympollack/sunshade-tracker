@@ -165,8 +165,10 @@ export async function emitCrossProjectEvent(
 
   // 3. Interpolate payload tokens against the emitting item context
   const interpolatedPayload = deepInterpolateValue(payload, contextItem, interpolateFn);
+  const safePayload =
+    interpolatedPayload && typeof interpolatedPayload === 'object' ? interpolatedPayload : {};
   const enrichedPayload = {
-    ...(interpolatedPayload && typeof interpolatedPayload === 'object' ? interpolatedPayload : {}),
+    ...safePayload,
     _cross_project_source: {
       project_id: sourceProject.id,
       project_slug: sourceProject.slug,
@@ -175,6 +177,50 @@ export async function emitCrossProjectEvent(
       depth: depth + 1,
     },
   };
+
+  // 3b. If payload identifies a destination item, load its persisted row scoped to tenant & target project
+  // so downstream actions (e.g. patch_metadata) merge into stored metadata rather than erasing fields.
+  const targetItems: WorkItem[] = [];
+  const targetItemId =
+    typeof safePayload.target_item_id === 'string' && safePayload.target_item_id.trim()
+      ? safePayload.target_item_id.trim()
+      : typeof safePayload.item_id === 'string' && safePayload.item_id.trim()
+      ? safePayload.item_id.trim()
+      : typeof safePayload.id === 'string' && safePayload.id.trim()
+      ? safePayload.id.trim()
+      : '';
+  const targetRefId =
+    typeof safePayload.target_ref_id === 'string' && safePayload.target_ref_id.trim()
+      ? safePayload.target_ref_id.trim()
+      : typeof safePayload.external_ref_id === 'string' && safePayload.external_ref_id.trim()
+      ? safePayload.external_ref_id.trim()
+      : '';
+
+  if ((targetItemId || targetRefId) && supabaseAdmin && typeof supabaseAdmin.from === 'function') {
+    let destQuery: any = supabaseAdmin
+      .from('work_items')
+      .select('*')
+      .eq('tenant_id', tenantId)
+      .eq('project_id', targetProject.id);
+    if (targetItemId) {
+      destQuery = destQuery.eq('id', targetItemId);
+    } else {
+      destQuery = destQuery.eq('external_ref_id', targetRefId);
+    }
+    if (typeof destQuery.is === 'function') {
+      destQuery = destQuery.is('deleted_at', null);
+    }
+    const { data: destItem, error: destErr } = await destQuery.maybeSingle();
+    if (destErr) {
+      return {
+        ...emptyResult,
+        error: `Failed to load destination item in target project: ${destErr.message}`,
+      };
+    }
+    if (destItem) {
+      targetItems.push(destItem as WorkItem);
+    }
+  }
 
   // 4. Evaluate target project's automations listening for the emitted event
   const runner =
@@ -185,7 +231,7 @@ export async function emitCrossProjectEvent(
     tenantId,
     projectId: targetProject.id,
     settings: (targetProject.settings || {}) as ProjectSettings,
-    items: [],
+    items: targetItems,
     eventType: event,
     eventPayload: enrichedPayload,
     actorId: actorId || null,

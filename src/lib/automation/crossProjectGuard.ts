@@ -74,7 +74,6 @@ export async function evaluateTransitionGuardsWithPrerequisites(
 
   // Collect all prerequisite references required by active matching guards
   const requestedBareRefs = new Set<string>();
-  const refProjectHints = new Map<string, string>(); // bareRefUPPER -> optional target project slug
 
   for (const guard of guards) {
     if (!guard || guard.enabled === false) continue;
@@ -88,26 +87,16 @@ export async function evaluateTransitionGuardsWithPrerequisites(
     for (const cond of conditions) {
       if (!cond || !isPrerequisiteOp(cond.operator) || !cond.field) continue;
       const refs = parsePrerequisiteRefs(resolveFieldValue(candidateItem, cond.field));
-      const hintSlug =
-        typeof (cond as any).target_project_slug === 'string' &&
-        (cond as any).target_project_slug.trim()
-          ? (cond as any).target_project_slug.trim()
-          : typeof cond.value === 'string' && cond.value.trim()
-          ? cond.value.trim()
-          : undefined;
 
       for (const rawRef of refs) {
         const colonIdx = rawRef.indexOf(':');
         if (colonIdx > 0) {
-          const slug = rawRef.slice(0, colonIdx).trim();
           const bare = rawRef.slice(colonIdx + 1).trim();
           if (bare) {
             requestedBareRefs.add(bare);
-            if (slug) refProjectHints.set(bare.toUpperCase(), slug);
           }
         } else {
           requestedBareRefs.add(rawRef);
-          if (hintSlug) refProjectHints.set(rawRef.toUpperCase(), hintSlug);
         }
       }
     }
@@ -178,11 +167,8 @@ export async function evaluateTransitionGuardsWithPrerequisites(
       const bareUpper = String(row.external_ref_id).trim().toUpperCase();
       const proj = projectById.get(row.project_id);
       const slug = proj?.slug ? String(proj.slug) : undefined;
-      const hintSlug = refProjectHints.get(bareUpper);
 
-      const isCompleted =
-        String(row.status || '').toLowerCase() === 'complete' ||
-        isItemCompletedInSettings(row.status, proj?.settings);
+      const isCompleted = isItemCompletedInSettings(row.status, proj?.settings);
 
       const entry: PrerequisiteStatusEntry = {
         status: String(row.status || ''),
@@ -194,9 +180,15 @@ export async function evaluateTransitionGuardsWithPrerequisites(
         prerequisiteStatuses[`${slug.toUpperCase()}:${bareUpper}`] = entry;
       }
 
-      // Only map the bare key if there is no conflicting project hint
-      if (!hintSlug || (slug && slug.toLowerCase() === hintSlug.toLowerCase())) {
+      const existingBare = prerequisiteStatuses[bareUpper];
+      if (!existingBare) {
         prerequisiteStatuses[bareUpper] = entry;
+      } else if (existingBare.ambiguous || existingBare.projectSlug !== slug) {
+        prerequisiteStatuses[bareUpper] = {
+          status: '',
+          isCompleted: false,
+          ambiguous: true,
+        };
       }
     }
   }

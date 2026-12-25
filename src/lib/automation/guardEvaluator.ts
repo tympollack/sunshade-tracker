@@ -187,6 +187,7 @@ export interface PrerequisiteStatusEntry {
   status: string;
   isCompleted: boolean;
   projectSlug?: string;
+  ambiguous?: boolean;
 }
 
 export interface EvaluateTransitionGuardsOptions {
@@ -296,11 +297,29 @@ export function evaluateTransitionGuards(
         if (!options?.prerequisiteStatuses) continue;
 
         const prereqMap = options.prerequisiteStatuses;
+        const conditionQualifier =
+          typeof (condition as any).target_project_slug === 'string' &&
+          (condition as any).target_project_slug.trim().length > 0
+            ? (condition as any).target_project_slug.trim()
+            : typeof condition.value === 'string' && condition.value.trim().length > 0
+            ? condition.value.trim()
+            : undefined;
         const incomplete: string[] = [];
         for (const ref of refs) {
-          const upperRef = ref.toUpperCase();
-          const bareRef = upperRef.includes(':') ? upperRef.slice(upperRef.indexOf(':') + 1) : upperRef;
-          const entry = prereqMap[ref] || prereqMap[upperRef] || prereqMap[bareRef];
+          const colonIdx = ref.indexOf(':');
+          let entry: PrerequisiteStatusEntry | undefined;
+          if (colonIdx > 0) {
+            const explicitSlug = ref.slice(0, colonIdx).trim().toUpperCase();
+            const bare = ref.slice(colonIdx + 1).trim().toUpperCase();
+            // Never fall back to a bare key when an explicit project qualifier is present
+            entry = prereqMap[`${explicitSlug}:${bare}`];
+          } else if (conditionQualifier) {
+            // Never fall back to a bare key when a condition-level project qualifier is present
+            entry = prereqMap[`${conditionQualifier.toUpperCase()}:${ref.toUpperCase()}`];
+          } else {
+            const bareEntry = prereqMap[ref.toUpperCase()] || prereqMap[ref];
+            entry = bareEntry && !bareEntry.ambiguous ? bareEntry : undefined;
+          }
           if (!entry || !entry.isCompleted) {
             incomplete.push(ref);
           }
