@@ -3,6 +3,7 @@ import { supabaseAdmin } from '@/lib/db';
 import { verifyHmacSignature } from '@/lib/webhooks/verify-hmac';
 import { triggerAutomationEvent } from '@/lib/automation-engine';
 import { extractObservabilityAlert, buildIncidentDescription } from '@/lib/webhooks/observability';
+import { attributeIncidentToCommit } from '@/lib/observability/incidentAttribution';
 
 /**
  * POST /api/v1/webhooks/observability
@@ -160,6 +161,31 @@ export async function POST(req: NextRequest) {
   }
 
   const projectId = project?.id || '00000000-0000-0000-0000-000000000001';
+
+  // 4b. Attempt commit-SHA / deployment-ID regression attribution before generic triage
+  if (alertInfo.releaseSha || alertInfo.deploymentId) {
+    const attribution = await attributeIncidentToCommit({
+      tenantId,
+      projectId,
+      projectSettings: project?.settings || null,
+      alert: alertInfo,
+    });
+
+    if (attribution.attributed && attribution.createdDefects.length > 0) {
+      const primaryDefect = attribution.createdDefects[0];
+      return NextResponse.json({
+        success: true,
+        event: 'observability_alert',
+        action: 'attributed_regression',
+        item: primaryDefect,
+        external_ref_id: primaryDefect.external_ref_id,
+        attributed_items: attribution.matchedItems,
+        flagged_sprint_ids: attribution.flaggedSprintIds,
+        release_sha: attribution.releaseSha,
+        alert: alertInfo,
+      });
+    }
+  }
 
   // 5. Synthesize Ref ID & Incident Payload
   const rawId = alertInfo.incidentId || alertInfo.errorSignature || 'alert';
