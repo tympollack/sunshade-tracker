@@ -690,6 +690,8 @@ export function ProjectSchemaView({
             activeItems={activeItems}
             readOnly={readOnly}
             hideValidationBanner={true}
+            projectId={projectId}
+            tenantSlug={tenantSlug}
           />
         )}
 

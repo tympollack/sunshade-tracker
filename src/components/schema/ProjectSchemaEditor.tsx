@@ -32,6 +32,7 @@ import { StatusTaxonomyEditor } from './StatusTaxonomyEditor';
 import { TransitionGuardsEditor } from './TransitionGuardsEditor';
 import { AutomationPipelineEditor } from './AutomationPipelineEditor';
 import { RowColumnsConfigEditor } from './RowColumnsConfigEditor';
+import { ReleaseNotesConfigPanel } from './ReleaseNotesConfigPanel';
 
 export {
   ProjectSettingsSchema,
@@ -49,6 +50,8 @@ export interface ProjectSchemaEditorProps {
   readOnly?: boolean;
   hideValidationBanner?: boolean;
   locale?: string;
+  projectId?: string | null;
+  tenantSlug?: string;
 }
 
 export function ProjectSchemaEditor({
@@ -58,6 +61,8 @@ export function ProjectSchemaEditor({
   readOnly = false,
   hideValidationBanner = false,
   locale,
+  projectId,
+  tenantSlug,
 }: ProjectSchemaEditorProps) {
   const effectiveLocale =
     locale || (typeof navigator !== 'undefined' ? navigator.language : undefined);
@@ -641,6 +646,16 @@ export function ProjectSchemaEditor({
       <AutomationPipelineEditor
         settings={settings}
         onChange={onChange}
+        readOnly={readOnly}
+      />
+
+      {/* 6. What's New & Docs Sync Panel */}
+      <ReleaseNotesConfigPanel
+        settings={settings}
+        onChange={onChange}
+        projectId={projectId}
+        tenantSlug={tenantSlug}
+        activeItems={activeItems}
         readOnly={readOnly}
       />
     </div>
