@@ -387,4 +387,259 @@ describe('POST /api/v1/items/ingest dry-run and discrepancy report (TASK-TRK-ING
     expect(spies.upsert).not.toHaveBeenCalled();
     expect(spies.insert).not.toHaveBeenCalled();
   });
+
+  it('PR-247 BUG_0002: fails with 500 instead of destructive upsert when prior-row lookup returns an error', async () => {
+    const mockTenant = { id: 'tenant-1', slug: 'sunshade' };
+    const mockProject = { id: 'proj-1', tenant_id: 'tenant-1', slug: 'portfolio', settings: projectSettings };
+    const upsertSpy = vi.fn();
+
+    vi.mocked(supabaseAdmin.from).mockImplementation((table: string) => {
+      if (table === 'tenants') {
+        return {
+          select: vi.fn(() => ({
+            eq: vi.fn(() => ({
+              single: vi.fn().mockResolvedValue({ data: mockTenant, error: null }),
+            })),
+          })),
+        } as any;
+      }
+      if (table === 'projects') {
+        return {
+          select: vi.fn(() => ({
+            eq: vi.fn(() => ({
+              eq: vi.fn(() => ({
+                is: vi.fn(() => ({
+                  single: vi.fn().mockResolvedValue({ data: mockProject, error: null }),
+                })),
+                single: vi.fn().mockResolvedValue({ data: mockProject, error: null }),
+              })),
+            })),
+          })),
+        } as any;
+      }
+      if (table === 'work_items') {
+        return {
+          select: vi.fn((cols?: string) => {
+            if (cols === 'order_index') {
+              return {
+                eq: vi.fn(() => ({
+                  is: vi.fn(() => ({
+                    order: vi.fn(() => ({
+                      limit: vi.fn(() => ({
+                        single: vi.fn().mockResolvedValue({ data: { order_index: 1000 }, error: null }),
+                      })),
+                    })),
+                  })),
+                })),
+              };
+            }
+            return {
+              eq: vi.fn(() => ({
+                in: vi.fn().mockResolvedValue({ data: null, error: { message: 'lookup timeout' } }),
+              })),
+            };
+          }),
+          upsert: upsertSpy,
+        } as any;
+      }
+      return {} as any;
+    });
+
+    const req = new NextRequest('http://localhost:3000/api/v1/items/ingest', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tk_live_test' },
+      body: JSON.stringify({
+        project_slug: 'portfolio',
+        items: [{ external_ref_id: 'STORY-1', title: 'Should Abort' }],
+      }),
+    });
+
+    const res = await ingestHandler(req);
+    expect(res.status).toBe(500);
+    expect(upsertSpy).not.toHaveBeenCalled();
+  });
+
+  it('PR-247 BUG_0006: tracks dry-run projections across repeated batches for the same project', async () => {
+    const spies = {
+      upsert: vi.fn(),
+      insert: vi.fn(),
+      update: vi.fn(),
+      auditInsert: vi.fn(),
+    };
+    setupDbMock({ priorRows: [], spies });
+
+    const req = new NextRequest('http://localhost:3000/api/v1/items/ingest?dry_run=true', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tk_live_test' },
+      body: JSON.stringify({
+        batches: [
+          {
+            project_slug: 'portfolio',
+            items: [{ external_ref_id: 'DUP-1', title: 'First Title' }],
+          },
+          {
+            project_slug: 'portfolio',
+            items: [{ external_ref_id: 'DUP-1', title: 'Updated Title' }],
+          },
+        ],
+      }),
+    });
+
+    const res = await ingestHandler(req);
+    expect(res.status).toBe(200);
+    const json = await res.json();
+    expect(json.summary).toMatchObject({
+      created: 1,
+      updated: 1,
+      skipped_conflicts: 0,
+    });
+    expect(spies.upsert).not.toHaveBeenCalled();
+    expect(spies.insert).not.toHaveBeenCalled();
+  });
+
+  it('PR-247 BUG_0007: advances order_index sequentially for overwrite updates omitting order_index', async () => {
+    const upsertedOrders: number[] = [];
+    const spies = {
+      upsert: vi.fn((payload: any) => {
+        upsertedOrders.push(payload.order_index);
+        return {
+          select: vi.fn(() => ({
+            single: vi.fn().mockResolvedValue({ data: { id: payload.external_ref_id, ...payload }, error: null }),
+          })),
+        };
+      }),
+      insert: vi.fn(),
+      update: vi.fn(),
+      auditInsert: vi.fn(() => ({
+        select: vi.fn().mockResolvedValue({ data: [], error: null }),
+      })),
+    };
+
+    setupDbMock({
+      priorRows: [
+        { id: 'id-a', external_ref_id: 'TASK-A', title: 'Old A', order_index: 100, status: 'not_started', item_type: 'task', deleted_at: null, metadata: {} },
+        { id: 'id-b', external_ref_id: 'TASK-B', title: 'Old B', order_index: 200, status: 'not_started', item_type: 'task', deleted_at: null, metadata: {} },
+      ],
+      spies,
+    });
+
+    const req = new NextRequest('http://localhost:3000/api/v1/items/ingest', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tk_live_test' },
+      body: JSON.stringify({
+        project_slug: 'portfolio',
+        merge_strategy: 'overwrite',
+        items: [
+          { external_ref_id: 'TASK-A', title: 'New A' },
+          { external_ref_id: 'TASK-B', title: 'New B' },
+        ],
+      }),
+    });
+
+    const res = await ingestHandler(req);
+    expect(res.status).toBe(200);
+    expect(upsertedOrders[0]).not.toBe(upsertedOrders[1]);
+    expect(upsertedOrders[1] - upsertedOrders[0]).toBe(1000);
+  });
+
+  it('PR-247 BUG_0005: returns dry-run 500 error instead of 200 when item projection throws', async () => {
+    const mockTenant = { id: 'tenant-1', slug: 'sunshade' };
+    const mockProject = {
+      id: 'proj-1',
+      tenant_id: 'tenant-1',
+      slug: 'portfolio',
+      settings: {
+        ...projectSettings,
+        sprint_settings: {
+          sprints: [{ id: 's-1', name: 'Sprint 1', status: 'active' }],
+        },
+      },
+    };
+    const spies = {
+      upsert: vi.fn(),
+      insert: vi.fn(),
+      update: vi.fn(),
+      auditInsert: vi.fn(),
+    };
+    vi.mocked(supabaseAdmin.from).mockImplementation((table: string) => {
+      if (table === 'tenants') {
+        return { select: vi.fn(() => ({ eq: vi.fn(() => ({ single: vi.fn().mockResolvedValue({ data: mockTenant, error: null }) })) })) } as any;
+      }
+      if (table === 'projects') {
+        return { select: vi.fn(() => ({ eq: vi.fn(() => ({ eq: vi.fn(() => ({ is: vi.fn(() => ({ single: vi.fn().mockResolvedValue({ data: mockProject, error: null }) })), single: vi.fn().mockResolvedValue({ data: mockProject, error: null }) })) })) })) } as any;
+      }
+      if (table === 'work_items') {
+        return {
+          select: vi.fn((cols?: string) => {
+            if (cols === 'order_index') {
+              return { eq: vi.fn(() => ({ is: vi.fn(() => ({ order: vi.fn(() => ({ limit: vi.fn(() => ({ single: vi.fn().mockResolvedValue({ data: null, error: null }) })) })) })) })) };
+            }
+            return { eq: vi.fn(() => ({ in: vi.fn().mockResolvedValue({ data: [], error: null }) })) };
+          }),
+          upsert: spies.upsert,
+          insert: spies.insert,
+        } as any;
+      }
+      return {} as any;
+    });
+
+    const req = new NextRequest('http://localhost:3000/api/v1/items/ingest?dry_run=true', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tk_live_test' },
+      body: JSON.stringify({
+        project_slug: 'portfolio',
+        items: [
+          { external_ref_id: 'OK-1', title: 'Valid item', metadata: { sprint: 'Sprint 1' } },
+          { external_ref_id: 'NUM-2', title: 'Numeric sprint item', metadata: { sprint: 42 } },
+        ],
+      }),
+    });
+
+    const res = await ingestHandler(req);
+    expect(res.status).toBe(200);
+    const json = await res.json();
+    expect(json.count).toBe(2);
+    expect(spies.upsert).not.toHaveBeenCalled();
+
+    // Also verify a genuine mid-loop exception returns HTTP 500 instead of 200 during dry_run
+    vi.mocked(supabaseAdmin.from).mockImplementation((table: string) => {
+      if (table === 'tenants') {
+        return { select: vi.fn(() => ({ eq: vi.fn(() => ({ single: vi.fn().mockResolvedValue({ data: mockTenant, error: null }) })) })) } as any;
+      }
+      if (table === 'projects') {
+        return { select: vi.fn(() => ({ eq: vi.fn(() => ({ eq: vi.fn(() => ({ is: vi.fn(() => ({ single: vi.fn().mockResolvedValue({ data: mockProject, error: null }) })), single: vi.fn().mockResolvedValue({ data: mockProject, error: null }) })) })) })) } as any;
+      }
+      if (table === 'work_items') {
+        return {
+          select: vi.fn((cols?: string) => {
+            if (cols === 'order_index') {
+              return { eq: vi.fn(() => ({ is: vi.fn(() => ({ order: vi.fn(() => ({ limit: vi.fn(() => ({ single: vi.fn().mockResolvedValue({ data: null, error: null }) })) })) })) })) };
+            }
+            if (cols === 'id') {
+              return { eq: vi.fn(() => ({ eq: vi.fn(() => ({ is: vi.fn(() => ({ maybeSingle: vi.fn().mockRejectedValue(new Error('parent lookup exploded')) })) })) })) };
+            }
+            return { eq: vi.fn(() => ({ in: vi.fn().mockResolvedValue({ data: [], error: null }) })) };
+          }),
+          upsert: spies.upsert,
+          insert: spies.insert,
+        } as any;
+      }
+      return {} as any;
+    });
+
+    const errReq = new NextRequest('http://localhost:3000/api/v1/items/ingest?dry_run=true', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tk_live_test' },
+      body: JSON.stringify({
+        project_slug: 'portfolio',
+        items: [{ external_ref_id: 'BAD-1', title: 'Throws during parent lookup', parent_ref_id: 'EPIC-BOOM' }],
+      }),
+    });
+    const errRes = await ingestHandler(errReq);
+    expect(errRes.status).toBe(500);
+    const errJson = await errRes.json();
+    expect(errJson.success).toBe(false);
+    expect(errJson.dry_run).toBe(true);
+    expect(errJson.error).toContain('parent lookup exploded');
+  });
 });

@@ -46,6 +46,7 @@ import {
   IngestConflictBanner,
   IngestConflictChip,
   getIngestConflicts,
+  isApplicableIngestConflictField,
 } from '@/components/work-items/IngestConflictBanner';
 import type { IngestConflictEntry } from '@/types/tracker';
 import { isItemCompletedInSettings } from '@/lib/sprint-utils';
@@ -1240,6 +1241,9 @@ export function WorkItemInspectorDrawer({
     conflict: IngestConflictEntry
   ): Promise<string | void> => {
     if (isReadOnly) return;
+    if (!isApplicableIngestConflictField(conflict.field, metricConfig.field_key)) {
+      return `Refusing to apply untrusted or protected field "${conflict.field}".`;
+    }
     const nextMeta = buildMetadataWithoutConflict(conflict.field);
     const updates: Partial<WorkItem> & { metadata: Record<string, any> } = {
       metadata: nextMeta,
@@ -1321,6 +1325,7 @@ export function WorkItemInspectorDrawer({
 
       <IngestConflictBanner
         metadata={localMeta}
+        metricFieldKey={metricConfig.field_key}
         isReadOnly={isReadOnly}
         onKeepCurrent={handleKeepIngestConflict}
         onApplyIncoming={handleApplyIngestConflict}

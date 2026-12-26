@@ -1,9 +1,10 @@
-import type {
-  IngestConflictEntry,
-  IngestDiscrepancy,
-  IngestItemPayload,
-  IngestMergeStrategy,
-  ProjectSettings,
+import {
+  getWorkMetricConfig,
+  type IngestConflictEntry,
+  type IngestDiscrepancy,
+  type IngestItemPayload,
+  type IngestMergeStrategy,
+  type ProjectSettings,
 } from '@/types/tracker';
 
 /**
@@ -125,6 +126,8 @@ export function getProjectInitialStatus(settings?: ProjectSettings | Record<stri
 /**
  * Returns true if the given status is considered an initial/backlog status
  * (as opposed to active, review, or completed workflow progress).
+ * Explicit project `lifecycle_category` and `is_completed` always take precedence
+ * over built-in IDs and first-column position.
  */
 export function isInitialStatus(
   status: string | null | undefined,
@@ -133,34 +136,38 @@ export function isInitialStatus(
   if (!status || typeof status !== 'string') return true;
   const normalized = status.trim().toLowerCase();
   if (!normalized) return true;
-  if (INITIAL_STATUS_IDS.has(normalized)) return true;
-
-  const projectInitial = getProjectInitialStatus(settings);
-  if (normalized === projectInitial) return true;
 
   const statuses = Array.isArray(settings?.statuses) ? settings.statuses : [];
   const matched = statuses.find(
     (s: any) => s && typeof s.id === 'string' && s.id.trim().toLowerCase() === normalized
   );
-  if (
-    matched &&
-    typeof matched.lifecycle_category === 'string' &&
-    matched.lifecycle_category.trim().toLowerCase() === 'unstarted'
-  ) {
-    return true;
+  if (matched) {
+    if (typeof matched.lifecycle_category === 'string' && matched.lifecycle_category.trim()) {
+      return matched.lifecycle_category.trim().toLowerCase() === 'unstarted';
+    }
+    if (matched.is_completed === true) {
+      return false;
+    }
   }
+
+  if (INITIAL_STATUS_IDS.has(normalized)) return true;
+
+  const projectInitial = getProjectInitialStatus(settings);
+  if (normalized === projectInitial) return true;
 
   return false;
 }
 
 /**
  * Merges newly detected ingest discrepancies into an existing item's
- * `metadata.ingest_conflicts` array, deduplicating by `field`.
+ * `metadata.ingest_conflicts` array, deduplicating by `field` and clearing any
+ * fields explicitly resolved (matching live value or overridden) by the current import.
  */
 export function mergeIngestConflicts(
   existingConflicts: unknown,
   newDiscrepancies: IngestDiscrepancy[],
-  detectedAt: string
+  detectedAt: string,
+  resolvedFields: Iterable<string> = []
 ): IngestConflictEntry[] {
   const existing = Array.isArray(existingConflicts)
     ? existingConflicts.filter((c): c is IngestConflictEntry => isPlainObject(c) && typeof c.field === 'string')
@@ -169,6 +176,10 @@ export function mergeIngestConflicts(
   const byField = new Map<string, IngestConflictEntry>();
   for (const entry of existing) {
     byField.set(entry.field, entry);
+  }
+
+  for (const field of resolvedFields) {
+    byField.delete(field);
   }
 
   for (const disc of newDiscrepancies) {
@@ -180,6 +191,20 @@ export function mergeIngestConflicts(
   }
 
   return Array.from(byField.values());
+}
+
+/**
+ * Returns the estimate metadata keys protected on active/completed items.
+ * When the configured work metric is `story_points`, includes legacy aliases
+ * `points` and `estimate` so imports cannot replace or shadow them.
+ */
+export function getProtectedEstimateKeys(
+  settings?: ProjectSettings | Record<string, any> | null
+): string[] {
+  const metricKey = getWorkMetricConfig(settings as ProjectSettings | null).field_key || 'story_points';
+  return metricKey === 'story_points'
+    ? ['story_points', 'points', 'estimate']
+    : [metricKey];
 }
 
 export interface ResolveIngestItemParams {
@@ -239,6 +264,7 @@ export function resolveIngestItemPayload(
   const isRestore = Boolean(prior && prior.deleted_at !== null && prior.deleted_at !== undefined);
   const isActiveExisting = Boolean(prior && !isRestore);
   const discrepancies: IngestDiscrepancy[] = [];
+  const resolvedFields = new Set<string>();
 
   const applyAssigneeOverride = (fallback: string | null): string | null => {
     if (overrideAssignee === undefined) return fallback;
@@ -258,7 +284,7 @@ export function resolveIngestItemPayload(
         out.sprint = overrideSprint;
       }
     }
-    if (out.sprint && isSprintClosed(out.sprint)) {
+    if (typeof out.sprint === 'string' && isSprintClosed(out.sprint)) {
       delete out.sprint;
     }
     return out;
@@ -267,6 +293,8 @@ export function resolveIngestItemPayload(
   // Create or explicit overwrite mode: full replacement semantics
   if (isCreate || mergeStrategy === 'overwrite') {
     const rawIncomingMeta = isPlainObject(item.metadata) ? cloneValue(item.metadata) : {};
+    // Caller-supplied ingest_conflicts are never trusted; only server conflict detection writes them.
+    delete rawIncomingMeta.ingest_conflicts;
     const effectiveMetadata = applySprintOverrideAndGuard(rawIncomingMeta);
     const hasParentRef =
       typeof item.parent_ref_id === 'string' && item.parent_ref_id.trim().length > 0;
@@ -315,8 +343,12 @@ export function resolveIngestItemPayload(
   const priorMeta = isPlainObject(prior.metadata) ? prior.metadata : {};
   const incomingMeta = isPlainObject(item.metadata) ? cloneValue(item.metadata) : {};
 
+  // Never allow callers to forge or overwrite server-managed ingest_conflicts
+  delete incomingMeta.ingest_conflicts;
+
   // Strip closed sprint from incoming metadata before merge so it never clobbers a valid existing sprint
-  if (incomingMeta.sprint && isSprintClosed(incomingMeta.sprint)) {
+  // (while preserving any closed sprint already stored on priorMeta!).
+  if (typeof incomingMeta.sprint === 'string' && isSprintClosed(incomingMeta.sprint)) {
     delete incomingMeta.sprint;
   }
 
@@ -341,6 +373,7 @@ export function resolveIngestItemPayload(
       });
     } else {
       nextStatus = incomingStatus;
+      resolvedFields.add('status');
     }
   }
 
@@ -348,6 +381,7 @@ export function resolveIngestItemPayload(
   let nextAssignee: string | null = prior.assignee ?? null;
   if (overrideAssignee !== undefined) {
     nextAssignee = applyAssigneeOverride(prior.assignee ?? null);
+    resolvedFields.add('assignee');
   } else if (item.assignee !== undefined) {
     const normalizedIncoming =
       item.assignee === null || String(item.assignee).trim() === ''
@@ -370,10 +404,8 @@ export function resolveIngestItemPayload(
       });
     } else if (normalizedIncoming !== null) {
       nextAssignee = normalizedIncoming;
+      resolvedFields.add('assignee');
     } else {
-      // Explicit null/empty on preserve_existing keeps existing non-null assignee?
-      // Wait: if existing assignee is set and incoming explicitly tries to clear it,
-      // preserve existing to stay non-destructive and flag the override.
       if (isActiveExisting && prior.assignee) {
         nextAssignee = prior.assignee;
         discrepancies.push({
@@ -386,6 +418,7 @@ export function resolveIngestItemPayload(
         });
       } else {
         nextAssignee = null;
+        resolvedFields.add('assignee');
       }
     }
   }
@@ -410,6 +443,7 @@ export function resolveIngestItemPayload(
       });
     } else {
       nextParentId = null;
+      resolvedFields.add('parent_ref_id');
     }
   } else if (hasExplicitParentRef) {
     const trimmedParentRef = rawParentRef.trim();
@@ -428,64 +462,87 @@ export function resolveIngestItemPayload(
           resolution: 'preserved_existing',
           reason: 'PARENT_REPARENT_BLOCKED',
         });
+      } else {
+        resolvedFields.add('parent_ref_id');
       }
     } else if (resolvedIncomingParentId) {
       nextParentId = resolvedIncomingParentId;
+      resolvedFields.add('parent_ref_id');
     }
   }
 
-  // 4. Story points change detection on already-started/completed items
-  if (
-    isActiveExisting &&
-    !isInitialStatus(prior.status, settings) &&
-    Object.prototype.hasOwnProperty.call(incomingMeta, 'story_points') &&
-    incomingMeta.story_points !== undefined
-  ) {
-    const existingSp = priorMeta.story_points;
-    const incomingSp = incomingMeta.story_points;
-    if (
-      existingSp !== undefined &&
-      existingSp !== null &&
-      !metadataValuesEqual(existingSp, incomingSp)
-    ) {
-      discrepancies.push({
-        external_ref_id: resolvedExternalRefId,
-        field: 'metadata.story_points',
-        existing_value: existingSp,
-        incoming_value: incomingSp,
-        resolution: 'preserved_existing',
-        reason: 'STORY_POINTS_CHANGE_ON_ACTIVE_ITEM',
-      });
-      // Preserve existing story_points during deep-merge
-      delete incomingMeta.story_points;
+  // 4. Story points / work metric change detection on already-started/completed items
+  //    (protects canonical `story_points` AND legacy aliases `points` / `estimate` from shadowing).
+  const estimateKeys = getProtectedEstimateKeys(settings);
+  const existingEstimateValue = estimateKeys
+    .map((key) => priorMeta[key])
+    .find((val) => val !== undefined && val !== null);
+
+  if (isActiveExisting && !isInitialStatus(prior.status, settings) && existingEstimateValue !== undefined) {
+    for (const key of estimateKeys) {
+      if (
+        Object.prototype.hasOwnProperty.call(incomingMeta, key) &&
+        incomingMeta[key] !== undefined
+      ) {
+        const incomingVal = incomingMeta[key];
+        const fieldName = `metadata.${key}`;
+        if (!metadataValuesEqual(existingEstimateValue, incomingVal)) {
+          discrepancies.push({
+            external_ref_id: resolvedExternalRefId,
+            field: fieldName,
+            existing_value: existingEstimateValue,
+            incoming_value: incomingVal,
+            resolution: 'preserved_existing',
+            reason: 'STORY_POINTS_CHANGE_ON_ACTIVE_ITEM',
+          });
+          // Preserve existing estimate and prevent alias shadowing during deep-merge
+          delete incomingMeta[key];
+        } else {
+          resolvedFields.add(fieldName);
+        }
+      }
+    }
+  } else {
+    for (const key of estimateKeys) {
+      if (
+        Object.prototype.hasOwnProperty.call(incomingMeta, key) &&
+        incomingMeta[key] !== undefined
+      ) {
+        resolvedFields.add(`metadata.${key}`);
+      }
     }
   }
 
-  // 5. Deep-merge metadata and apply sprint override if specified
+  // 5. Deep-merge metadata and apply explicit sprint override if specified
+  //    (never strip an existing closed sprint preserved from `priorMeta`!)
   let effectiveMetadata = deepMergeMetadata(priorMeta, incomingMeta);
   if (overrideSprint !== undefined) {
     if (overrideSprint === '__none__' || overrideSprint === null) {
       delete effectiveMetadata.sprint;
       delete effectiveMetadata.sprint_id;
-    } else if (overrideSprint) {
+    } else if (overrideSprint && !isSprintClosed(overrideSprint)) {
       effectiveMetadata.sprint = overrideSprint;
     }
   }
-  if (effectiveMetadata.sprint && isSprintClosed(effectiveMetadata.sprint)) {
-    delete effectiveMetadata.sprint;
-  }
 
-  // Persist detected conflicts in metadata.ingest_conflicts (preserving prior unresolved conflicts)
-  if (discrepancies.length > 0) {
+  // Merge new discrepancies and clear any fields explicitly resolved by this import
+  if (discrepancies.length > 0 || (Array.isArray(priorMeta.ingest_conflicts) && resolvedFields.size > 0)) {
     const mergedConflicts = mergeIngestConflicts(
       priorMeta.ingest_conflicts,
       discrepancies,
-      nowIso
+      nowIso,
+      resolvedFields
     );
-    effectiveMetadata = {
-      ...effectiveMetadata,
-      ingest_conflicts: mergedConflicts,
-    };
+    if (mergedConflicts.length > 0) {
+      effectiveMetadata = {
+        ...effectiveMetadata,
+        ingest_conflicts: mergedConflicts,
+      };
+    } else {
+      const cleaned = { ...effectiveMetadata };
+      delete cleaned.ingest_conflicts;
+      effectiveMetadata = cleaned;
+    }
   }
 
   const nextTitle = item.title !== undefined ? item.title : prior.title;

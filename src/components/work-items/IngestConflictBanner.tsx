@@ -3,6 +3,38 @@
 import React, { useState } from 'react';
 import { AlertTriangle, Check, ArrowRight } from 'lucide-react';
 import type { IngestConflictEntry } from '@/types/tracker';
+import { isProtectedPolicyMetadataKey } from '@/lib/service-refusal';
+
+const ALLOWED_STATIC_CONFLICT_FIELDS = new Set([
+  'status',
+  'assignee',
+  'parent_ref_id',
+  'metadata.story_points',
+  'metadata.points',
+  'metadata.estimate',
+]);
+
+/**
+ * Returns true only for allowlisted conflict fields that may be safely applied
+ * from `metadata.ingest_conflicts`. Protected verification/lock policy keys and
+ * arbitrary metadata keys are always rejected to prevent privilege escalation.
+ */
+export function isApplicableIngestConflictField(
+  field: string,
+  metricFieldKey?: string
+): boolean {
+  if (!field || typeof field !== 'string') return false;
+  if (field.startsWith('metadata.')) {
+    const metaKey = field.slice('metadata.'.length);
+    if (!metaKey || metaKey === 'ingest_conflicts' || isProtectedPolicyMetadataKey(metaKey)) {
+      return false;
+    }
+    if (metricFieldKey && metaKey === metricFieldKey) {
+      return true;
+    }
+  }
+  return ALLOWED_STATIC_CONFLICT_FIELDS.has(field);
+}
 
 export function getIngestConflicts(metadata?: Record<string, any> | null): IngestConflictEntry[] {
   const raw = metadata?.ingest_conflicts;
@@ -99,6 +131,7 @@ export function IngestConflictChip({
 
 export interface IngestConflictBannerProps {
   metadata?: Record<string, any> | null;
+  metricFieldKey?: string;
   isReadOnly?: boolean;
   onKeepCurrent?: (conflict: IngestConflictEntry) => Promise<void> | void;
   onApplyIncoming?: (conflict: IngestConflictEntry) => Promise<string | void> | string | void;
@@ -107,6 +140,7 @@ export interface IngestConflictBannerProps {
 
 export function IngestConflictBanner({
   metadata,
+  metricFieldKey,
   isReadOnly = false,
   onKeepCurrent,
   onApplyIncoming,
@@ -179,6 +213,7 @@ export function IngestConflictBanner({
         {conflicts.map((conflict) => {
           const isBusy = busyField === conflict.field;
           const fieldLabel = formatConflictFieldLabel(conflict.field);
+          const canApplyField = isApplicableIngestConflictField(conflict.field, metricFieldKey);
           return (
             <div
               key={conflict.field}
@@ -233,7 +268,7 @@ export function IngestConflictBanner({
                       <span>Keep Current</span>
                     </button>
                   )}
-                  {onApplyIncoming && (
+                  {onApplyIncoming && canApplyField && (
                     <button
                       type="button"
                       disabled={isBusy}

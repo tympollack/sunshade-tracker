@@ -68,7 +68,14 @@ import {
 
 const MAX_INGEST_BATCHES = 25;
 const MAX_INGEST_BATCH_ITEMS = 500;
+const INGEST_LOOKUP_CHUNK_SIZE = 200;
 const VALID_MERGE_STRATEGIES = new Set<IngestMergeStrategy>(['preserve_existing', 'overwrite']);
+
+interface DryRunProjectOverlay {
+  priorByRef: Map<string, any>;
+  refToId: Map<string, string>;
+  nextOrder: number | null;
+}
 
 interface IngestStats {
   created: number;
@@ -162,6 +169,7 @@ export async function POST(req: NextRequest) {
       errors: Array<{ message: string; status?: number }>;
     }> = [];
     let failedItems = 0;
+    const dryRunOverlays = isDryRun ? new Map<string, DryRunProjectOverlay>() : undefined;
 
     // Each batch is processed independently so one failure never aborts the others
     for (const batch of batches) {
@@ -229,7 +237,8 @@ export async function POST(req: NextRequest) {
             merge_strategy: mergeStrategy,
           },
           stats,
-          isDryRun
+          isDryRun,
+          dryRunOverlays
         );
         const json: any = await res.json().catch(() => ({}));
         if (res.ok) {
@@ -287,7 +296,8 @@ async function ingestIntoProject(
   authContext: any,
   body: Record<string, any>,
   stats?: IngestStats,
-  dryRun: boolean = false
+  dryRun: boolean = false,
+  dryRunOverlays?: Map<string, DryRunProjectOverlay>
 ): Promise<NextResponse> {
   try {
     const auth = { context: authContext };
@@ -396,18 +406,20 @@ async function ingestIntoProject(
 
     // Helper to check if a sprint is closed/completed/locked
     const isSprintClosed = (sprintVal?: string | null): boolean => {
-      if (!sprintVal || sprintVal === '__none__' || sprintVal === 'unplanned') return false;
+      if (typeof sprintVal !== 'string') return false;
+      const trimmedSprint = sprintVal.trim();
+      if (!trimmedSprint || trimmedSprint === '__none__' || trimmedSprint === 'unplanned') return false;
       const allSprints = [
         ...(Array.isArray(settings?.sprint_settings?.sprints) ? settings.sprint_settings.sprints : []),
         ...(Array.isArray(settings?.sprint_settings?.managed_sprints) ? settings.sprint_settings.managed_sprints : []),
       ];
       const match = allSprints.find(
         (s: any) =>
-          s.name?.toLowerCase() === sprintVal.trim().toLowerCase() ||
-          s.id === sprintVal.trim()
+          (typeof s?.name === 'string' && s.name.toLowerCase() === trimmedSprint.toLowerCase()) ||
+          s?.id === trimmedSprint
       );
       if (match) {
-        const st = (match.status || '').toLowerCase();
+        const st = typeof match.status === 'string' ? match.status.toLowerCase() : '';
         return st === 'completed' || st === 'closed' || st === 'locked';
       }
       return false;
@@ -470,30 +482,49 @@ async function ingestIntoProject(
     const defaultStatus = settings.statuses?.[0]?.id || 'not_started';
     const defaultType = settings.hierarchy?.[settings.hierarchy.length - 1]?.type || 'task';
 
-    // 3. Query existing maximum order_index to append sequentially
-    let lastItemQuery: any = supabaseAdmin
-      .from('work_items')
-      .select('order_index')
-      .eq('project_id', project.id);
-
-    if (typeof lastItemQuery.is === 'function') {
-      lastItemQuery = lastItemQuery.is('deleted_at', null);
+    const projectOverlay =
+      dryRun && dryRunOverlays
+        ? dryRunOverlays.get(project.id) || {
+            priorByRef: new Map<string, any>(),
+            refToId: new Map<string, string>(),
+            nextOrder: null,
+          }
+        : null;
+    if (dryRun && dryRunOverlays && projectOverlay && !dryRunOverlays.has(project.id)) {
+      dryRunOverlays.set(project.id, projectOverlay);
     }
 
-    const { data: lastItem } = await lastItemQuery
-      .order('order_index', { ascending: false })
-      .limit(1)
-      .single();
+    let currentOrder: number;
+    if (projectOverlay && projectOverlay.nextOrder !== null) {
+      currentOrder = projectOverlay.nextOrder;
+    } else {
+      // 3. Query existing maximum order_index to append sequentially
+      let lastItemQuery: any = supabaseAdmin
+        .from('work_items')
+        .select('order_index')
+        .eq('project_id', project.id);
 
-    let currentOrder = lastItem?.order_index ? lastItem.order_index + 1000.0 : 1000.0;
+      if (typeof lastItemQuery.is === 'function') {
+        lastItemQuery = lastItemQuery.is('deleted_at', null);
+      }
+
+      const { data: lastItem } = await lastItemQuery
+        .order('order_index', { ascending: false })
+        .limit(1)
+        .single();
+
+      currentOrder = lastItem?.order_index ? lastItem.order_index + 1000.0 : 1000.0;
+    }
 
     // 4. Batch Process Items
     const insertedItems: any[] = [];
     const itemMutationSnapshots: Array<{ item: any; prior: any }> = [];
     // Track batch external_ref_ids mapped to their resolved internal UUIDs for same-batch parent-child chaining
-    const batchRefMap = new Map<string, string>();
+    const batchRefMap = new Map<string, string>(projectOverlay ? projectOverlay.refToId : undefined);
 
-    // Retrieve prior states for existing external_ref_ids to correctly classify audits
+    // Retrieve prior states for existing external_ref_ids in bounded chunks.
+    // Never silently ignore lookup errors or truncation—doing so would treat existing rows as creates
+    // and cause destructive overwrites on upsert.
     const extRefIds = Array.from(
       new Set(
         (items || [])
@@ -504,52 +535,75 @@ async function ingestIntoProject(
     const priorItemsMap = new Map<string, any>();
 
     if (extRefIds.length > 0) {
-      try {
+      for (let i = 0; i < extRefIds.length; i += INGEST_LOOKUP_CHUNK_SIZE) {
+        const chunk = extRefIds.slice(i, i + INGEST_LOOKUP_CHUNK_SIZE);
         let priorQuery: any = supabaseAdmin
           .from('work_items')
           .select('*')
           .eq('project_id', project.id);
 
         if (typeof priorQuery?.in === 'function') {
-          priorQuery = priorQuery.in('external_ref_id', extRefIds);
-          const { data: priorRows } = await priorQuery;
+          priorQuery = priorQuery.in('external_ref_id', chunk);
+          const { data: priorRows, error: priorErr } = await priorQuery;
+          if (priorErr) {
+            return NextResponse.json(
+              { error: `Failed to load existing work items before ingest: ${priorErr.message || 'Database lookup failed'}` },
+              { status: 500 }
+            );
+          }
           for (const row of priorRows || []) {
             if (typeof row.external_ref_id === 'string' && row.external_ref_id.trim()) {
               priorItemsMap.set(row.external_ref_id.trim(), row);
             }
           }
         }
-      } catch (err) {
-        console.warn('[tracker:ingest] Error checking prior external_refs:', err);
+      }
+      if (projectOverlay) {
+        for (const ref of extRefIds) {
+          if (projectOverlay.priorByRef.has(ref)) {
+            priorItemsMap.set(ref, projectOverlay.priorByRef.get(ref));
+          }
+        }
       }
     }
 
-    // Pre-fetch external_ref_id for existing parent IDs so preserve_existing can detect unchanged vs reparenting
+    // Pre-fetch external_ref_id for existing parent IDs in bounded chunks
+    // so preserve_existing can detect unchanged vs reparenting accurately.
     const existingParentRefMap = new Map<string, string>();
+    if (projectOverlay) {
+      for (const [ref, id] of projectOverlay.refToId.entries()) {
+        existingParentRefMap.set(id, ref);
+      }
+    }
     const existingParentIds = Array.from(
       new Set(
         Array.from(priorItemsMap.values())
           .map((row) => (typeof row?.parent_id === 'string' && row.parent_id ? row.parent_id : ''))
-          .filter(Boolean)
+          .filter((id) => id && !existingParentRefMap.has(id) && !id.startsWith('dry-run:'))
       )
     );
     if (existingParentIds.length > 0) {
-      try {
+      for (let i = 0; i < existingParentIds.length; i += INGEST_LOOKUP_CHUNK_SIZE) {
+        const chunk = existingParentIds.slice(i, i + INGEST_LOOKUP_CHUNK_SIZE);
         let parentLookupQuery: any = supabaseAdmin
           .from('work_items')
           .select('id, external_ref_id')
           .eq('project_id', project.id);
         if (typeof parentLookupQuery?.in === 'function') {
-          parentLookupQuery = parentLookupQuery.in('id', existingParentIds);
-          const { data: parentRows } = await parentLookupQuery;
+          parentLookupQuery = parentLookupQuery.in('id', chunk);
+          const { data: parentRows, error: parentErr } = await parentLookupQuery;
+          if (parentErr) {
+            return NextResponse.json(
+              { error: `Failed to resolve existing parent references before ingest: ${parentErr.message || 'Database lookup failed'}` },
+              { status: 500 }
+            );
+          }
           for (const pRow of parentRows || []) {
             if (pRow?.id && typeof pRow.external_ref_id === 'string' && pRow.external_ref_id.trim()) {
               existingParentRefMap.set(pRow.id, pRow.external_ref_id.trim());
             }
           }
         }
-      } catch (err) {
-        console.warn('[tracker:ingest] Error resolving existing parent refs:', err);
       }
     }
 
@@ -665,7 +719,7 @@ async function ingestIntoProject(
           allDiscrepancies.push(...discrepancies);
         }
 
-        if (!prior || item.order_index !== undefined) {
+        if (item.order_index === undefined && (!prior || mergeStrategy === 'overwrite')) {
           currentOrder += 1000.0;
         }
 
@@ -684,11 +738,13 @@ async function ingestIntoProject(
           itemMutationSnapshots.push({ item: projected, prior });
           mutatedFlags.push(!isNoop);
           if (resolvedExternalRefId) {
-            batchRefMap.set(
-              resolvedExternalRefId,
-              prior?.id || `dry-run:${resolvedExternalRefId}`
-            );
+            const projectedId = prior?.id || `dry-run:${resolvedExternalRefId}`;
+            batchRefMap.set(resolvedExternalRefId, projectedId);
             priorItemsMap.set(resolvedExternalRefId, projected);
+            if (projectOverlay) {
+              projectOverlay.refToId.set(resolvedExternalRefId, projectedId);
+              projectOverlay.priorByRef.set(resolvedExternalRefId, projected);
+            }
           }
           continue;
         }
@@ -799,7 +855,32 @@ async function ingestIntoProject(
       stats.skipped_conflicts += skippedConflictsCount;
     }
 
+    if (projectOverlay && !writeError) {
+      projectOverlay.nextOrder = currentOrder;
+    }
+
     if (dryRun) {
+      if (writeError) {
+        return NextResponse.json(
+          {
+            success: false,
+            dry_run: true,
+            merge_strategy: mergeStrategy,
+            error: writeError?.message || 'Internal Server Error',
+            partial: insertedItems.length > 0,
+            count: insertedItems.length,
+            failed_count: items.length - insertedItems.length,
+            summary: {
+              created: createdCount,
+              updated: updatedCount,
+              skipped_conflicts: skippedConflictsCount,
+            },
+            discrepancies: allDiscrepancies,
+            items: insertedItems,
+          },
+          { status: 500 }
+        );
+      }
       return NextResponse.json({
         success: true,
         dry_run: true,

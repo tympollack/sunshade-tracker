@@ -18,8 +18,9 @@ import { MintAttestationBanner } from '@/components/work-items/MintAttestationBa
 import {
   IngestConflictBanner,
   getIngestConflicts,
+  isApplicableIngestConflictField,
 } from '@/components/work-items/IngestConflictBanner';
-import type { IngestConflictEntry } from '@/types/tracker';
+import { getWorkMetricConfig, type IngestConflictEntry } from '@/types/tracker';
 import { isItemCompletedInSettings } from '@/lib/sprint-utils';
 
 export interface ProjectInfo {
@@ -261,6 +262,7 @@ export function WorkItemModal(props: WorkItemModalProps) {
             <div className="space-y-4">
               <IngestConflictBanner
                 metadata={form.metadata}
+                metricFieldKey={getWorkMetricConfig(form.effectiveProjectSettings).field_key}
                 isReadOnly={isReadOnly || form.isLocked}
                 onKeepCurrent={(conflict: IngestConflictEntry) => {
                   const remaining = getIngestConflicts(form.metadata).filter(
@@ -273,6 +275,10 @@ export function WorkItemModal(props: WorkItemModalProps) {
                   }
                 }}
                 onApplyIncoming={(conflict: IngestConflictEntry) => {
+                  const metricKey = getWorkMetricConfig(form.effectiveProjectSettings).field_key;
+                  if (!isApplicableIngestConflictField(conflict.field, metricKey)) {
+                    return `Refusing to apply untrusted or protected field "${conflict.field}".`;
+                  }
                   if (conflict.field === 'status') {
                     const nextStatus = String(conflict.incoming_value ?? '');
                     if (!nextStatus) return 'Incoming status value is empty and cannot be applied.';

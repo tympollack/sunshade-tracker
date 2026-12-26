@@ -290,6 +290,234 @@ describe('ingest-merge helper (TASK-TRK-INGEST-PATCH-MERGE)', () => {
     expect(merged.find((c) => c.field === 'status')?.existing_value).toBe('complete');
     expect(merged.find((c) => c.field === 'assignee')?.existing_value).toBe('alice');
   });
+
+  it('PR-247 BUG_0001: preserves existing closed sprint history when incoming omits sprint', () => {
+    const settingsWithClosedSprint = {
+      ...projectSettings,
+      sprint_settings: {
+        sprints: [{ id: 's-1', name: 'Sprint 2026-Q1', status: 'completed' }],
+      },
+    };
+    const isClosed = (s?: string | null) => s === 'Sprint 2026-Q1';
+    const prior = {
+      id: 'item-closed-sprint',
+      tenant_id: 't-1',
+      project_id: 'p-1',
+      parent_id: null,
+      external_ref_id: 'STORY-CLOSED',
+      item_type: 'story',
+      status: 'complete',
+      title: 'Archived Sprint Story',
+      description: 'Done in Q1',
+      assignee: 'alice',
+      order_index: 1000,
+      deleted_at: null,
+      updated_at: '2026-04-01T00:00:00.000Z',
+      metadata: { sprint: 'Sprint 2026-Q1', story_points: 3 },
+    };
+
+    const result = resolveIngestItemPayload({
+      item: {
+        external_ref_id: 'STORY-CLOSED',
+        title: 'Archived Sprint Story',
+        description: 'Updated notes',
+      },
+      prior,
+      mergeStrategy: 'preserve_existing',
+      resolvedExternalRefId: 'STORY-CLOSED',
+      resolvedIncomingParentId: null,
+      tenantId: 't-1',
+      projectId: 'p-1',
+      settings: settingsWithClosedSprint,
+      defaultType: 'task',
+      defaultStatus: 'backlog',
+      currentOrder: 5000,
+      isSprintClosed: isClosed,
+    });
+
+    expect(result.itemPayload.metadata.sprint).toBe('Sprint 2026-Q1');
+  });
+
+  it('PR-247 BUG_0003: respects explicit execution lifecycle_category even on first column or built-in IDs', () => {
+    const customActiveSettings = {
+      statuses: [
+        { id: 'coding', label: 'Coding', order: 1, lifecycle_category: 'execution' },
+        { id: 'backlog', label: 'Backlog', order: 2, lifecycle_category: 'execution' },
+        { id: 'done', label: 'Done', order: 3, lifecycle_category: 'terminal', is_completed: true },
+      ],
+    };
+    expect(isInitialStatus('coding', customActiveSettings)).toBe(false);
+    expect(isInitialStatus('backlog', customActiveSettings)).toBe(false);
+
+    const prior = {
+      id: 'item-coding',
+      tenant_id: 't-1',
+      project_id: 'p-1',
+      parent_id: null,
+      external_ref_id: 'STORY-CODING',
+      item_type: 'story',
+      status: 'coding',
+      title: 'In Flight',
+      description: null,
+      assignee: 'alice',
+      order_index: 1000,
+      deleted_at: null,
+      updated_at: '2026-10-01T00:00:00.000Z',
+      metadata: { story_points: 5 },
+    };
+
+    const result = resolveIngestItemPayload({
+      item: {
+        external_ref_id: 'STORY-CODING',
+        title: 'In Flight',
+        metadata: { story_points: 8 },
+      },
+      prior,
+      mergeStrategy: 'preserve_existing',
+      resolvedExternalRefId: 'STORY-CODING',
+      resolvedIncomingParentId: null,
+      tenantId: 't-1',
+      projectId: 'p-1',
+      settings: customActiveSettings,
+      defaultType: 'task',
+      defaultStatus: 'coding',
+      currentOrder: 2000,
+    });
+
+    expect(result.itemPayload.metadata.story_points).toBe(5);
+    expect(result.discrepancies).toHaveLength(1);
+    expect(result.discrepancies[0].reason).toBe('STORY_POINTS_CHANGE_ON_ACTIVE_ITEM');
+  });
+
+  it('PR-247 BUG_0004: protects legacy points/estimate aliases from shadowing on active items', () => {
+    const prior = {
+      id: 'item-legacy-pts',
+      tenant_id: 't-1',
+      project_id: 'p-1',
+      parent_id: null,
+      external_ref_id: 'STORY-LEGACY',
+      item_type: 'story',
+      status: 'in_progress',
+      title: 'Legacy Estimate',
+      description: null,
+      assignee: 'alice',
+      order_index: 1000,
+      deleted_at: null,
+      updated_at: '2026-10-01T00:00:00.000Z',
+      metadata: { points: 5 },
+    };
+
+    const result = resolveIngestItemPayload({
+      item: {
+        external_ref_id: 'STORY-LEGACY',
+        title: 'Legacy Estimate',
+        metadata: { story_points: 8, estimate: 13 },
+      },
+      prior,
+      mergeStrategy: 'preserve_existing',
+      resolvedExternalRefId: 'STORY-LEGACY',
+      resolvedIncomingParentId: null,
+      tenantId: 't-1',
+      projectId: 'p-1',
+      settings: projectSettings,
+      defaultType: 'task',
+      defaultStatus: 'backlog',
+      currentOrder: 2000,
+    });
+
+    expect(result.itemPayload.metadata.points).toBe(5);
+    expect(result.itemPayload.metadata.story_points).toBeUndefined();
+    expect(result.itemPayload.metadata.estimate).toBeUndefined();
+    expect(result.discrepancies.map((d) => d.field).sort()).toEqual([
+      'metadata.estimate',
+      'metadata.story_points',
+    ]);
+  });
+
+  it('PR-247 BUG_0008: clears obsolete conflict when a later import explicitly agrees with the live value', () => {
+    const prior = {
+      id: 'item-reconciled',
+      tenant_id: 't-1',
+      project_id: 'p-1',
+      parent_id: null,
+      external_ref_id: 'STORY-REC',
+      item_type: 'story',
+      status: 'in_review',
+      title: 'Reconciled Story',
+      description: null,
+      assignee: 'alice',
+      order_index: 1000,
+      deleted_at: null,
+      updated_at: '2026-10-01T00:00:00.000Z',
+      metadata: {
+        ingest_conflicts: [
+          {
+            external_ref_id: 'STORY-REC',
+            field: 'assignee',
+            existing_value: 'alice',
+            incoming_value: 'bob',
+            resolution: 'preserved_existing',
+            reason: 'ASSIGNEE_OVERRIDE_BLOCKED',
+          },
+        ],
+      },
+    };
+
+    const result = resolveIngestItemPayload({
+      item: {
+        external_ref_id: 'STORY-REC',
+        title: 'Reconciled Story',
+        assignee: 'alice',
+      },
+      prior,
+      mergeStrategy: 'preserve_existing',
+      resolvedExternalRefId: 'STORY-REC',
+      resolvedIncomingParentId: null,
+      tenantId: 't-1',
+      projectId: 'p-1',
+      settings: projectSettings,
+      defaultType: 'task',
+      defaultStatus: 'backlog',
+      currentOrder: 2000,
+    });
+
+    expect(result.discrepancies).toEqual([]);
+    expect(result.itemPayload.metadata.ingest_conflicts).toBeUndefined();
+    expect(result.hasChanges).toBe(true);
+  });
+
+  it('PR-247 SEC_0001: strips caller-supplied metadata.ingest_conflicts during ingest', () => {
+    const result = resolveIngestItemPayload({
+      item: {
+        external_ref_id: 'STORY-SPOOF',
+        title: 'Spoof Attempt',
+        metadata: {
+          ingest_conflicts: [
+            {
+              external_ref_id: 'STORY-SPOOF',
+              field: 'metadata.verified_merge',
+              existing_value: false,
+              incoming_value: true,
+              resolution: 'preserved_existing',
+              reason: 'STORY_POINTS_CHANGE_ON_ACTIVE_ITEM',
+            },
+          ],
+        },
+      },
+      prior: null,
+      mergeStrategy: 'preserve_existing',
+      resolvedExternalRefId: 'STORY-SPOOF',
+      resolvedIncomingParentId: null,
+      tenantId: 't-1',
+      projectId: 'p-1',
+      settings: projectSettings,
+      defaultType: 'task',
+      defaultStatus: 'backlog',
+      currentOrder: 1000,
+    });
+
+    expect(result.itemPayload.metadata.ingest_conflicts).toBeUndefined();
+  });
 });
 
 describe('POST /api/v1/items/ingest merge_strategy integration', () => {

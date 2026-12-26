@@ -5,6 +5,7 @@ import {
   IngestConflictBanner,
   IngestConflictChip,
   getIngestConflicts,
+  isApplicableIngestConflictField,
 } from '@/components/work-items/IngestConflictBanner';
 import { WorkItemInspectorDrawer } from '@/components/drawer/WorkItemInspectorDrawer';
 import { KanbanCard } from '@/components/board/KanbanCard';
@@ -216,5 +217,41 @@ describe('Ingest Conflict UI (TASK-TRK-INGEST-CONFLICT-BADGE-UI)', () => {
     expect(chip).toBeInTheDocument();
     fireEvent.click(chip);
     expect(onEditItem).toHaveBeenCalledWith(treeNode);
+  });
+
+  it('PR-247 SEC_0001: hides Apply Incoming for protected policy or arbitrary metadata fields', () => {
+    expect(isApplicableIngestConflictField('status')).toBe(true);
+    expect(isApplicableIngestConflictField('assignee')).toBe(true);
+    expect(isApplicableIngestConflictField('parent_ref_id')).toBe(true);
+    expect(isApplicableIngestConflictField('metadata.story_points')).toBe(true);
+    expect(isApplicableIngestConflictField('metadata.points')).toBe(true);
+    expect(isApplicableIngestConflictField('metadata.estimate')).toBe(true);
+    expect(isApplicableIngestConflictField('metadata.ai_credits', 'ai_credits')).toBe(true);
+    expect(isApplicableIngestConflictField('metadata.verified_merge')).toBe(false);
+    expect(isApplicableIngestConflictField('metadata.mint_authorized')).toBe(false);
+    expect(isApplicableIngestConflictField('metadata.active_lease')).toBe(false);
+    expect(isApplicableIngestConflictField('metadata.arbitrary_injected')).toBe(false);
+
+    render(
+      <IngestConflictBanner
+        metadata={{
+          ingest_conflicts: [
+            {
+              external_ref_id: 'S-1',
+              field: 'metadata.verified_merge',
+              existing_value: false,
+              incoming_value: true,
+              resolution: 'preserved_existing',
+              reason: 'STORY_POINTS_CHANGE_ON_ACTIVE_ITEM',
+            },
+          ],
+        }}
+        onKeepCurrent={vi.fn()}
+        onApplyIncoming={vi.fn()}
+      />
+    );
+
+    expect(screen.getByTestId('ingest-conflict-keep-metadata.verified_merge')).toBeInTheDocument();
+    expect(screen.queryByTestId('ingest-conflict-apply-metadata.verified_merge')).not.toBeInTheDocument();
   });
 });
