@@ -1218,6 +1218,38 @@ export async function atomicSprintSwapAction(params: {
 
     const incomingDescendantIds = getDescendantIds(incomingItem);
 
+    // Reject ejections whose expanded descendant set contains active (non-unstarted, non-completed) work
+    if (ejectedItems.length > 0) {
+      const { isUnstartedStatus } = await import('@/lib/services/sprintGuardrailService');
+      const { resolveMetricRules } = await import('@/lib/services/sprintAnalyticsService');
+      const effectiveMetricRules = resolveMetricRules(swapProjectSettings);
+      const targetSprintLower = sprintName.trim().toLowerCase();
+
+      for (const ej of ejectedItems) {
+        const descIds = getDescendantIds(ej);
+        for (const descId of descIds) {
+          const desc = allProjectItems.find((it: any) => it.id === descId);
+          if (!desc) continue;
+          const descSprintName = String(desc.metadata?.sprint || '').trim().toLowerCase();
+          const inTargetSprint =
+            !descSprintName ||
+            descSprintName === targetSprintLower ||
+            desc.sprint_id === ej.sprint_id;
+          if (
+            inTargetSprint &&
+            !isItemCompletedInSettings(desc.status, swapProjectSettings) &&
+            !isUnstartedStatus(desc.status, effectiveMetricRules.unstarted_statuses)
+          ) {
+            return {
+              success: false,
+              error: `Cannot eject ${ej.external_ref_id || ej.id}: child item ${desc.external_ref_id || desc.id} is already in progress (${desc.status}).`,
+              code: 'INVALID_EJECTION',
+            };
+          }
+        }
+      }
+    }
+
     // 5. Validate through sprintGuardrailService
     // Prevent callers from passing options.rules to bypass server governance
     const safeOptions = options ? { ...options } : undefined;

@@ -1,5 +1,6 @@
 import type { MetricRules, WorkItem } from '@/types/tracker';
 import {
+  evaluateProjectedSprintCapacity,
   extractStoryPoints,
   isEmergencyPriority,
   isUnstartedStatus,
@@ -28,6 +29,8 @@ export interface RecommendZeroSumSwapsParams {
   sprintItems: WorkItem[];
   allProjectItems?: WorkItem[];
   incomingItemId?: string;
+  committedPoints?: number;
+  enteringItems?: WorkItem[];
   metricKey?: string;
   unit?: string;
   rules?: MetricRules;
@@ -74,6 +77,56 @@ function parseDepRefs(raw: any): string[] {
     .filter(Boolean);
 }
 
+function collectSprintDescendants(
+  root: WorkItem,
+  scope: WorkItem[],
+  rules?: MetricRules
+): WorkItem[] {
+  const visited = new Set<string>();
+  if (root.id) visited.add(root.id);
+  const descendants: WorkItem[] = [];
+
+  const walk = (currId?: string, currExt?: string | null) => {
+    for (const candidate of scope) {
+      if (!candidate?.id || visited.has(candidate.id)) continue;
+      if (isCompletedOrClosed(candidate.status, rules)) continue;
+      const matchesParent =
+        (currId && candidate.parent_id === currId) ||
+        Boolean(currExt && candidate.parent_id === currExt);
+      if (matchesParent) {
+        visited.add(candidate.id);
+        descendants.push(candidate);
+        walk(candidate.id, candidate.external_ref_id);
+      }
+    }
+  };
+
+  walk(root.id, root.external_ref_id);
+  return descendants;
+}
+
+function expandEjectionBundle(
+  selectedRoots: WorkItem[],
+  scope: WorkItem[],
+  rules?: MetricRules
+): WorkItem[] {
+  const seen = new Set<string>();
+  const expanded: WorkItem[] = [];
+  for (const root of selectedRoots) {
+    if (root?.id && !seen.has(root.id)) {
+      seen.add(root.id);
+      expanded.push(root);
+    }
+    for (const desc of collectSprintDescendants(root, scope, rules)) {
+      if (desc?.id && !seen.has(desc.id)) {
+        seen.add(desc.id);
+        expanded.push(desc);
+      }
+    }
+  }
+  return expanded;
+}
+
 function formatItemLabel(item: WorkItem, metricKey?: string, unit: string = 'pts'): string {
   const ref = item.external_ref_id || item.title || item.id.slice(0, 8);
   const pts = extractStoryPoints(item, metricKey);
@@ -93,6 +146,8 @@ export function recommendZeroSumSwaps(
     sprintItems,
     allProjectItems,
     incomingItemId,
+    committedPoints,
+    enteringItems,
     metricKey,
     unit = 'pts',
     rules,
@@ -164,6 +219,12 @@ export function recommendZeroSumSwaps(
       continue;
     }
 
+    const descendants = collectSprintDescendants(item, dependencyScope, rules);
+    if (descendants.some((d) => isInProgressLike(d.status, rules))) {
+      excludedReasons[item.id] = 'has_in_progress_descendant';
+      continue;
+    }
+
     const weight = getPriorityWeight(item);
     if (isEmergencyPriority(item, rules)) {
       excludedReasons[item.id] = 'emergency_priority';
@@ -194,18 +255,47 @@ export function recommendZeroSumSwaps(
   const combos: SwapRecommendation[] = [];
   const seenKeys = new Set<string>();
 
-  const considerCombo = (entries: Array<{ item: WorkItem; points: number; weight: number }>) => {
-    const totalPoints = entries.reduce((sum, e) => sum + e.points, 0);
-    if (totalPoints < targetPoints) return;
+  const useCapacityProjection =
+    committedPoints !== undefined &&
+    committedPoints !== null &&
+    Array.isArray(allProjectItems) &&
+    allProjectItems.length > 0 &&
+    Array.isArray(enteringItems) &&
+    enteringItems.length > 0;
 
+  const considerCombo = (entries: Array<{ item: WorkItem; points: number; weight: number }>) => {
     const sortedIds = entries.map((e) => e.item.id).sort();
     const key = sortedIds.join('|');
     if (seenKeys.has(key)) return;
+
+    const items = entries.map((e) => e.item);
+    let totalPoints: number;
+    let wastePoints: number;
+
+    if (useCapacityProjection) {
+      const expandedEjected = expandEjectionBundle(items, allProjectItems!, rules);
+      if (expandedEjected.some((e) => isInProgressLike(e.status, rules))) {
+        return;
+      }
+      const proj = evaluateProjectedSprintCapacity({
+        currentSprintItems: allProjectItems!,
+        incomingItems: enteringItems!,
+        ejectedItems: expandedEjected,
+        committedPoints: committedPoints!,
+        metricKeyOrSettings: metricKey,
+      });
+      if (!proj.isSwapSatisfied) return;
+      totalPoints = Math.max(0, proj.projectedPoints - proj.afterSwapPoints);
+      wastePoints = Math.max(0, totalPoints - targetPoints);
+    } else {
+      totalPoints = entries.reduce((sum, e) => sum + e.points, 0);
+      if (totalPoints < targetPoints) return;
+      wastePoints = totalPoints - targetPoints;
+    }
+
     seenKeys.add(key);
 
-    const wastePoints = totalPoints - targetPoints;
     const priorityScore = entries.reduce((sum, e) => sum + e.weight, 0) / entries.length;
-    const items = entries.map((e) => e.item);
     const summaryLabel = items.map((it) => formatItemLabel(it, metricKey, unit)).join(' + ');
 
     combos.push({
@@ -238,7 +328,7 @@ export function recommendZeroSumSwaps(
   if (maxSize >= 3) {
     for (let i = 0; i < n; i++) {
       for (let j = i + 1; j < n; j++) {
-        if (pool[i].points + pool[j].points >= targetPoints) continue;
+        if (!useCapacityProjection && pool[i].points + pool[j].points >= targetPoints) continue;
         for (let k = j + 1; k < n; k++) {
           considerCombo([pool[i], pool[j], pool[k]]);
         }

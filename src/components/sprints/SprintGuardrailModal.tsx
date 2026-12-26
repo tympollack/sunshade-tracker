@@ -12,7 +12,10 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { WorkItem } from '@/types/tracker';
-import { isUnstartedStatus } from '@/lib/services/sprintGuardrailService';
+import {
+  evaluateProjectedSprintCapacity,
+  isUnstartedStatus,
+} from '@/lib/services/sprintGuardrailService';
 import { recommendZeroSumSwaps } from '@/lib/governance/swapRecommender';
 
 export interface SprintGuardrailModalProps {
@@ -31,6 +34,8 @@ export interface SprintGuardrailModalProps {
   requiredEjectionPoints: number;
   availableUnstartedItems: WorkItem[];
   allSprintItems?: WorkItem[];
+  committedPoints?: number;
+  enteringItems?: WorkItem[];
   isSubmitting?: boolean;
   metricKey?: string;
   unit?: string;
@@ -51,6 +56,8 @@ export const SprintGuardrailModal: React.FC<SprintGuardrailModalProps> = ({
   requiredEjectionPoints,
   availableUnstartedItems = [],
   allSprintItems,
+  committedPoints,
+  enteringItems,
   isSubmitting = false,
   metricKey,
   unit = 'pts',
@@ -85,6 +92,11 @@ export const SprintGuardrailModal: React.FC<SprintGuardrailModalProps> = ({
       sprintItems: eligibleItems,
       allProjectItems: allSprintItems || availableUnstartedItems,
       incomingItemId: incomingItem.id,
+      committedPoints,
+      enteringItems:
+        enteringItems && enteringItems.length > 0
+          ? enteringItems
+          : [incomingItem as WorkItem],
       metricKey,
       unit,
     });
@@ -94,27 +106,83 @@ export const SprintGuardrailModal: React.FC<SprintGuardrailModalProps> = ({
     eligibleItems,
     allSprintItems,
     availableUnstartedItems,
-    incomingItem.id,
+    committedPoints,
+    enteringItems,
+    incomingItem,
     metricKey,
     unit,
   ]);
 
-  // Differential math: points selected vs required
-  const selectedPoints = useMemo(() => {
-    return eligibleItems.reduce((acc, it) => {
-      if (selectedIds.has(it.id)) {
-        const raw = metricKey
-          ? (it.metadata?.[metricKey] ?? (metricKey === 'story_points' ? (it.metadata?.points ?? it.metadata?.estimate) : undefined))
-          : (it.metadata?.story_points ?? it.metadata?.points ?? 0);
-        const p = Number(raw);
-        return acc + (isNaN(p) || p < 0 ? 0 : p);
+  // Differential math: use shared leaf capacity projection when full baseline is available
+  const { selectedPoints, isSwapSatisfied } = useMemo(() => {
+    const selectedRoots = eligibleItems.filter((it) => selectedIds.has(it.id));
+    if (
+      selectedRoots.length > 0 &&
+      allSprintItems &&
+      allSprintItems.length > 0 &&
+      committedPoints !== undefined &&
+      committedPoints !== null
+    ) {
+      const seen = new Set<string>();
+      const expandedEjected: WorkItem[] = [];
+      const addWithDescendants = (root: WorkItem) => {
+        if (!root?.id || seen.has(root.id)) return;
+        seen.add(root.id);
+        expandedEjected.push(root);
+        for (const cand of allSprintItems) {
+          if (!cand?.id || seen.has(cand.id)) continue;
+          if (
+            cand.parent_id === root.id ||
+            (root.external_ref_id && cand.parent_id === root.external_ref_id)
+          ) {
+            addWithDescendants(cand);
+          }
+        }
+      };
+      for (const root of selectedRoots) {
+        addWithDescendants(root);
       }
-      return acc;
+
+      const effectiveEntering =
+        enteringItems && enteringItems.length > 0
+          ? enteringItems
+          : [incomingItem as WorkItem];
+      const proj = evaluateProjectedSprintCapacity({
+        currentSprintItems: allSprintItems,
+        incomingItems: effectiveEntering,
+        ejectedItems: expandedEjected,
+        committedPoints,
+        metricKeyOrSettings: metricKey,
+      });
+      return {
+        selectedPoints: Math.max(0, proj.projectedPoints - proj.afterSwapPoints),
+        isSwapSatisfied: proj.isSwapSatisfied,
+      };
+    }
+
+    const total = selectedRoots.reduce((acc, it) => {
+      const raw = metricKey
+        ? (it.metadata?.[metricKey] ?? (metricKey === 'story_points' ? (it.metadata?.points ?? it.metadata?.estimate) : undefined))
+        : (it.metadata?.story_points ?? it.metadata?.points ?? 0);
+      const p = Number(raw);
+      return acc + (isNaN(p) || p < 0 ? 0 : p);
     }, 0);
-  }, [eligibleItems, selectedIds, metricKey]);
+    return {
+      selectedPoints: total,
+      isSwapSatisfied: total >= requiredEjectionPoints,
+    };
+  }, [
+    eligibleItems,
+    selectedIds,
+    allSprintItems,
+    committedPoints,
+    enteringItems,
+    incomingItem,
+    metricKey,
+    requiredEjectionPoints,
+  ]);
 
   const remainingNeeded = Math.max(0, requiredEjectionPoints - selectedPoints);
-  const isSwapSatisfied = selectedPoints >= requiredEjectionPoints;
 
   const toggleItem = (id: string) => {
     setSelectedIds((prev) => {

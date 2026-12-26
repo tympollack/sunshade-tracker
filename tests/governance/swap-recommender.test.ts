@@ -101,4 +101,49 @@ describe('recommendZeroSumSwaps', () => {
     expect(res.recommendations[0].itemIds).toEqual(['low']);
     expect(res.recommendations[1].itemIds).toEqual(['high']);
   });
+
+  it('excludes unstarted parent items that have an in-progress descendant', () => {
+    const items = [
+      makeItem('parent-story', 'STORY-1', 5, { item_type: 'story', status: 'not_started' }),
+      makeItem('active-child', 'TASK-CHILD', 5, { parent_id: 'parent-story', status: 'in_progress' }),
+      makeItem('safe-task', 'TASK-SAFE', 5, { status: 'not_started', metadata: { story_points: 5, priority: 'Low' } }),
+    ];
+
+    const res = recommendZeroSumSwaps({
+      requiredEjectionPoints: 5,
+      sprintItems: items,
+      allProjectItems: items,
+    });
+
+    expect(res.excludedReasons['parent-story']).toBe('has_in_progress_descendant');
+    expect(res.recommendations.map((r) => r.itemIds)).toEqual([['safe-task']]);
+  });
+
+  it('rejects ejecting a parent sole leaf child when the remaining parent estimate breaks zero-sum capacity', () => {
+    const story = makeItem('story-parent', 'STORY-P', 3, { item_type: 'story', status: 'not_started' });
+    const soleChild = makeItem('child-only', 'TASK-ONLY', 5, {
+      parent_id: 'story-parent',
+      status: 'not_started',
+      metadata: { story_points: 5, priority: 'Low' },
+    });
+    const standalone = makeItem('standalone-5', 'TASK-SOLO', 5, {
+      status: 'not_started',
+      metadata: { story_points: 5, priority: 'Medium' },
+    });
+    const incoming = makeItem('incoming-5', 'TASK-IN', 5, { status: 'not_started' });
+
+    const allSprintItems = [story, soleChild, standalone];
+    const res = recommendZeroSumSwaps({
+      requiredEjectionPoints: 5,
+      incomingPoints: 5,
+      sprintItems: [soleChild, standalone],
+      allProjectItems: allSprintItems,
+      committedPoints: 10,
+      enteringItems: [incoming],
+    });
+
+    // Ejecting only soleChild leaves parent (3) + standalone (5) + incoming (5) = 13 > 10
+    expect(res.recommendations[0].itemIds).toEqual(['standalone-5']);
+    expect(res.recommendations[0].totalPoints).toBe(5);
+  });
 });
