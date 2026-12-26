@@ -17,6 +17,7 @@ import { CompactAssigneeCell, CompactStatusCell } from '@/components/common/Comp
 import { RowFieldCell } from '@/components/common/RowFieldCell';
 import { ResolvedRowColumn, resolveEffectiveRowColumns } from '@/lib/row-columns';
 import { getLevelBadgeClasses, getLevelBadgeStyle } from '@/components/TreeNode';
+import { IngestConflictChip, getIngestConflicts } from '@/components/work-items/IngestConflictBanner';
 
 interface ValidChildType {
   type: string;
@@ -108,6 +109,7 @@ export function TreeNodeCard({
     visibleColumns ?? resolveEffectiveRowColumns(projectSettings, 'tree');
   const showRefId = effectiveColumns.some((c) => c.key === 'ref_id');
   const rightColumns = effectiveColumns.filter((c) => c.placement === 'right');
+  const ingestConflictCount = getIngestConflicts(item.metadata).length;
 
   return (
     <div
@@ -199,6 +201,14 @@ export function TreeNodeCard({
               <AlertTriangle className="w-3 h-3 text-rose-400 shrink-0" />
               <span>Nesting Conflict</span>
             </button>
+          )}
+
+          {ingestConflictCount > 0 && (
+            <IngestConflictChip
+              count={ingestConflictCount}
+              onClick={onEditItem ? () => onEditItem(item) : undefined}
+              testId={`tree-ingest-conflict-chip-${item.id}`}
+            />
           )}
 
           {/* Title & Ref ID */}

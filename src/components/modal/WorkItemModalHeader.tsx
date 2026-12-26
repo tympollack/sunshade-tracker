@@ -15,6 +15,7 @@ import { CopyableRefId } from '@/components/CopyableRefId';
 import { GitHubBadge } from '@/components/GitHubBadge';
 import { extractGitHubMetadata } from '@/lib/github-metadata';
 import { copyToClipboard } from '@/lib/clipboard';
+import { IngestConflictChip, getIngestConflicts } from '@/components/work-items/IngestConflictBanner';
 
 export interface WorkItemModalHeaderProps {
   item: WorkItem;
@@ -26,6 +27,7 @@ export interface WorkItemModalHeaderProps {
   childCount: number;
   auditLogsCount: number;
   commentsCount?: number;
+  metadata?: Record<string, any> | null;
   tenantSlug?: string;
   projectSettings?: any;
   githubRepo?: string;
@@ -44,6 +46,7 @@ export function WorkItemModalHeader({
   childCount,
   auditLogsCount,
   commentsCount,
+  metadata,
   tenantSlug,
   projectSettings,
   githubRepo,
@@ -61,6 +64,7 @@ export function WorkItemModalHeader({
     extractGitHubMetadata(item.metadata, effectiveGithubRepo);
 
   const isAssociatedTab = activeTab === 'associated' || activeTab === 'children';
+  const ingestConflictCount = getIngestConflicts(metadata ?? item.metadata).length;
 
   const handleCopyId = async (idOverride?: string) => {
     const textToCopy = idOverride || item.external_ref_id || item.id;
@@ -113,6 +117,9 @@ export function WorkItemModalHeader({
               repo={modalRepo}
               owner={modalOwner}
             />
+          )}
+          {ingestConflictCount > 0 && (
+            <IngestConflictChip count={ingestConflictCount} />
           )}
         </div>
 

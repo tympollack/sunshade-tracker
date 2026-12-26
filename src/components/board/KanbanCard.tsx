@@ -20,6 +20,7 @@ import { getHierarchyLevelColor } from '@/lib/hierarchy-colors';
 import { PointBadge } from '@/components/common/PointBadge';
 import { SpYieldBadge } from '@/components/board/SpYieldBadge';
 import { CardMetadataChips } from '@/components/board/CardMetadataChips';
+import { IngestConflictChip, getIngestConflicts } from '@/components/work-items/IngestConflictBanner';
 
 function formatCardTimestamp(dateString?: string): string | null {
   if (!dateString) return null;
@@ -172,6 +173,7 @@ export const KanbanCard: React.FC<KanbanCardProps> = ({
   const isStalled = isSevereStalled || hasFlag('stall') || hasFlag('stalled');
   const isAging = (!isStalled && isAgingInProgress) || hasFlag('aging');
   const isReview = hasFlag('review') || hasFlag('in_review') || Boolean(item.metadata?.needs_review);
+  const ingestConflictCount = getIngestConflicts(item.metadata).length;
 
   if (compact) {
     return (
@@ -324,6 +326,14 @@ export const KanbanCard: React.FC<KanbanCardProps> = ({
                 <Eye className="w-3.5 h-3.5 text-purple-400" />
                 <span className="sr-only">Needs Review</span>
               </span>
+            )}
+
+            {ingestConflictCount > 0 && (
+              <IngestConflictChip
+                count={ingestConflictCount}
+                compact
+                testId={`card-ingest-conflict-badge-${item.id}`}
+              />
             )}
 
             {isCardImmutable && (
@@ -541,6 +551,7 @@ export const KanbanCard: React.FC<KanbanCardProps> = ({
         isStalled ||
         isAging ||
         isReview ||
+        ingestConflictCount > 0 ||
         isCardImmutable) && (
         <div
           data-testid={`kanban-card-badges-${item.id}`}
@@ -622,6 +633,13 @@ export const KanbanCard: React.FC<KanbanCardProps> = ({
               <Lock className="w-2.5 h-2.5 text-purple-400" />
               <span>Locked</span>
             </span>
+          )}
+
+          {ingestConflictCount > 0 && (
+            <IngestConflictChip
+              count={ingestConflictCount}
+              testId={`card-ingest-conflict-badge-${item.id}`}
+            />
           )}
         </div>
       )}
