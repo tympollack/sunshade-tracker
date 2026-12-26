@@ -7,6 +7,7 @@ import { deriveProjectPrefix, generateSequentialRefsForBatch } from '@/lib/ref-g
 import { isItemImmutableDueToCompletedSprint } from '@/lib/sprint-utils';
 import { validateEstimateImmutability } from '@/lib/services/sprintGuardrailService';
 import { validateTransitionGuards } from '@/lib/automation/guardEvaluator';
+import { evaluateTransitionGuardsWithPrerequisites } from '@/lib/automation/crossProjectGuard';
 import {
   evaluateArtifactRequirementOnCompletion,
   evaluateReassignmentGuards,
@@ -1834,9 +1835,15 @@ export async function handleBulkUpdateItems(
           ...(itemUpdate.metadata || {}),
           ...(updates.metadata && typeof updates.metadata === 'object' ? updates.metadata : {}),
         };
-        const guardResult = validateTransitionGuards(item, updates.status, projectSettings, {
-          ...itemUpdate,
-          metadata: candidateMetadata,
+        const guardResult = await evaluateTransitionGuardsWithPrerequisites({
+          tenantId,
+          item,
+          newStatus: updates.status,
+          projectSettings,
+          patchOrMetadata: {
+            ...itemUpdate,
+            metadata: candidateMetadata,
+          },
         });
         if (!guardResult.allowed) {
           if (isGuardOverridden) {
@@ -2381,9 +2388,15 @@ export async function handleBulkUpdateItems(
           ...(patchFields.metadata || {}),
           ...(it.metadata && typeof it.metadata === 'object' ? it.metadata : {}),
         };
-        const guardResult = validateTransitionGuards(existing, it.status, projectSettings, {
-          ...patchFields,
-          metadata: candidateMetadata,
+        const guardResult = await evaluateTransitionGuardsWithPrerequisites({
+          tenantId,
+          item: existing,
+          newStatus: it.status,
+          projectSettings,
+          patchOrMetadata: {
+            ...patchFields,
+            metadata: candidateMetadata,
+          },
         });
         if (!guardResult.allowed) {
           if (isGuardOverridden) {

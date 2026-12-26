@@ -373,6 +373,14 @@ export interface CalculateCalendarSlotAction {
   [key: string]: any;
 }
 
+export interface EmitCrossProjectEventAction {
+  type: 'emit_cross_project_event';
+  target_project_slug: string;
+  event: string;
+  payload?: Record<string, any>;
+  [key: string]: any;
+}
+
 export interface TransitionStatusAction {
   type: 'transition_status';
   status: string;
@@ -402,6 +410,7 @@ export type AutomationAction =
   | PatchMetadataAction
   | CreateItemAction
   | CalculateCalendarSlotAction
+  | EmitCrossProjectEventAction
   | TransitionStatusAction
   | AddCommentAction
   | GenericAutomationAction;

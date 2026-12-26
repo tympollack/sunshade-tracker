@@ -692,6 +692,7 @@ export interface ExecuteAutomationsOptions {
   source?: string;
   event_type?: string;
   payload?: Record<string, any>;
+  crossProjectDepth?: number;
   transitionDepth?: number;
 }
 
@@ -929,6 +930,7 @@ export async function executeProjectAutomations(
   }
 
   // If items array is empty but an eventPayload is supplied, treat eventPayload as a context item
+  const isSyntheticPayloadItem = items.length === 0;
   const targetItems: any[] = items.length > 0 ? items : (effectivePayload ? [effectivePayload] : []);
   if (targetItems.length === 0) {
     if (isCiFailure && result.createdItems.length === 0) {
@@ -1060,7 +1062,45 @@ export async function executeProjectAutomations(
               patchedFields.deployment_status = eventPayload.deployment_status;
             }
 
-            const nextMetadata = { ...(item.metadata || {}), ...patchedFields };
+            let baseMetadata: Record<string, any> = { ...(item.metadata || {}) };
+            if (
+              isSyntheticPayloadItem &&
+              item.id &&
+              supabaseAdmin &&
+              typeof supabaseAdmin.from === 'function'
+            ) {
+              let existingQuery: any = supabaseAdmin
+                .from('work_items')
+                .select('metadata')
+                .eq('id', item.id);
+              if (tenantId && typeof existingQuery?.eq === 'function') {
+                existingQuery = existingQuery.eq('tenant_id', tenantId);
+              }
+              if (projectId && typeof existingQuery?.eq === 'function') {
+                existingQuery = existingQuery.eq('project_id', projectId);
+              }
+              if (typeof existingQuery?.is === 'function') {
+                existingQuery = existingQuery.is('deleted_at', null);
+              }
+              if (typeof existingQuery?.maybeSingle === 'function') {
+                const { data: existingRow, error: existingErr } = await existingQuery.maybeSingle();
+                if (existingErr) {
+                  console.error(
+                    '[tracker:automation] Failed to read persisted metadata before patch:',
+                    rule.name || rule.id,
+                    existingErr
+                  );
+                  continue;
+                }
+                if (existingRow && typeof existingRow.metadata === 'object' && existingRow.metadata !== null) {
+                  baseMetadata = { ...existingRow.metadata };
+                } else {
+                  baseMetadata = {};
+                }
+              }
+            }
+
+            const nextMetadata = { ...baseMetadata, ...patchedFields };
             if (typeof patchedFields.approval_badge === 'string' && patchedFields.approval_badge.trim()) {
               const badge = patchedFields.approval_badge.trim();
               const existingBadges = Array.isArray(item.metadata?.approval_badges)
@@ -1328,7 +1368,45 @@ export async function executeProjectAutomations(
               calculated_at: new Date().toISOString(),
             };
 
-            const nextMetadata = { ...(item.metadata || {}), ...patchedFields };
+            let baseMetadata: Record<string, any> = { ...(item.metadata || {}) };
+            if (
+              isSyntheticPayloadItem &&
+              item.id &&
+              supabaseAdmin &&
+              typeof supabaseAdmin.from === 'function'
+            ) {
+              let existingQuery: any = supabaseAdmin
+                .from('work_items')
+                .select('metadata')
+                .eq('id', item.id);
+              if (tenantId && typeof existingQuery?.eq === 'function') {
+                existingQuery = existingQuery.eq('tenant_id', tenantId);
+              }
+              if (projectId && typeof existingQuery?.eq === 'function') {
+                existingQuery = existingQuery.eq('project_id', projectId);
+              }
+              if (typeof existingQuery?.is === 'function') {
+                existingQuery = existingQuery.is('deleted_at', null);
+              }
+              if (typeof existingQuery?.maybeSingle === 'function') {
+                const { data: existingRow, error: existingErr } = await existingQuery.maybeSingle();
+                if (existingErr) {
+                  console.error(
+                    '[tracker:automation] Failed to read persisted metadata before patch:',
+                    rule.name || rule.id,
+                    existingErr
+                  );
+                  continue;
+                }
+                if (existingRow && typeof existingRow.metadata === 'object' && existingRow.metadata !== null) {
+                  baseMetadata = { ...existingRow.metadata };
+                } else {
+                  baseMetadata = {};
+                }
+              }
+            }
+
+            const nextMetadata = { ...baseMetadata, ...patchedFields };
             item.metadata = nextMetadata;
             contextItem.metadata = nextMetadata;
 
@@ -1355,6 +1433,38 @@ export async function executeProjectAutomations(
 
             if (!result.updatedItems.some((u) => u.id === item.id)) {
               result.updatedItems.push(item);
+            }
+          } else if (actionType === 'emit_cross_project_event') {
+            const targetProjectSlug = String((action as any).target_project_slug || '').trim();
+            const emittedEvent = String((action as any).event || '').trim();
+            if (!targetProjectSlug || !emittedEvent) continue;
+
+            const { emitCrossProjectEvent } = await import('@/lib/automation/crossProjectBus');
+            const busResult = await emitCrossProjectEvent({
+              tenantId,
+              sourceProjectId: projectId,
+              targetProjectSlug,
+              event: emittedEvent,
+              payload: (action as any).payload || {},
+              contextItem,
+              actorId,
+              actorName,
+              depth: options.crossProjectDepth ?? 0,
+              interpolateFn: interpolate,
+              executeAutomationsFn: executeProjectAutomations,
+            });
+
+            if (busResult.dispatched) {
+              result.createdItems.push(...busResult.createdItems);
+              for (const u of busResult.updatedItems) {
+                if (!result.updatedItems.some((ex) => ex.id === u.id)) {
+                  result.updatedItems.push(u);
+                }
+              }
+            } else if (busResult.error) {
+              console.warn(
+                `[tracker:automation] Cross-project event skipped in rule "${rule.name || rule.id}": ${busResult.error}`
+              );
             }
           } else if (actionType === 'transition_status') {
             const rawTarget = String((action as any).status || '').trim();
