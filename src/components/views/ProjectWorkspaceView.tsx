@@ -2251,6 +2251,9 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     sprintName: string;
     requiredEjectionPoints: number;
     availableUnstartedItems: WorkItem[];
+    allSprintItems?: WorkItem[];
+    committedPoints?: number;
+    enteringItems?: WorkItem[];
   } | null>(null);
 
   const handleConfirmGuardrailSwap = async (ejectedItemIds: string[]) => {
@@ -5189,6 +5192,9 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
           sprintName={guardrailBarrierData.sprintName}
           requiredEjectionPoints={guardrailBarrierData.requiredEjectionPoints}
           availableUnstartedItems={guardrailBarrierData.availableUnstartedItems}
+          allSprintItems={guardrailBarrierData.allSprintItems}
+          committedPoints={guardrailBarrierData.committedPoints}
+          enteringItems={guardrailBarrierData.enteringItems}
           metricKey={getWorkMetricConfig(projectSettings).field_key}
           unit={getWorkMetricConfig(projectSettings).unit_label || 'pts'}
         />

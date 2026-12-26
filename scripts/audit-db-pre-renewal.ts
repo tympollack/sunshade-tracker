@@ -4,7 +4,7 @@
  * across SunShade application schemas (tracker, cozy, valerie, patchwork, wsw, hub, public).
  */
 
-import { createClient } from '@supabase/supabase-js';
+import { createServiceClient } from '@digitalcanopy/supabase/server';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -51,9 +51,7 @@ export async function runPreRenewalDbAudit(options?: { strict?: boolean }): Prom
 
   if (serviceKey) {
     console.log('[DB Audit] Connecting to remote Supabase platform via Service Role...');
-    const supabase = createClient(supabaseUrl, serviceKey, {
-      auth: { persistSession: false },
-    });
+    const supabase = createServiceClient(supabaseUrl, serviceKey);
 
     // 1. Storage Capacity Check via RPC
     const { data: storageData, error: storageErr } = await supabase.rpc('get_database_storage_summary');

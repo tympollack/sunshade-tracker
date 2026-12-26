@@ -31,6 +31,9 @@ export interface SprintMoveOverflowDetails {
   sprintName: string;
   requiredEjectionPoints: number;
   availableUnstartedItems: WorkItem[];
+  allSprintItems?: WorkItem[];
+  committedPoints?: number;
+  enteringItems?: WorkItem[];
 }
 
 export interface MissingTargetSprintProject {
@@ -311,6 +314,9 @@ export function validateSprintMoveIntake(params: {
                 !movingIds.has(it.id) &&
                 isUnstartedStatus(it.status, resolvedRules.unstarted_statuses)
             ),
+            allSprintItems: baselineItems,
+            committedPoints: Number(committedPoints),
+            enteringItems: nonEmergencyItems,
           },
         };
       }

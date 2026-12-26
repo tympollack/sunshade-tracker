@@ -6,6 +6,10 @@ import { isUuid, isMissingSprintIdColumnError } from '@/lib/bulk-items';
 import { matchesCondition } from '@/lib/automation/predicateEvaluator';
 import { evaluateTransitionGuards } from '@/lib/automation/guardEvaluator';
 import { executeNonBlockingCompletionSideEffects } from '@/lib/service-refusal-server';
+import {
+  DEFAULT_GITHUB_AUTOMATIONS,
+  resolveWorkflowStatus,
+} from '@/lib/seeds/defaultAutomations';
 
 const MAX_TRANSITION_DEPTH = 2;
 import {
@@ -134,6 +138,18 @@ export function interpolate(templateString: string, contextItem: Record<string, 
     } else if (lookupPath.startsWith('settings.')) {
       const settingsKey = lookupPath.slice('settings.'.length);
       resolved = getByDotPath(contextItem.settings, settingsKey);
+      if (
+        (resolved === undefined || resolved === null || String(resolved).trim() === '') &&
+        (settingsKey === 'workflow.staging_status' ||
+          settingsKey === 'workflow.review_status' ||
+          settingsKey === 'workflow.blocked_status')
+      ) {
+        const wfKey = settingsKey.slice('workflow.'.length) as
+          | 'staging_status'
+          | 'review_status'
+          | 'blocked_status';
+        resolved = resolveWorkflowStatus(contextItem.settings, wfKey);
+      }
     } else if (lookupPath.includes('.')) {
       resolved = getByDotPath(contextItem, lookupPath);
       if (resolved === undefined && contextItem.metadata) {
@@ -155,6 +171,9 @@ export function interpolate(templateString: string, contextItem: Record<string, 
   });
 }
 
+import { isAllowedChildType, resolveDefaultChildType } from '@/lib/automation/hierarchyRules';
+export { isAllowedChildType, resolveDefaultChildType };
+
 export interface ExpandTemplateOptions {
   tenantId: string;
   projectId: string;
@@ -163,58 +182,6 @@ export interface ExpandTemplateOptions {
   settings?: ProjectSettings;
   actorId?: string | null;
   actorName?: string | null;
-}
-
-/**
- * Checks if a child item type is permitted under a given parent item type
- * based on project hierarchy definition.
- */
-export function isAllowedChildType(
-  parentType: string | undefined,
-  childType: string,
-  settings?: ProjectSettings
-): boolean {
-  if (!settings?.hierarchy || settings.hierarchy.length === 0 || !parentType) {
-    return true;
-  }
-  const childLevel = settings.hierarchy.find((h) => h.type === childType);
-  if (!childLevel) return false;
-  if (Array.isArray(childLevel.allowed_parents)) {
-    return childLevel.allowed_parents.includes(parentType);
-  }
-  return true;
-}
-
-/**
- * Resolves the default item_type compliant with project settings hierarchy.
- * Returns null if the parent is a leaf type that cannot have children.
- */
-export function resolveDefaultChildType(parentItem: any, settings?: ProjectSettings): string | null {
-  if (!settings?.hierarchy || settings.hierarchy.length === 0) {
-    return 'task';
-  }
-
-  const hierarchy = settings.hierarchy;
-  const parentType = parentItem?.item_type;
-
-  if (parentType) {
-    // 1. Look for a child type that explicitly allows parentItem.item_type as an allowed parent
-    const directChild = hierarchy.find(
-      (h) => Array.isArray(h.allowed_parents) && h.allowed_parents.includes(parentType)
-    );
-    if (directChild) return directChild.type;
-
-    // 2. Check if parent is at deepest level (leaf)
-    const sorted = [...hierarchy].sort((a, b) => (b.level ?? 0) - (a.level ?? 0));
-    const deepestLevel = sorted[0]?.level ?? 0;
-    const parentLevelObj = hierarchy.find((h) => h.type === parentType);
-    if (parentLevelObj && parentLevelObj.level >= deepestLevel) {
-      return null;
-    }
-  }
-
-  const sorted = [...hierarchy].sort((a, b) => (b.level ?? 0) - (a.level ?? 0));
-  return sorted[0]?.type || 'task';
 }
 
 /**
@@ -676,6 +643,7 @@ export interface ExecuteAutomationsOptions {
   source?: string;
   event_type?: string;
   payload?: Record<string, any>;
+  crossProjectDepth?: number;
   transitionDepth?: number;
 }
 
@@ -913,6 +881,7 @@ export async function executeProjectAutomations(
   }
 
   // If items array is empty but an eventPayload is supplied, treat eventPayload as a context item
+  const isSyntheticPayloadItem = items.length === 0;
   const targetItems: any[] = items.length > 0 ? items : (effectivePayload ? [effectivePayload] : []);
   if (targetItems.length === 0) {
     if (isCiFailure && result.createdItems.length === 0) {
@@ -1044,8 +1013,57 @@ export async function executeProjectAutomations(
               patchedFields.deployment_status = eventPayload.deployment_status;
             }
 
-            const nextMetadata = { ...(item.metadata || {}), ...patchedFields };
+            let baseMetadata: Record<string, any> = { ...(item.metadata || {}) };
+            if (
+              isSyntheticPayloadItem &&
+              item.id &&
+              supabaseAdmin &&
+              typeof supabaseAdmin.from === 'function'
+            ) {
+              let existingQuery: any = supabaseAdmin
+                .from('work_items')
+                .select('metadata')
+                .eq('id', item.id);
+              if (tenantId && typeof existingQuery?.eq === 'function') {
+                existingQuery = existingQuery.eq('tenant_id', tenantId);
+              }
+              if (projectId && typeof existingQuery?.eq === 'function') {
+                existingQuery = existingQuery.eq('project_id', projectId);
+              }
+              if (typeof existingQuery?.is === 'function') {
+                existingQuery = existingQuery.is('deleted_at', null);
+              }
+              if (typeof existingQuery?.maybeSingle === 'function') {
+                const { data: existingRow, error: existingErr } = await existingQuery.maybeSingle();
+                if (existingErr) {
+                  console.error(
+                    '[tracker:automation] Failed to read persisted metadata before patch:',
+                    rule.name || rule.id,
+                    existingErr
+                  );
+                  continue;
+                }
+                if (existingRow && typeof existingRow.metadata === 'object' && existingRow.metadata !== null) {
+                  baseMetadata = { ...existingRow.metadata };
+                } else {
+                  baseMetadata = {};
+                }
+              }
+            }
+
+            const nextMetadata = { ...baseMetadata, ...patchedFields };
+            if (typeof patchedFields.approval_badge === 'string' && patchedFields.approval_badge.trim()) {
+              const badge = patchedFields.approval_badge.trim();
+              const existingBadges = Array.isArray(item.metadata?.approval_badges)
+                ? [...item.metadata.approval_badges]
+                : [];
+              if (!existingBadges.includes(badge)) {
+                existingBadges.push(badge);
+              }
+              nextMetadata.approval_badges = existingBadges;
+            }
             item.metadata = nextMetadata;
+            contextItem.metadata = nextMetadata;
 
             if (item.id && supabaseAdmin && typeof supabaseAdmin.from === 'function') {
               let updateBuilder: any = supabaseAdmin
@@ -1383,8 +1401,47 @@ export async function executeProjectAutomations(
               patchedFields[rawOutputField] = scheduledSlotDate;
             }
 
-            const nextMetadata = { ...(item.metadata || {}), ...patchedFields };
+            let baseMetadata: Record<string, any> = { ...(item.metadata || {}) };
+            if (
+              isSyntheticPayloadItem &&
+              item.id &&
+              supabaseAdmin &&
+              typeof supabaseAdmin.from === 'function'
+            ) {
+              let existingQuery: any = supabaseAdmin
+                .from('work_items')
+                .select('metadata')
+                .eq('id', item.id);
+              if (tenantId && typeof existingQuery?.eq === 'function') {
+                existingQuery = existingQuery.eq('tenant_id', tenantId);
+              }
+              if (projectId && typeof existingQuery?.eq === 'function') {
+                existingQuery = existingQuery.eq('project_id', projectId);
+              }
+              if (typeof existingQuery?.is === 'function') {
+                existingQuery = existingQuery.is('deleted_at', null);
+              }
+              if (typeof existingQuery?.maybeSingle === 'function') {
+                const { data: existingRow, error: existingErr } = await existingQuery.maybeSingle();
+                if (existingErr) {
+                  console.error(
+                    '[tracker:automation] Failed to read persisted metadata before patch:',
+                    rule.name || rule.id,
+                    existingErr
+                  );
+                  continue;
+                }
+                if (existingRow && typeof existingRow.metadata === 'object' && existingRow.metadata !== null) {
+                  baseMetadata = { ...existingRow.metadata };
+                } else {
+                  baseMetadata = {};
+                }
+              }
+            }
+
+            const nextMetadata = { ...baseMetadata, ...patchedFields };
             item.metadata = nextMetadata;
+            contextItem.metadata = nextMetadata;
 
             if (item.id && supabaseAdmin && typeof supabaseAdmin.from === 'function') {
               let updateBuilder: any = supabaseAdmin
@@ -1410,10 +1467,68 @@ export async function executeProjectAutomations(
             if (!result.updatedItems.some((u) => u.id === item.id)) {
               result.updatedItems.push(item);
             }
+          } else if (actionType === 'emit_cross_project_event') {
+            const targetProjectSlug = String((action as any).target_project_slug || '').trim();
+            const emittedEvent = String((action as any).event || '').trim();
+            if (!targetProjectSlug || !emittedEvent) continue;
+
+            const { emitCrossProjectEvent } = await import('@/lib/automation/crossProjectBus');
+            const busResult = await emitCrossProjectEvent({
+              tenantId,
+              sourceProjectId: projectId,
+              targetProjectSlug,
+              event: emittedEvent,
+              payload: (action as any).payload || {},
+              contextItem,
+              actorId,
+              actorName,
+              depth: options.crossProjectDepth ?? 0,
+              interpolateFn: interpolate,
+              executeAutomationsFn: executeProjectAutomations,
+            });
+
+            if (busResult.dispatched) {
+              result.createdItems.push(...busResult.createdItems);
+              for (const u of busResult.updatedItems) {
+                if (!result.updatedItems.some((ex) => ex.id === u.id)) {
+                  result.updatedItems.push(u);
+                }
+              }
+            } else if (busResult.error) {
+              console.warn(
+                `[tracker:automation] Cross-project event skipped in rule "${rule.name || rule.id}": ${busResult.error}`
+              );
+            }
           } else if (actionType === 'transition_status') {
             const rawTarget = String((action as any).status || '').trim();
-            const nextStatus = interpolate(rawTarget, contextItem).trim();
+            const interpolatedStatus = interpolate(rawTarget, contextItem).trim();
+            let nextStatus: string | null = interpolatedStatus || null;
             const configuredStatuses = Array.isArray(settings?.statuses) ? settings.statuses : [];
+
+            if (!nextStatus) {
+              if (rawTarget.includes('staging_status')) {
+                nextStatus = resolveWorkflowStatus(settings, 'staging_status');
+              } else if (rawTarget.includes('review_status')) {
+                nextStatus = resolveWorkflowStatus(settings, 'review_status');
+              } else if (rawTarget.includes('blocked_status')) {
+                nextStatus = resolveWorkflowStatus(settings, 'blocked_status');
+              }
+            }
+
+            if (configuredStatuses.length > 0 && nextStatus) {
+              const exists = configuredStatuses.some((s) => s?.id === nextStatus);
+              if (!exists) {
+                if (rawTarget.includes('staging_status')) {
+                  nextStatus = resolveWorkflowStatus(settings, 'staging_status');
+                } else if (rawTarget.includes('review_status')) {
+                  nextStatus = resolveWorkflowStatus(settings, 'review_status');
+                } else if (rawTarget.includes('blocked_status')) {
+                  nextStatus = resolveWorkflowStatus(settings, 'blocked_status');
+                } else {
+                  nextStatus = null;
+                }
+              }
+            }
             if (
               !nextStatus ||
               (configuredStatuses.length > 0 && !configuredStatuses.some((s) => s?.id === nextStatus))
@@ -1421,7 +1536,7 @@ export async function executeProjectAutomations(
               console.warn(
                 '[tracker:automation] Skipping transition_status because resolved status is not configured in project settings:',
                 rule.name || rule.id,
-                nextStatus || rawTarget
+                interpolatedStatus || rawTarget
               );
               continue;
             }
@@ -1450,6 +1565,7 @@ export async function executeProjectAutomations(
                     status: nextStatus,
                     updated_at: new Date().toISOString(),
                   });
+
                 if (typeof updateBuilder?.eq === 'function') {
                   updateBuilder = updateBuilder.eq('id', item.id);
                 }
@@ -1459,6 +1575,7 @@ export async function executeProjectAutomations(
                 if (projectId && typeof updateBuilder?.eq === 'function') {
                   updateBuilder = updateBuilder.eq('project_id', projectId);
                 }
+
                 const { error: statusErr } = await updateBuilder;
                 if (statusErr) {
                   console.error(
@@ -1479,7 +1596,7 @@ export async function executeProjectAutomations(
                     project_id: projectId,
                     item_id: item.id,
                     actor_id: actorId || null,
-                    actor_name: actorName || 'Automation Engine',
+                    actor_name: actorName || 'GitHub Automation',
                     action: 'update',
                     changed_fields: {
                       status: { before: priorStatus, after: nextStatus },
@@ -1531,9 +1648,31 @@ export async function executeProjectAutomations(
                 }
               }
             }
+          } else if (actionType === 'add_comment') {
+            const rawContent = String((action as any).content || '').trim();
+            const content = interpolate(rawContent, contextItem).trim();
+            if (!content || !item.id) continue;
+
+            if (supabaseAdmin && typeof supabaseAdmin.from === 'function') {
+              const { error: commentErr } = await supabaseAdmin
+                .from('work_item_comments')
+                .insert({
+                  item_id: item.id,
+                  author_id: actorId || null,
+                  author_name: actorName || 'GitHub Automation',
+                  content,
+                });
+              if (commentErr) {
+                console.error(
+                  '[tracker:automation] Failed to insert comment in rule:',
+                  rule.name || rule.id,
+                  commentErr
+                );
+              }
+            }
           }
         } catch (actionErr) {
-          console.error(`[tracker:automation] Error executing action in rule "${rule.name || rule.id}":`, actionErr);
+          console.error('[tracker:automation] Error executing action in rule:', rule.name || rule.id, actionErr);
         }
       }
     }
@@ -1572,6 +1711,7 @@ export interface TriggerAutomationEventOptions {
   matchedItems?: WorkItem[];
   actorId?: string | null;
   actorName?: string | null;
+  skipDefaultObservabilityTriage?: boolean;
 }
 
 export interface TriggerAutomationEventResult {
@@ -1610,10 +1750,33 @@ export async function triggerAutomationEvent(
     effectiveSettings = {} as ProjectSettings;
   }
 
+  // Apply declarative default GitHub PR reconciliation rules when no custom rule handles github_pr_updated
+  const hasCustomGithubRule =
+    Array.isArray(effectiveSettings.automations) &&
+    effectiveSettings.automations.some(
+      (r) =>
+        r &&
+        r.enabled !== false &&
+        (r.trigger?.event === 'github_pr_updated' || r.trigger?.type === 'github_pr_updated')
+    );
+
+  const settingsForExecution: ProjectSettings =
+    event === 'github_pr_updated' &&
+    !hasCustomGithubRule &&
+    effectiveSettings.workflow?.disable_default_github_automations !== true
+      ? {
+          ...effectiveSettings,
+          automations: [
+            ...(Array.isArray(effectiveSettings.automations) ? effectiveSettings.automations : []),
+            ...DEFAULT_GITHUB_AUTOMATIONS,
+          ],
+        }
+      : effectiveSettings;
+
   const result = await executeProjectAutomations({
     tenantId,
     projectId,
-    settings: effectiveSettings,
+    settings: settingsForExecution,
     items: matchedItems,
     eventType: event,
     eventPayload: payload,
@@ -1658,8 +1821,13 @@ export async function triggerAutomationEvent(
   }
 
   // 2. Default platform automation rule for observability_alert:
-  // If no custom rule created a defect item, auto-spawns an incident bug card under the triage epic
-  if (event === 'observability_alert' && createdItems.length === 0) {
+  // If no custom rule created a defect item and caller did not already attribute a regression defect,
+  // auto-spawns an incident bug card under the triage epic
+  if (
+    event === 'observability_alert' &&
+    createdItems.length === 0 &&
+    !options.skipDefaultObservabilityTriage
+  ) {
     const source = payload.source || 'observability';
     const errorSignature = payload.error_signature || payload.incident_id || payload.id || 'ANOMALY';
     const externalRefId = payload.external_ref_id || `BUG-${String(source).toUpperCase().replace(/[^A-Z0-9]/g, '')}-${String(errorSignature).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24)}`;

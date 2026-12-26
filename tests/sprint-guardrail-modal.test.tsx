@@ -150,4 +150,96 @@ describe('TASK-TRK-SPRINT-ANALYTICS-UI: SprintGuardrailModal Component', () => {
     fireEvent.click(screen.getByText('Cancel'));
     expect(handleClose).toHaveBeenCalledTimes(2);
   });
+
+  it('displays recommended zero-sum trades and pre-selects exact item IDs on click', () => {
+    const handleConfirm = vi.fn();
+
+    render(
+      <SprintGuardrailModal
+        isOpen={true}
+        onClose={vi.fn()}
+        onConfirmSwap={handleConfirm}
+        incomingItem={mockIncomingItem}
+        sprintName="Sprint 2026-Q4"
+        requiredEjectionPoints={5}
+        availableUnstartedItems={mockAvailableItems}
+      />
+    );
+
+    const panel = screen.getByTestId('swap-recommendations-panel');
+    expect(panel).toBeInTheDocument();
+    expect(panel).toHaveTextContent('Recommended Zero-Sum Trades');
+
+    const recBtn = screen.getByTestId('swap-recommendation-0');
+    fireEvent.click(recBtn);
+
+    expect(screen.getByTestId('points-selected')).toHaveTextContent('5 pts');
+    expect(screen.getByTestId('points-deficit')).toHaveTextContent('0 pts');
+    const swapBtn = screen.getByTestId('guardrail-confirm-swap-button');
+    expect(swapBtn).not.toBeDisabled();
+    fireEvent.click(swapBtn);
+    expect(handleConfirm).toHaveBeenCalledWith(
+      expect.arrayContaining(['unstarted-1', 'unstarted-2'])
+    );
+  });
+
+  it('uses shared leaf capacity projection when allSprintItems and committedPoints are provided', () => {
+    const parentStory: WorkItem = {
+      id: 'story-p',
+      tenant_id: 't-1',
+      project_id: 'p-1',
+      title: 'Parent Story',
+      status: 'not_started',
+      item_type: 'story',
+      order_index: 500,
+      metadata: { story_points: 3 },
+      created_at: '2026-10-01',
+      updated_at: '2026-10-01',
+    };
+    const soleChild: WorkItem = {
+      id: 'child-5',
+      tenant_id: 't-1',
+      project_id: 'p-1',
+      parent_id: 'story-p',
+      title: 'Sole Child Task',
+      status: 'not_started',
+      item_type: 'task',
+      order_index: 600,
+      metadata: { story_points: 5 },
+      created_at: '2026-10-01',
+      updated_at: '2026-10-01',
+    };
+    const incomingTask: WorkItem = {
+      id: 'in-5',
+      tenant_id: 't-1',
+      project_id: 'p-1',
+      title: 'Incoming 5pt Task',
+      status: 'not_started',
+      item_type: 'task',
+      order_index: 700,
+      metadata: { story_points: 5 },
+      created_at: '2026-10-01',
+      updated_at: '2026-10-01',
+    };
+
+    render(
+      <SprintGuardrailModal
+        isOpen={true}
+        onClose={vi.fn()}
+        onConfirmSwap={vi.fn()}
+        incomingItem={{ id: 'in-5', title: 'Incoming 5pt Task', story_points: 5, metadata: { story_points: 5 } }}
+        sprintName="Sprint 2026-Q4"
+        requiredEjectionPoints={5}
+        availableUnstartedItems={[soleChild]}
+        allSprintItems={[parentStory, soleChild]}
+        committedPoints={5}
+        enteringItems={[incomingTask]}
+      />
+    );
+
+    // Selecting soleChild frees only 2 leaf pts (parent 3 pts re-appears)
+    fireEvent.click(screen.getByTestId('ejection-item-child-5'));
+    expect(screen.getByTestId('points-selected')).toHaveTextContent('2 pts');
+    expect(screen.getByTestId('guardrail-confirm-swap-button')).toBeDisabled();
+  });
 });

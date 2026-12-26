@@ -1,7 +1,7 @@
 import { supabaseAdmin } from '@/lib/db';
 import { calculateOrderIndex } from '@/lib/fractional-index';
 import type { ProjectSettings, WorkItem } from '@/types/tracker';
-import { evaluateTransitionGuards } from './guardEvaluator';
+import { evaluateTransitionGuardsWithPrerequisites } from './crossProjectGuard';
 import { type MutationWarning } from '@/lib/service-refusal';
 import { executeNonBlockingCompletionSideEffects } from '@/lib/service-refusal-server';
 
@@ -143,12 +143,13 @@ export async function performUpdateWorkItemStatus(
   const dbSettings = await loadProjectSettings(existingItem.project_id);
   const projectSettings = dbSettings || providedSettings;
 
-  const guardResult = evaluateTransitionGuards(
-    existingItem,
-    targetStatus,
+  const guardResult = await evaluateTransitionGuardsWithPrerequisites({
+    tenantId: existingItem.tenant_id,
+    item: existingItem,
+    newStatus: targetStatus,
     projectSettings,
-    metadataPatch ? { metadata: metadataPatch } : undefined
-  );
+    patchOrMetadata: metadataPatch ? { metadata: metadataPatch } : undefined,
+  });
 
   if (!guardResult.allowed) {
     return {
@@ -269,12 +270,13 @@ export async function performUpdateWorkItem(
     const dbSettings = await loadProjectSettings(targetProjId);
     const projectSettings = dbSettings || options?.projectSettings;
 
-    const guardResult = evaluateTransitionGuards(
-      existingItem,
-      targetStatus,
+    const guardResult = await evaluateTransitionGuardsWithPrerequisites({
+      tenantId: existingItem.tenant_id,
+      item: existingItem,
+      newStatus: targetStatus,
       projectSettings,
-      updates
-    );
+      patchOrMetadata: updates,
+    });
 
     if (!guardResult.allowed) {
       return {

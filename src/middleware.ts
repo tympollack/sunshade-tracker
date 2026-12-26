@@ -2,6 +2,7 @@ import { NextResponse, type NextRequest } from 'next/server';
 import {
   applySetCookiesToHeaders,
   createServerClient as createCanopyServerClient,
+  createServiceClient as createCanopyServiceClient,
 } from '@digitalcanopy/supabase/server';
 import { isLocalDevelopment } from '@/lib/env';
 
@@ -99,11 +100,10 @@ export async function middleware(request: NextRequest) {
     process.env.NEXT_PUBLIC_SUPABASE_URL
   ) {
     try {
-      const { createClient } = await import('@supabase/supabase-js');
-      const admin = createClient(
+      const admin = createCanopyServiceClient(
         process.env.NEXT_PUBLIC_SUPABASE_URL,
         process.env.SUPABASE_SERVICE_ROLE_KEY,
-        { db: { schema: 'tracker' }, auth: { persistSession: false, autoRefreshToken: false } }
+        { db: { schema: 'tracker' } }
       );
       const { data: tenant } = await admin
         .from('tenants')
