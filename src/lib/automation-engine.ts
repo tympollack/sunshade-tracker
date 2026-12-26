@@ -4,6 +4,14 @@ import { supabaseAdmin } from '@/lib/db';
 import { computeChangedFields, recordBulkAuditLogs } from '@/lib/audit-log';
 import { isUuid, isMissingSprintIdColumnError } from '@/lib/bulk-items';
 import { matchesCondition } from '@/lib/automation/predicateEvaluator';
+import { evaluateTransitionGuards } from '@/lib/automation/guardEvaluator';
+import { executeNonBlockingCompletionSideEffects } from '@/lib/service-refusal-server';
+import {
+  DEFAULT_GITHUB_AUTOMATIONS,
+  resolveWorkflowStatus,
+} from '@/lib/seeds/defaultAutomations';
+
+const MAX_TRANSITION_DEPTH = 2;
 import {
   formatCiBugRefId,
   sanitizeLogSecrets,
@@ -126,10 +134,27 @@ export function interpolate(templateString: string, contextItem: Record<string, 
 
     if (lookupPath.startsWith('metadata.')) {
       const metaKey = lookupPath.slice('metadata.'.length);
-      resolved = contextItem.metadata?.[metaKey];
+      resolved = getByDotPath(contextItem.metadata, metaKey);
     } else if (lookupPath.startsWith('settings.')) {
       const settingsKey = lookupPath.slice('settings.'.length);
       resolved = getByDotPath(contextItem.settings, settingsKey);
+      if (
+        (resolved === undefined || resolved === null || String(resolved).trim() === '') &&
+        (settingsKey === 'workflow.staging_status' ||
+          settingsKey === 'workflow.review_status' ||
+          settingsKey === 'workflow.blocked_status')
+      ) {
+        const wfKey = settingsKey.slice('workflow.'.length) as
+          | 'staging_status'
+          | 'review_status'
+          | 'blocked_status';
+        resolved = resolveWorkflowStatus(contextItem.settings, wfKey);
+      }
+    } else if (lookupPath.includes('.')) {
+      resolved = getByDotPath(contextItem, lookupPath);
+      if (resolved === undefined && contextItem.metadata) {
+        resolved = getByDotPath(contextItem.metadata, lookupPath);
+      }
     } else {
       resolved = contextItem[lookupPath];
       if (resolved === undefined && contextItem.metadata) {
@@ -146,6 +171,9 @@ export function interpolate(templateString: string, contextItem: Record<string, 
   });
 }
 
+import { isAllowedChildType, resolveDefaultChildType } from '@/lib/automation/hierarchyRules';
+export { isAllowedChildType, resolveDefaultChildType };
+
 export interface ExpandTemplateOptions {
   tenantId: string;
   projectId: string;
@@ -154,58 +182,6 @@ export interface ExpandTemplateOptions {
   settings?: ProjectSettings;
   actorId?: string | null;
   actorName?: string | null;
-}
-
-/**
- * Checks if a child item type is permitted under a given parent item type
- * based on project hierarchy definition.
- */
-export function isAllowedChildType(
-  parentType: string | undefined,
-  childType: string,
-  settings?: ProjectSettings
-): boolean {
-  if (!settings?.hierarchy || settings.hierarchy.length === 0 || !parentType) {
-    return true;
-  }
-  const childLevel = settings.hierarchy.find((h) => h.type === childType);
-  if (!childLevel) return false;
-  if (Array.isArray(childLevel.allowed_parents)) {
-    return childLevel.allowed_parents.includes(parentType);
-  }
-  return true;
-}
-
-/**
- * Resolves the default item_type compliant with project settings hierarchy.
- * Returns null if the parent is a leaf type that cannot have children.
- */
-export function resolveDefaultChildType(parentItem: any, settings?: ProjectSettings): string | null {
-  if (!settings?.hierarchy || settings.hierarchy.length === 0) {
-    return 'task';
-  }
-
-  const hierarchy = settings.hierarchy;
-  const parentType = parentItem?.item_type;
-
-  if (parentType) {
-    // 1. Look for a child type that explicitly allows parentItem.item_type as an allowed parent
-    const directChild = hierarchy.find(
-      (h) => Array.isArray(h.allowed_parents) && h.allowed_parents.includes(parentType)
-    );
-    if (directChild) return directChild.type;
-
-    // 2. Check if parent is at deepest level (leaf)
-    const sorted = [...hierarchy].sort((a, b) => (b.level ?? 0) - (a.level ?? 0));
-    const deepestLevel = sorted[0]?.level ?? 0;
-    const parentLevelObj = hierarchy.find((h) => h.type === parentType);
-    if (parentLevelObj && parentLevelObj.level >= deepestLevel) {
-      return null;
-    }
-  }
-
-  const sorted = [...hierarchy].sort((a, b) => (b.level ?? 0) - (a.level ?? 0));
-  return sorted[0]?.type || 'task';
 }
 
 /**
@@ -667,6 +643,8 @@ export interface ExecuteAutomationsOptions {
   source?: string;
   event_type?: string;
   payload?: Record<string, any>;
+  crossProjectDepth?: number;
+  transitionDepth?: number;
 }
 
 export interface ExecuteAutomationsResult {
@@ -861,7 +839,18 @@ export async function provisionCiFailureBugItem(options: {
 export async function executeProjectAutomations(
   options: ExecuteAutomationsOptions
 ): Promise<ExecuteAutomationsResult | void> {
-  const { tenantId, projectId, settings, items = [], itemMutationSnapshots, actorId, actorName, eventType: explicitEventType, eventPayload } = options;
+  const {
+    tenantId,
+    projectId,
+    settings,
+    items = [],
+    itemMutationSnapshots,
+    actorId,
+    actorName,
+    eventType: explicitEventType,
+    eventPayload,
+    transitionDepth = 0,
+  } = options;
   const result: ExecuteAutomationsResult = {
     executedRuleIds: [],
     updatedItems: [],
@@ -892,6 +881,7 @@ export async function executeProjectAutomations(
   }
 
   // If items array is empty but an eventPayload is supplied, treat eventPayload as a context item
+  const isSyntheticPayloadItem = items.length === 0;
   const targetItems: any[] = items.length > 0 ? items : (effectivePayload ? [effectivePayload] : []);
   if (targetItems.length === 0) {
     if (isCiFailure && result.createdItems.length === 0) {
@@ -1023,8 +1013,57 @@ export async function executeProjectAutomations(
               patchedFields.deployment_status = eventPayload.deployment_status;
             }
 
-            const nextMetadata = { ...(item.metadata || {}), ...patchedFields };
+            let baseMetadata: Record<string, any> = { ...(item.metadata || {}) };
+            if (
+              isSyntheticPayloadItem &&
+              item.id &&
+              supabaseAdmin &&
+              typeof supabaseAdmin.from === 'function'
+            ) {
+              let existingQuery: any = supabaseAdmin
+                .from('work_items')
+                .select('metadata')
+                .eq('id', item.id);
+              if (tenantId && typeof existingQuery?.eq === 'function') {
+                existingQuery = existingQuery.eq('tenant_id', tenantId);
+              }
+              if (projectId && typeof existingQuery?.eq === 'function') {
+                existingQuery = existingQuery.eq('project_id', projectId);
+              }
+              if (typeof existingQuery?.is === 'function') {
+                existingQuery = existingQuery.is('deleted_at', null);
+              }
+              if (typeof existingQuery?.maybeSingle === 'function') {
+                const { data: existingRow, error: existingErr } = await existingQuery.maybeSingle();
+                if (existingErr) {
+                  console.error(
+                    '[tracker:automation] Failed to read persisted metadata before patch:',
+                    rule.name || rule.id,
+                    existingErr
+                  );
+                  continue;
+                }
+                if (existingRow && typeof existingRow.metadata === 'object' && existingRow.metadata !== null) {
+                  baseMetadata = { ...existingRow.metadata };
+                } else {
+                  baseMetadata = {};
+                }
+              }
+            }
+
+            const nextMetadata = { ...baseMetadata, ...patchedFields };
+            if (typeof patchedFields.approval_badge === 'string' && patchedFields.approval_badge.trim()) {
+              const badge = patchedFields.approval_badge.trim();
+              const existingBadges = Array.isArray(item.metadata?.approval_badges)
+                ? [...item.metadata.approval_badges]
+                : [];
+              if (!existingBadges.includes(badge)) {
+                existingBadges.push(badge);
+              }
+              nextMetadata.approval_badges = existingBadges;
+            }
             item.metadata = nextMetadata;
+            contextItem.metadata = nextMetadata;
 
             if (item.id && supabaseAdmin && typeof supabaseAdmin.from === 'function') {
               let updateBuilder: any = supabaseAdmin
@@ -1069,13 +1108,87 @@ export async function executeProjectAutomations(
               }
             }
 
+            const externalRefId = (action as any).external_ref_id
+              ? interpolate((action as any).external_ref_id, contextItem).trim()
+              : eventPayload?.external_ref_id || null;
+
+            // Deduplicate recurring alerts/items by (project_id, external_ref_id, deleted_at IS NULL)
+            let existingItem: any = null;
+            if (externalRefId && supabaseAdmin && typeof supabaseAdmin.from === 'function') {
+              try {
+                let findQuery: any = supabaseAdmin
+                  .from('work_items')
+                  .select('*')
+                  .eq('project_id', projectId)
+                  .eq('external_ref_id', externalRefId);
+                if (tenantId && typeof findQuery?.eq === 'function') {
+                  findQuery = findQuery.eq('tenant_id', tenantId);
+                }
+                if (typeof findQuery?.is === 'function') {
+                  findQuery = findQuery.is('deleted_at', null);
+                }
+                if (typeof findQuery?.maybeSingle === 'function') {
+                  const { data: found, error: findErr } = await findQuery.maybeSingle();
+                  if (!findErr && found) {
+                    existingItem = found;
+                  }
+                }
+              } catch {
+                existingItem = null;
+              }
+            }
+
+            if (existingItem) {
+              const nowIso = new Date().toISOString();
+              const nextMeta = {
+                ...(existingItem.metadata || {}),
+                ...itemMetadata,
+                occurrence_count: Number(existingItem.metadata?.occurrence_count || 1) + 1,
+                last_seen_at: nowIso,
+              };
+              const nextDesc = description || existingItem.description;
+              let updateBuilder: any = supabaseAdmin
+                .from('work_items')
+                .update({
+                  description: nextDesc,
+                  metadata: nextMeta,
+                  updated_at: nowIso,
+                });
+              if (typeof updateBuilder?.eq === 'function') {
+                updateBuilder = updateBuilder.eq('id', existingItem.id);
+              }
+              if (tenantId && typeof updateBuilder?.eq === 'function') {
+                updateBuilder = updateBuilder.eq('tenant_id', tenantId);
+              }
+              if (typeof updateBuilder?.select === 'function') {
+                const { data: updatedRow, error: upErr } = await updateBuilder.select().single();
+                if (upErr) {
+                  console.error(
+                    '[tracker:automation] Failed to update existing item in rule:',
+                    rule.name || rule.id,
+                    upErr
+                  );
+                } else {
+                  result.updatedItems.push(
+                    (updatedRow || { ...existingItem, description: nextDesc, metadata: nextMeta }) as WorkItem
+                  );
+                }
+              } else {
+                await updateBuilder;
+                result.updatedItems.push({
+                  ...existingItem,
+                  description: nextDesc,
+                  metadata: nextMeta,
+                } as WorkItem);
+              }
+              continue;
+            }
+
             const newItemRecord = {
               tenant_id: tenantId,
               project_id: projectId,
               parent_id: (action as any).parent_id || eventPayload?.parent_id || null,
-              external_ref_id: (action as any).external_ref_id
-                ? interpolate((action as any).external_ref_id, contextItem)
-                : eventPayload?.external_ref_id || null,
+              external_ref_id: externalRefId,
               item_type: targetType,
               status: targetStatus,
               title,
@@ -1280,8 +1393,55 @@ export async function executeProjectAutomations(
               calculated_at: new Date().toISOString(),
             };
 
-            const nextMetadata = { ...(item.metadata || {}), ...patchedFields };
+            const rawOutputField =
+              typeof (action as any).output_field === 'string'
+                ? interpolate((action as any).output_field, contextItem).trim()
+                : '';
+            if (rawOutputField && rawOutputField !== 'scheduled_slot_date') {
+              patchedFields[rawOutputField] = scheduledSlotDate;
+            }
+
+            let baseMetadata: Record<string, any> = { ...(item.metadata || {}) };
+            if (
+              isSyntheticPayloadItem &&
+              item.id &&
+              supabaseAdmin &&
+              typeof supabaseAdmin.from === 'function'
+            ) {
+              let existingQuery: any = supabaseAdmin
+                .from('work_items')
+                .select('metadata')
+                .eq('id', item.id);
+              if (tenantId && typeof existingQuery?.eq === 'function') {
+                existingQuery = existingQuery.eq('tenant_id', tenantId);
+              }
+              if (projectId && typeof existingQuery?.eq === 'function') {
+                existingQuery = existingQuery.eq('project_id', projectId);
+              }
+              if (typeof existingQuery?.is === 'function') {
+                existingQuery = existingQuery.is('deleted_at', null);
+              }
+              if (typeof existingQuery?.maybeSingle === 'function') {
+                const { data: existingRow, error: existingErr } = await existingQuery.maybeSingle();
+                if (existingErr) {
+                  console.error(
+                    '[tracker:automation] Failed to read persisted metadata before patch:',
+                    rule.name || rule.id,
+                    existingErr
+                  );
+                  continue;
+                }
+                if (existingRow && typeof existingRow.metadata === 'object' && existingRow.metadata !== null) {
+                  baseMetadata = { ...existingRow.metadata };
+                } else {
+                  baseMetadata = {};
+                }
+              }
+            }
+
+            const nextMetadata = { ...baseMetadata, ...patchedFields };
             item.metadata = nextMetadata;
+            contextItem.metadata = nextMetadata;
 
             if (item.id && supabaseAdmin && typeof supabaseAdmin.from === 'function') {
               let updateBuilder: any = supabaseAdmin
@@ -1307,9 +1467,255 @@ export async function executeProjectAutomations(
             if (!result.updatedItems.some((u) => u.id === item.id)) {
               result.updatedItems.push(item);
             }
+          } else if (actionType === 'emit_cross_project_event') {
+            const targetProjectSlug = String((action as any).target_project_slug || '').trim();
+            const emittedEvent = String((action as any).event || '').trim();
+            if (!targetProjectSlug || !emittedEvent) continue;
+
+            const { emitCrossProjectEvent } = await import('@/lib/automation/crossProjectBus');
+            const busResult = await emitCrossProjectEvent({
+              tenantId,
+              sourceProjectId: projectId,
+              targetProjectSlug,
+              event: emittedEvent,
+              payload: (action as any).payload || {},
+              contextItem,
+              actorId,
+              actorName,
+              depth: options.crossProjectDepth ?? 0,
+              interpolateFn: interpolate,
+              executeAutomationsFn: executeProjectAutomations,
+            });
+
+            if (busResult.dispatched) {
+              result.createdItems.push(...busResult.createdItems);
+              for (const u of busResult.updatedItems) {
+                if (!result.updatedItems.some((ex) => ex.id === u.id)) {
+                  result.updatedItems.push(u);
+                }
+              }
+            } else if (busResult.error) {
+              console.warn(
+                `[tracker:automation] Cross-project event skipped in rule "${rule.name || rule.id}": ${busResult.error}`
+              );
+            }
+          } else if (actionType === 'transition_status') {
+            const rawTarget = String((action as any).status || '').trim();
+            const interpolatedStatus = interpolate(rawTarget, contextItem).trim();
+            let nextStatus: string | null = interpolatedStatus || null;
+            const configuredStatuses = Array.isArray(settings?.statuses) ? settings.statuses : [];
+
+            if (!nextStatus) {
+              if (rawTarget.includes('staging_status')) {
+                nextStatus = resolveWorkflowStatus(settings, 'staging_status');
+              } else if (rawTarget.includes('review_status')) {
+                nextStatus = resolveWorkflowStatus(settings, 'review_status');
+              } else if (rawTarget.includes('blocked_status')) {
+                nextStatus = resolveWorkflowStatus(settings, 'blocked_status');
+              }
+            }
+
+            if (configuredStatuses.length > 0 && nextStatus) {
+              const exists = configuredStatuses.some((s) => s?.id === nextStatus);
+              if (!exists) {
+                if (rawTarget.includes('staging_status')) {
+                  nextStatus = resolveWorkflowStatus(settings, 'staging_status');
+                } else if (rawTarget.includes('review_status')) {
+                  nextStatus = resolveWorkflowStatus(settings, 'review_status');
+                } else if (rawTarget.includes('blocked_status')) {
+                  nextStatus = resolveWorkflowStatus(settings, 'blocked_status');
+                } else {
+                  nextStatus = null;
+                }
+              }
+            }
+            if (
+              !nextStatus ||
+              (configuredStatuses.length > 0 && !configuredStatuses.some((s) => s?.id === nextStatus))
+            ) {
+              console.warn(
+                '[tracker:automation] Skipping transition_status because resolved status is not configured in project settings:',
+                rule.name || rule.id,
+                interpolatedStatus || rawTarget
+              );
+              continue;
+            }
+
+            const priorStatus = item.status;
+            if (nextStatus !== priorStatus) {
+              const guardResult = evaluateTransitionGuards(item, nextStatus, settings);
+              if (!guardResult.allowed) {
+                console.warn(
+                  '[tracker:automation] Skipping transition_status blocked by project transition guard:',
+                  rule.name || rule.id,
+                  guardResult.violations.join('; ')
+                );
+                continue;
+              }
+
+              const priorSnapshot = {
+                ...item,
+                metadata: { ...(item.metadata || {}) },
+              };
+
+              if (item.id && supabaseAdmin && typeof supabaseAdmin.from === 'function') {
+                let updateBuilder: any = supabaseAdmin
+                  .from('work_items')
+                  .update({
+                    status: nextStatus,
+                    updated_at: new Date().toISOString(),
+                  });
+
+                if (typeof updateBuilder?.eq === 'function') {
+                  updateBuilder = updateBuilder.eq('id', item.id);
+                }
+                if (tenantId && typeof updateBuilder?.eq === 'function') {
+                  updateBuilder = updateBuilder.eq('tenant_id', tenantId);
+                }
+                if (projectId && typeof updateBuilder?.eq === 'function') {
+                  updateBuilder = updateBuilder.eq('project_id', projectId);
+                }
+
+                const { error: statusErr } = await updateBuilder;
+                if (statusErr) {
+                  console.error(
+                    '[tracker:automation] Failed to transition status in rule:',
+                    rule.name || rule.id,
+                    statusErr
+                  );
+                  continue;
+                }
+              }
+
+              item.status = nextStatus;
+              contextItem.status = nextStatus;
+              if (item.id) {
+                await recordBulkAuditLogs([
+                  {
+                    tenant_id: tenantId,
+                    project_id: projectId,
+                    item_id: item.id,
+                    actor_id: actorId || null,
+                    actor_name: actorName || 'GitHub Automation',
+                    action: 'update',
+                    changed_fields: {
+                      status: { before: priorStatus, after: nextStatus },
+                    },
+                  },
+                ]).catch(() => {});
+              }
+
+              const sideEffects = await executeNonBlockingCompletionSideEffects({
+                supabaseClient: supabaseAdmin,
+                tenantId,
+                priorItem: priorSnapshot,
+                updatedItem: item,
+                projectSettings: settings,
+              });
+              if (sideEffects?.item?.metadata && sideEffects.item.metadata !== item.metadata) {
+                item.metadata = sideEffects.item.metadata;
+                contextItem.metadata = sideEffects.item.metadata;
+              }
+
+              if (!result.updatedItems.some((u) => u.id === item.id)) {
+                result.updatedItems.push(item);
+              }
+
+              if (transitionDepth < MAX_TRANSITION_DEPTH && settings?.automations?.length) {
+                const followUp = await executeProjectAutomations({
+                  tenantId,
+                  projectId,
+                  settings,
+                  items: [item],
+                  itemMutationSnapshots: [{ item, prior: priorSnapshot }],
+                  eventType: 'status_transition',
+                  actorId,
+                  actorName,
+                  transitionDepth: transitionDepth + 1,
+                });
+                if (followUp) {
+                  for (const ruleId of followUp.executedRuleIds || []) {
+                    if (!result.executedRuleIds.includes(ruleId)) {
+                      result.executedRuleIds.push(ruleId);
+                    }
+                  }
+                  for (const u of followUp.updatedItems || []) {
+                    if (!result.updatedItems.some((existing) => existing.id === u.id)) {
+                      result.updatedItems.push(u);
+                    }
+                  }
+                  result.createdItems.push(...(followUp.createdItems || []));
+                }
+              }
+            }
+          } else if (actionType === 'add_comment') {
+            const rawContent = String((action as any).content || '').trim();
+            const content = interpolate(rawContent, contextItem).trim();
+            if (!content || !item.id) continue;
+
+            if (
+              (item.tenant_id && tenantId && item.tenant_id !== tenantId) ||
+              (item.project_id && projectId && item.project_id !== projectId)
+            ) {
+              console.warn(
+                '[tracker:automation] Skipping add_comment for out-of-scope item:',
+                rule.name || rule.id,
+                item.id
+              );
+              continue;
+            }
+
+            if (supabaseAdmin && typeof supabaseAdmin.from === 'function') {
+              // When the item originates from a synthetic event payload (e.g. a routed cross-project
+              // event that matched no destination row), verify it belongs to this tenant and project
+              // before inserting a comment.
+              if (isSyntheticPayloadItem) {
+                let targetQuery: any = supabaseAdmin
+                  .from('work_items')
+                  .select('id')
+                  .eq('id', item.id);
+                if (tenantId && typeof targetQuery?.eq === 'function') {
+                  targetQuery = targetQuery.eq('tenant_id', tenantId);
+                }
+                if (projectId && typeof targetQuery?.eq === 'function') {
+                  targetQuery = targetQuery.eq('project_id', projectId);
+                }
+                if (typeof targetQuery?.is === 'function') {
+                  targetQuery = targetQuery.is('deleted_at', null);
+                }
+                if (typeof targetQuery?.maybeSingle !== 'function') {
+                  continue;
+                }
+                const { data: targetRow, error: targetErr } = await targetQuery.maybeSingle();
+                if (targetErr || !targetRow) {
+                  console.warn(
+                    '[tracker:automation] Skipping add_comment because target item was not found in workspace/project scope:',
+                    rule.name || rule.id,
+                    item.id
+                  );
+                  continue;
+                }
+              }
+
+              const { error: commentErr } = await supabaseAdmin
+                .from('work_item_comments')
+                .insert({
+                  item_id: item.id,
+                  author_id: actorId || null,
+                  author_name: actorName || 'GitHub Automation',
+                  content,
+                });
+              if (commentErr) {
+                console.error(
+                  '[tracker:automation] Failed to insert comment in rule:',
+                  rule.name || rule.id,
+                  commentErr
+                );
+              }
+            }
           }
         } catch (actionErr) {
-          console.error(`[tracker:automation] Error executing action in rule "${rule.name || rule.id}":`, actionErr);
+          console.error('[tracker:automation] Error executing action in rule:', rule.name || rule.id, actionErr);
         }
       }
     }
@@ -1348,6 +1754,8 @@ export interface TriggerAutomationEventOptions {
   matchedItems?: WorkItem[];
   actorId?: string | null;
   actorName?: string | null;
+  skipDefaultObservabilityTriage?: boolean;
+  skipDefaultGithubAutomations?: boolean;
 }
 
 export interface TriggerAutomationEventResult {
@@ -1386,10 +1794,34 @@ export async function triggerAutomationEvent(
     effectiveSettings = {} as ProjectSettings;
   }
 
+  // Apply declarative default GitHub PR reconciliation rules when no custom rule handles github_pr_updated
+  const hasCustomGithubRule =
+    Array.isArray(effectiveSettings.automations) &&
+    effectiveSettings.automations.some(
+      (r) =>
+        r &&
+        r.enabled !== false &&
+        (r.trigger?.event === 'github_pr_updated' || r.trigger?.type === 'github_pr_updated')
+    );
+
+  const settingsForExecution: ProjectSettings =
+    event === 'github_pr_updated' &&
+    !options.skipDefaultGithubAutomations &&
+    !hasCustomGithubRule &&
+    effectiveSettings.workflow?.disable_default_github_automations !== true
+      ? {
+          ...effectiveSettings,
+          automations: [
+            ...(Array.isArray(effectiveSettings.automations) ? effectiveSettings.automations : []),
+            ...DEFAULT_GITHUB_AUTOMATIONS,
+          ],
+        }
+      : effectiveSettings;
+
   const result = await executeProjectAutomations({
     tenantId,
     projectId,
-    settings: effectiveSettings,
+    settings: settingsForExecution,
     items: matchedItems,
     eventType: event,
     eventPayload: payload,
@@ -1434,8 +1866,13 @@ export async function triggerAutomationEvent(
   }
 
   // 2. Default platform automation rule for observability_alert:
-  // If no custom rule created a defect item, auto-spawns an incident bug card under the triage epic
-  if (event === 'observability_alert' && createdItems.length === 0) {
+  // If no custom rule created a defect item and caller did not already attribute a regression defect,
+  // auto-spawns an incident bug card under the triage epic
+  if (
+    event === 'observability_alert' &&
+    createdItems.length === 0 &&
+    !options.skipDefaultObservabilityTriage
+  ) {
     const source = payload.source || 'observability';
     const errorSignature = payload.error_signature || payload.incident_id || payload.id || 'ANOMALY';
     const externalRefId = payload.external_ref_id || `BUG-${String(source).toUpperCase().replace(/[^A-Z0-9]/g, '')}-${String(errorSignature).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24)}`;

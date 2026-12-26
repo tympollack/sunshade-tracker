@@ -1,7 +1,7 @@
 'use client';
 
 import React from 'react';
-import { Skeleton } from '@digitalcanopy/ui';
+import { Skeleton } from '@digitalcanopy/ui/web';
 import { Activity, Award, TrendingDown, TrendingUp, AlertTriangle, CheckCircle2, Clock } from 'lucide-react';
 import { Tooltip } from './Tooltip';
 

@@ -1,5 +1,9 @@
 import { NextResponse, type NextRequest } from 'next/server';
-import { createServerClient as createSSRServerClient } from '@supabase/ssr';
+import {
+  applySetCookiesToHeaders,
+  createServerClient as createCanopyServerClient,
+  createServiceClient as createCanopyServiceClient,
+} from '@digitalcanopy/supabase/server';
 import { isLocalDevelopment } from '@/lib/env';
 
 /**
@@ -28,11 +32,15 @@ export async function middleware(request: NextRequest) {
     ...(isSunShadeDomain ? { domain: '.sunshade.icu' } : {}),
   };
 
-  // Create an SSR Supabase client that reads/writes cookies on this request
-  const supabase = createSSRServerClient(
+  // Create an SSR Supabase client via @digitalcanopy/supabase/server so
+  // orphaned auth-token chunks are expired across both host-only and SSO scopes.
+  const supabase = createCanopyServerClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL!,
     process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
     {
+      host,
+      isSunShadeDomain,
+      isSecure,
       cookieOptions,
       cookies: {
         getAll() {
@@ -41,9 +49,7 @@ export async function middleware(request: NextRequest) {
         setAll(cookiesToSet) {
           cookiesToSet.forEach(({ name, value }) => request.cookies.set(name, value));
           supabaseResponse = NextResponse.next({ request });
-          cookiesToSet.forEach(({ name, value, options }) =>
-            supabaseResponse.cookies.set(name, value, { ...options, ...cookieOptions })
-          );
+          applySetCookiesToHeaders(supabaseResponse.headers, cookiesToSet);
         },
       },
     }
@@ -94,11 +100,10 @@ export async function middleware(request: NextRequest) {
     process.env.NEXT_PUBLIC_SUPABASE_URL
   ) {
     try {
-      const { createClient } = await import('@supabase/supabase-js');
-      const admin = createClient(
+      const admin = createCanopyServiceClient(
         process.env.NEXT_PUBLIC_SUPABASE_URL,
         process.env.SUPABASE_SERVICE_ROLE_KEY,
-        { db: { schema: 'tracker' }, auth: { persistSession: false, autoRefreshToken: false } }
+        { db: { schema: 'tracker' } }
       );
       const { data: tenant } = await admin
         .from('tenants')

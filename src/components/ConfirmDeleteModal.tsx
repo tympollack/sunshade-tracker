@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState } from 'react';
-import { Modal } from '@digitalcanopy/ui';
+import { Modal } from '@digitalcanopy/ui/web';
 import { Trash2, AlertTriangle, Loader2, Hash } from 'lucide-react';
 
 interface ConfirmDeleteModalProps {

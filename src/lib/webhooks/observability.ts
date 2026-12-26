@@ -12,6 +12,24 @@ export interface ExtractedObservabilityAlert {
   incidentId?: string;
   severity?: string;
   timestamp?: string;
+  releaseSha?: string;
+  deploymentId?: string;
+  permalink?: string;
+}
+
+function sanitizePermalink(rawUrl?: string): string | undefined {
+  if (!rawUrl || typeof rawUrl !== 'string') return undefined;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return undefined;
+    }
+    return parsed.toString();
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -37,6 +55,16 @@ export function extractObservabilityAlert(body: any, req?: NextRequest): Extract
     const event = body.data?.event || body.event || {};
     const tags: [string, string][] = event.tags || [];
     const serviceTag = tags.find((t) => t[0] === 'service')?.[1];
+    const releaseTag =
+      event.release ||
+      body.release ||
+      issue.firstRelease ||
+      tags.find((t) => ['commit_sha', 'git_sha', 'release', 'sha'].includes(String(t[0] || '').toLowerCase()))?.[1];
+    const deploymentTag =
+      body.deployment_id ||
+      event.deployment_id ||
+      tags.find((t) => String(t[0] || '').toLowerCase() === 'deployment_id')?.[1];
+    const permalink = sanitizePermalink(issue.permalink || event.web_url || body.permalink || body.url);
     const service = sanitizeTelemetryField(serviceTag || issue.culprit || body.service || 'sentry-service');
 
     const rawSig =
@@ -75,6 +103,9 @@ export function extractObservabilityAlert(body: any, req?: NextRequest): Extract
       incidentId: issue.id || event.event_id,
       severity: issue.level || event.level || 'error',
       timestamp: event.timestamp ? new Date(event.timestamp * 1000).toISOString() : new Date().toISOString(),
+      releaseSha: releaseTag ? sanitizeTelemetryField(String(releaseTag)) : undefined,
+      deploymentId: deploymentTag ? sanitizeTelemetryField(String(deploymentTag)) : undefined,
+      permalink,
     };
   }
 
@@ -131,6 +162,11 @@ export function extractObservabilityAlert(body: any, req?: NextRequest): Extract
       incidentId: body.id || body.alert_id,
       severity: body.severity || 'critical',
       timestamp: body.timestamp || new Date().toISOString(),
+      releaseSha: (body.release_sha || body.commit_sha || body.commit_hash || body.event?.release_sha || body.matches?.[0]?.commit_sha)
+        ? sanitizeTelemetryField(String(body.release_sha || body.commit_sha || body.commit_hash || body.event?.release_sha || body.matches?.[0]?.commit_sha))
+        : undefined,
+      deploymentId: body.deployment_id ? sanitizeTelemetryField(String(body.deployment_id)) : undefined,
+      permalink: sanitizePermalink(body.permalink || body.query_url || body.url),
     };
   }
 
@@ -188,6 +224,13 @@ export function extractObservabilityAlert(body: any, req?: NextRequest): Extract
       incidentId: incident.incident_id || incident.id,
       severity: incident.severity || 'critical',
       timestamp: incident.started_at || body.timestamp || new Date().toISOString(),
+      releaseSha: (body.release_sha || body.commit_sha || body.commit_hash || incident.release_sha || incident.commit_sha)
+        ? sanitizeTelemetryField(String(body.release_sha || body.commit_sha || body.commit_hash || incident.release_sha || incident.commit_sha))
+        : undefined,
+      deploymentId: (body.deployment_id || incident.deployment_id)
+        ? sanitizeTelemetryField(String(body.deployment_id || incident.deployment_id))
+        : undefined,
+      permalink: sanitizePermalink(body.permalink || incident.url || body.url),
     };
   }
 
@@ -209,6 +252,11 @@ export function extractObservabilityAlert(body: any, req?: NextRequest): Extract
     incidentId: body.incident_id || body.id,
     severity: body.severity || 'critical',
     timestamp: body.timestamp || new Date().toISOString(),
+    releaseSha: (body.release_sha || body.commit_sha || body.commit_hash || body.release)
+      ? sanitizeTelemetryField(String(body.release_sha || body.commit_sha || body.commit_hash || body.release))
+      : undefined,
+    deploymentId: body.deployment_id ? sanitizeTelemetryField(String(body.deployment_id)) : undefined,
+    permalink: sanitizePermalink(body.permalink || body.url),
   };
 }
 

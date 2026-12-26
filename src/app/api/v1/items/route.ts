@@ -23,7 +23,7 @@ import {
   getEffectiveSprintStatus,
 } from '@/lib/sprint-utils';
 import { getDescendantIds } from '@/lib/tree';
-import { evaluateTransitionGuards, validateTransitionGuards } from '@/lib/automation/guardEvaluator';
+import { evaluateTransitionGuardsWithPrerequisites } from '@/lib/automation/crossProjectGuard';
 import {
   buildServiceRefusal,
   evaluateArtifactRequirementOnCompletion,
@@ -1967,15 +1967,16 @@ export async function PATCH(req: NextRequest) {
               ? resolvedMetadata
               : (existingItem.metadata || {});
 
-          const guardResult = evaluateTransitionGuards(
-            existingItem,
-            status,
-            effectiveProjectSettings,
-            {
+          const guardResult = await evaluateTransitionGuardsWithPrerequisites({
+            tenantId: authCtx.tenant.id,
+            item: existingItem,
+            newStatus: status,
+            projectSettings: effectiveProjectSettings,
+            patchOrMetadata: {
               ...updateFields,
               metadata: candidateMetadata,
-            }
-          );
+            },
+          });
           if (!guardResult.allowed) {
             if (isGuardOverridden) {
               overriddenGuards.push({

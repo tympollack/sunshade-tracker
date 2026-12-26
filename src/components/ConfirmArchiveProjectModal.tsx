@@ -1,7 +1,7 @@
 'use client';
 
 import React from 'react';
-import { Modal } from '@digitalcanopy/ui';
+import { Modal } from '@digitalcanopy/ui/web';
 import { AlertTriangle, Archive, Loader2 } from 'lucide-react';
 
 interface ConfirmArchiveProjectModalProps {

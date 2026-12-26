@@ -125,6 +125,20 @@ export const ProjectSettingsSchema = z
     transition_guards: z.array(z.any()).nullable().optional(),
     workflow: z.record(z.any()).nullable().optional(),
     templates: z.any().nullable().optional(),
+    release_notes_config: z
+      .object({
+        enabled: z.boolean().optional(),
+        cadence: z.enum(['daily', 'weekly', 'sprint_close']).optional(),
+        weekday: z.string().optional(),
+        utc_time: z.string().optional(),
+        tracked_statuses: z.array(z.string()).optional(),
+        categories: z.array(z.string()).optional(),
+        tone: z.enum(['peplink_plain', 'technical_spec', 'executive_value']).optional(),
+        destinations: z.array(z.record(z.any())).optional(),
+      })
+      .passthrough()
+      .nullable()
+      .optional(),
   })
   .passthrough();
 
@@ -210,6 +224,19 @@ export function lintProjectSettings(settings: unknown): {
     }
     seenStatuses.add(s.id);
   });
+
+  // 3. Validate release_notes_config.tracked_statuses reference configured statuses
+  const rnTracked = data.release_notes_config?.tracked_statuses;
+  if (Array.isArray(rnTracked) && seenStatuses.size > 0) {
+    rnTracked.forEach((statusId, idx) => {
+      if (!seenStatuses.has(statusId)) {
+        errors.push({
+          path: `release_notes_config.tracked_statuses[${idx}]`,
+          message: `Tracked release notes status "${statusId}" does not exist in statuses`,
+        });
+      }
+    });
+  }
 
   return {
     valid: errors.length === 0,

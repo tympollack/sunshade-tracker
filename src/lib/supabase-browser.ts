@@ -3,7 +3,7 @@
  * Uses the anon key and is subject to RLS policies.
  * Import this ONLY from 'use client' components.
  */
-import { createBrowserClient as createSSRBrowserClient } from '@supabase/ssr';
+import { createBrowserClient as createCanopyBrowserClient } from '@digitalcanopy/supabase/browser';
 import { isLocalDevelopment } from '@/lib/env';
 
 export function createBrowserClient() {
@@ -24,7 +24,7 @@ export function createBrowserClient() {
     (hostname === 'sunshade.icu' || hostname.endsWith('.sunshade.icu'));
   const isSecure = process.env.NODE_ENV === 'production' && !isLocal;
 
-  return createSSRBrowserClient(url, key, {
+  return createCanopyBrowserClient(url, key, {
     cookieOptions: {
       path: '/',
       sameSite: 'lax',
