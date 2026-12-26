@@ -5,10 +5,23 @@ import { extractTaskRefId } from '@/lib/bounties/extractRef';
 import PublicBountiesPage from '@/app/(public)/[tenantSlug]/bounties/page';
 import { supabaseAdmin } from '@/lib/db';
 
+const mockTriggerAutomationEvent = vi.fn(async () => ({
+  success: true,
+  event: 'github_pr_updated',
+  matchedItems: [],
+  updatedItems: [],
+  createdItems: [],
+  executedRules: [],
+}));
+
 vi.mock('@/lib/db', () => ({
   supabaseAdmin: {
     from: vi.fn(),
   },
+}));
+
+vi.mock('@/lib/automation-engine', () => ({
+  triggerAutomationEvent: (...args: any[]) => (mockTriggerAutomationEvent as any)(...args),
 }));
 
 describe('TASK-TRK-BOUNTY-GATEWAY: Public Roadmap & Agent Bounty Verification Gateway', () => {
@@ -269,6 +282,13 @@ describe('TASK-TRK-BOUNTY-GATEWAY: Public Roadmap & Agent Bounty Verification Ga
       expect(json.item.metadata.bounty_status).toBe('reward_eligible');
       expect(json.item.metadata.pr_url).toBe('https://github.com/org/repo/pull/77');
       expect(json.item.metadata.commit_hash).toBe('feedcafe999');
+      expect(mockTriggerAutomationEvent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          event: 'github_pr_updated',
+          skipDefaultGithubAutomations: true,
+          payload: expect.objectContaining({ bounty_verified: true }),
+        })
+      );
     });
 
     it('returns ignored action when PR references no recognizable task ref ID', async () => {
@@ -714,6 +734,7 @@ describe('TASK-TRK-BOUNTY-GATEWAY: Public Roadmap & Agent Bounty Verification Ga
       expect(json.status).toBe('in_review');
       expect(json.item.metadata.bounty_status).toBe('pending_verification');
       expect(json.item.metadata.verification_warning).toBeDefined();
+      expect(mockTriggerAutomationEvent).not.toHaveBeenCalled();
     });
 
     it('preserves complete status and reward_eligible when an unmerged PR closes on an already completed bounty', async () => {
@@ -779,6 +800,7 @@ describe('TASK-TRK-BOUNTY-GATEWAY: Public Roadmap & Agent Bounty Verification Ga
       const json = await res.json();
       expect(json.status).toBe('complete');
       expect(json.item.metadata.bounty_status).toBe('reward_eligible');
+      expect(mockTriggerAutomationEvent).not.toHaveBeenCalled();
     });
   });
 });

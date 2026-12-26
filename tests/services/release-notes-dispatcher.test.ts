@@ -190,13 +190,13 @@ describe('releaseNotesDispatcher & cron route', () => {
     expect(await assertSafeWebhookUrl('https://example.com/hook')).toBe(true);
   });
 
-  it('refuses unsigned release webhooks in production', async () => {
+  it('refuses unsigned release webhooks in production even when ALLOW_UNSIGNED_WEBHOOKS is true', async () => {
     const origNodeEnv = process.env.NODE_ENV;
     const origAllow = process.env.ALLOW_UNSIGNED_WEBHOOKS;
     const origSecret = process.env.TRACKER_WEBHOOK_SECRET;
     try {
       (process.env as any).NODE_ENV = 'production';
-      delete process.env.ALLOW_UNSIGNED_WEBHOOKS;
+      process.env.ALLOW_UNSIGNED_WEBHOOKS = 'true';
       delete process.env.TRACKER_WEBHOOK_SECRET;
 
       const res = await dispatchReleaseNotes({
@@ -216,6 +216,62 @@ describe('releaseNotesDispatcher & cron route', () => {
       else process.env.ALLOW_UNSIGNED_WEBHOOKS = origAllow;
       if (origSecret === undefined) delete process.env.TRACKER_WEBHOOK_SECRET;
       else process.env.TRACKER_WEBHOOK_SECRET = origSecret;
+    }
+  });
+
+  it('requires tenant allowlist scope even when deployment RELEASE_NOTES_ALLOWED_REPOS is set', async () => {
+    const origEnvRepos = process.env.RELEASE_NOTES_ALLOWED_REPOS;
+    try {
+      process.env.RELEASE_NOTES_ALLOWED_REPOS = 'other-org/shared-docs';
+      const denied = await dispatchReleaseNotes({
+        tenantId: 't-1',
+        projectId: 'p-1',
+        projectSettings: {
+          schema_version: '1.0',
+          hierarchy: [],
+          statuses: [],
+          custom_fields: [],
+          github_repo: 'other-org/shared-docs',
+        },
+        tenantMetadata: {},
+        harvest: sampleHarvest,
+        digest: sampleDigest,
+        destinations: [{ type: 'github_commit', file_path: 'docs/notes.md' }],
+      });
+
+      expect(denied[0].status).toBe('failed');
+      expect(denied[0].error).toContain('not authorized');
+
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce(new Response('{}', { status: 404 }))
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ commit: { sha: 'abc123' } }), { status: 201 })
+        );
+
+      const allowed = await dispatchReleaseNotes({
+        tenantId: 't-1',
+        projectId: 'p-1',
+        projectSettings: {
+          schema_version: '1.0',
+          hierarchy: [],
+          statuses: [],
+          custom_fields: [],
+          github_repo: 'other-org/shared-docs',
+        },
+        tenantMetadata: {
+          allowed_github_repos: ['other-org/*'],
+        },
+        harvest: sampleHarvest,
+        digest: sampleDigest,
+        destinations: [{ type: 'github_commit', file_path: 'docs/notes.md' }],
+      });
+
+      expect(allowed[0].status).toBe('dispatched');
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      if (origEnvRepos === undefined) delete process.env.RELEASE_NOTES_ALLOWED_REPOS;
+      else process.env.RELEASE_NOTES_ALLOWED_REPOS = origEnvRepos;
     }
   });
 
@@ -288,6 +344,24 @@ describe('releaseNotesDispatcher & cron route', () => {
         { ...sprintConfig, last_dispatched_period: 'sprint:sprint-42' },
         fridayAt18,
         [closedSprint]
+      ).due
+    ).toBe(false);
+
+    // Evening weekly digest (Friday 18:00 UTC) must catch up on Saturday 17:00 UTC cron tick
+    const eveningConfig = { ...weeklyConfig, utc_time: '18:00' };
+    const fridayAt17 = new Date('2026-12-25T17:00:00Z');
+    const saturdayAt17 = new Date('2026-12-26T17:00:00Z');
+    expect(evaluateReleaseScheduleDue(eveningConfig, fridayAt17).due).toBe(false);
+    expect(evaluateReleaseScheduleDue(eveningConfig, fridayAt17).reason).toBe('before_scheduled_time');
+    const catchUp = evaluateReleaseScheduleDue(eveningConfig, saturdayAt17);
+    expect(catchUp.due).toBe(true);
+    expect(catchUp.periodKey).toBe('weekly:2026-12-25');
+    expect(catchUp.windowEnd).toBe('2026-12-25T18:00:00.000Z');
+    expect(catchUp.windowStart).toBe('2026-12-18T18:00:00.000Z');
+    expect(
+      evaluateReleaseScheduleDue(
+        { ...eveningConfig, last_dispatched_period: 'weekly:2026-12-25' },
+        saturdayAt17
       ).due
     ).toBe(false);
   });

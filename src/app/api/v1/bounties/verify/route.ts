@@ -291,17 +291,18 @@ export async function POST(req: NextRequest) {
   }
 
   let newStatus = item.status;
+  const isVerifiedSender =
+    isSignatureValid ||
+    isInternalAuth ||
+    Boolean(
+      scopedTenant?.metadata?.github_webhook_secret &&
+        signature &&
+        verifyHmacSignature(rawBody, signature, scopedTenant.metadata.github_webhook_secret)
+    );
+  const wasAlreadyCompleted =
+    item.status === 'complete' || existingMetadata.bounty_status === 'reward_eligible';
 
   if (action === 'closed' && isMerged) {
-    const isVerifiedSender =
-      isSignatureValid ||
-      isInternalAuth ||
-      Boolean(
-        scopedTenant?.metadata?.github_webhook_secret &&
-          signature &&
-          verifyHmacSignature(rawBody, signature, scopedTenant.metadata.github_webhook_secret)
-      );
-
     if (isVerifiedSender) {
       newStatus = 'complete';
       updatedMetadata.bounty_status = 'reward_eligible';
@@ -326,7 +327,7 @@ export async function POST(req: NextRequest) {
     updatedMetadata.closed_unmerged_at = pull_request.closed_at || new Date().toISOString();
 
     // Preserve completed state if this bounty was already merged by another PR
-    if (item.status === 'complete' || existingMetadata.bounty_status === 'reward_eligible') {
+    if (wasAlreadyCompleted) {
       newStatus = 'complete';
       updatedMetadata.bounty_status = 'reward_eligible';
     } else if (remainingPrs.length > 0) {
@@ -361,35 +362,43 @@ export async function POST(req: NextRequest) {
 
   const finalItem = updatedItem || { ...item, status: newStatus, metadata: updatedMetadata };
 
-  // Emit github_pr_updated non-blockingly so installed GitHub PR recipes run on verified PR updates
-  try {
-    const { triggerAutomationEvent } = await import('@/lib/automation-engine');
-    await triggerAutomationEvent({
-      tenantId: item.tenant_id,
-      projectId: item.project_id,
-      event: 'github_pr_updated',
-      matchedItems: [finalItem],
-      payload: {
-        source: 'github',
-        pr: {
-          action,
-          merged: isMerged,
-          raw_state: pull_request.state || (action === 'closed' ? 'closed' : 'open'),
-          state: isMerged ? 'merged' : pull_request.state || 'open',
-          html_url: prUrl,
+  // Emit github_pr_updated non-blockingly only for verified callers so unsigned public
+  // submissions cannot trigger merge rules, and suppress default GitHub transitions so
+  // bounty verification remains authoritative (e.g., never blocking a completed bounty).
+  const isAbandonedPrOnCompletedBounty = wasAlreadyCompleted && action === 'closed' && !isMerged;
+  if (isVerifiedSender && !isAbandonedPrOnCompletedBounty) {
+    try {
+      const { triggerAutomationEvent } = await import('@/lib/automation-engine');
+      await triggerAutomationEvent({
+        tenantId: item.tenant_id,
+        projectId: item.project_id,
+        event: 'github_pr_updated',
+        matchedItems: [finalItem],
+        skipDefaultGithubAutomations: true,
+        payload: {
+          source: 'github',
+          bounty_verified: true,
+          bounty_status: updatedMetadata.bounty_status,
+          pr: {
+            action,
+            merged: isMerged,
+            raw_state: pull_request.state || (action === 'closed' ? 'closed' : 'open'),
+            state: isMerged ? 'merged' : pull_request.state || 'open',
+            html_url: prUrl,
+            commit_sha: commitHash,
+            number: pull_request.number,
+            branch: prBranch,
+          },
+          pr_url: prUrl,
           commit_sha: commitHash,
-          number: pull_request.number,
+          commit_hash: commitHash,
           branch: prBranch,
         },
-        pr_url: prUrl,
-        commit_sha: commitHash,
-        commit_hash: commitHash,
-        branch: prBranch,
-      },
-      actorName: 'Bounty PR Webhook',
-    });
-  } catch (autoErr) {
-    console.error('[bounties:verify] Non-blocking github_pr_updated dispatch failed:', autoErr);
+        actorName: 'Bounty PR Webhook',
+      });
+    } catch (autoErr) {
+      console.error('[bounties:verify] Non-blocking github_pr_updated dispatch failed:', autoErr);
+    }
   }
 
   return NextResponse.json({

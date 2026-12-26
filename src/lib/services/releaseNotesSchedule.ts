@@ -117,18 +117,47 @@ export function evaluateReleaseScheduleDue(
   }
 
   // Default: weekly
+  // Because the automated cron runs once daily at 17:00 UTC, calculate the latest
+  // due weekly occurrence so evening times (after 17:00 UTC) dispatch on the next
+  // daily tick within a 24-hour catch-up window.
   const targetDay = WEEKDAY_MAP[String(config.weekday || 'Friday').trim().toLowerCase()] ?? 5;
-  const periodKey = `weekly:${toUtcDateKey(now)}`;
-  const windowStart = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000).toISOString();
-  const windowEnd = now.toISOString();
+  const candidateToday = new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), hour, minute, 0, 0)
+  );
+  const daysSinceTarget = (now.getUTCDay() - targetDay + 7) % 7;
+  const latestOccurrence = new Date(candidateToday.getTime());
+  latestOccurrence.setUTCDate(latestOccurrence.getUTCDate() - daysSinceTarget);
 
-  if (!force && now.getUTCDay() !== targetDay) {
-    return { due: false, reason: 'not_scheduled_weekday', periodKey, windowStart, windowEnd };
+  const isBeforeTodaysScheduledTime =
+    daysSinceTarget === 0 && latestOccurrence.getTime() > now.getTime();
+  if (isBeforeTodaysScheduledTime) {
+    latestOccurrence.setUTCDate(latestOccurrence.getUTCDate() - 7);
   }
-  if (!force && nowMinutes < targetMinutes) {
+
+  if (force) {
+    const forceEnd = isBeforeTodaysScheduledTime ? now : latestOccurrence;
+    return {
+      due: true,
+      periodKey: `weekly:${toUtcDateKey(isBeforeTodaysScheduledTime ? now : latestOccurrence)}`,
+      windowStart: new Date(forceEnd.getTime() - 7 * 24 * 60 * 60 * 1000).toISOString(),
+      windowEnd: forceEnd.toISOString(),
+    };
+  }
+
+  const periodKey = `weekly:${toUtcDateKey(latestOccurrence)}`;
+  const windowStart = new Date(latestOccurrence.getTime() - 7 * 24 * 60 * 60 * 1000).toISOString();
+  const windowEnd = latestOccurrence.toISOString();
+
+  if (isBeforeTodaysScheduledTime) {
     return { due: false, reason: 'before_scheduled_time', periodKey, windowStart, windowEnd };
   }
-  if (!force && config.last_dispatched_period === periodKey) {
+
+  const elapsedMs = now.getTime() - latestOccurrence.getTime();
+  const CATCH_UP_WINDOW_MS = 24 * 60 * 60 * 1000;
+  if (elapsedMs > CATCH_UP_WINDOW_MS) {
+    return { due: false, reason: 'not_scheduled_weekday', periodKey, windowStart, windowEnd };
+  }
+  if (config.last_dispatched_period === periodKey) {
     return { due: false, reason: 'already_dispatched', periodKey, windowStart, windowEnd };
   }
   return { due: true, periodKey, windowStart, windowEnd };

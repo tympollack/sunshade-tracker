@@ -48,6 +48,12 @@ export function resolveReleaseNotesConfig(
         ? raw.tone
         : 'peplink_plain',
     destinations: Array.isArray(raw.destinations) ? raw.destinations : [],
+    ...(typeof raw.last_dispatched_period === 'string' && raw.last_dispatched_period.trim()
+      ? { last_dispatched_period: raw.last_dispatched_period.trim() }
+      : {}),
+    ...(typeof raw.last_dispatched_at === 'string' && raw.last_dispatched_at.trim()
+      ? { last_dispatched_at: raw.last_dispatched_at.trim() }
+      : {}),
   };
 }
 

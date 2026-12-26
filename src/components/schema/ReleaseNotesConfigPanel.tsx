@@ -91,6 +91,12 @@ export function ReleaseNotesConfigPanel({
           ? raw.tone
           : 'peplink_plain',
       destinations: Array.isArray(raw?.destinations) ? raw.destinations : [],
+      ...(typeof raw?.last_dispatched_period === 'string' && raw.last_dispatched_period.trim()
+        ? { last_dispatched_period: raw.last_dispatched_period.trim() }
+        : {}),
+      ...(typeof raw?.last_dispatched_at === 'string' && raw.last_dispatched_at.trim()
+        ? { last_dispatched_at: raw.last_dispatched_at.trim() }
+        : {}),
     };
   }, [settings.release_notes_config, availableStatuses]);
 
@@ -111,6 +117,7 @@ export function ReleaseNotesConfigPanel({
     onChange({
       ...settings,
       release_notes_config: {
+        ...(settings.release_notes_config || {}),
         ...config,
         ...patch,
       },
@@ -370,6 +377,9 @@ export function ReleaseNotesConfigPanel({
               className="w-full px-3 py-1.5 bg-slate-950 border border-slate-700 rounded-lg text-xs font-mono text-slate-200 focus:outline-none focus:border-sky-500"
             />
           </div>
+          <p className="sm:col-span-2 text-[11px] text-slate-400">
+            Automated checks run once daily at 17:00 UTC. Weekly times set after 17:00 UTC dispatch on the next daily run.
+          </p>
         </div>
       )}
 

@@ -1653,7 +1653,50 @@ export async function executeProjectAutomations(
             const content = interpolate(rawContent, contextItem).trim();
             if (!content || !item.id) continue;
 
+            if (
+              (item.tenant_id && tenantId && item.tenant_id !== tenantId) ||
+              (item.project_id && projectId && item.project_id !== projectId)
+            ) {
+              console.warn(
+                '[tracker:automation] Skipping add_comment for out-of-scope item:',
+                rule.name || rule.id,
+                item.id
+              );
+              continue;
+            }
+
             if (supabaseAdmin && typeof supabaseAdmin.from === 'function') {
+              // When the item originates from a synthetic event payload (e.g. a routed cross-project
+              // event that matched no destination row), verify it belongs to this tenant and project
+              // before inserting a comment.
+              if (isSyntheticPayloadItem) {
+                let targetQuery: any = supabaseAdmin
+                  .from('work_items')
+                  .select('id')
+                  .eq('id', item.id);
+                if (tenantId && typeof targetQuery?.eq === 'function') {
+                  targetQuery = targetQuery.eq('tenant_id', tenantId);
+                }
+                if (projectId && typeof targetQuery?.eq === 'function') {
+                  targetQuery = targetQuery.eq('project_id', projectId);
+                }
+                if (typeof targetQuery?.is === 'function') {
+                  targetQuery = targetQuery.is('deleted_at', null);
+                }
+                if (typeof targetQuery?.maybeSingle !== 'function') {
+                  continue;
+                }
+                const { data: targetRow, error: targetErr } = await targetQuery.maybeSingle();
+                if (targetErr || !targetRow) {
+                  console.warn(
+                    '[tracker:automation] Skipping add_comment because target item was not found in workspace/project scope:',
+                    rule.name || rule.id,
+                    item.id
+                  );
+                  continue;
+                }
+              }
+
               const { error: commentErr } = await supabaseAdmin
                 .from('work_item_comments')
                 .insert({
@@ -1712,6 +1755,7 @@ export interface TriggerAutomationEventOptions {
   actorId?: string | null;
   actorName?: string | null;
   skipDefaultObservabilityTriage?: boolean;
+  skipDefaultGithubAutomations?: boolean;
 }
 
 export interface TriggerAutomationEventResult {
@@ -1762,6 +1806,7 @@ export async function triggerAutomationEvent(
 
   const settingsForExecution: ProjectSettings =
     event === 'github_pr_updated' &&
+    !options.skipDefaultGithubAutomations &&
     !hasCustomGithubRule &&
     effectiveSettings.workflow?.disable_default_github_automations !== true
       ? {
