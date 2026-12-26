@@ -73,4 +73,32 @@ describe('AutomationsGalleryView', () => {
     expect(screen.getByTestId('recipe-detail-drawer')).toBeInTheDocument();
     expect(screen.getByText('Execution Flow Preview')).toBeInTheDocument();
   });
+
+  it('does not mark shorter slugs installed when a variant recipe id starts with the same prefix', () => {
+    const variantSettings: ProjectSettings = {
+      ...settingsWithInstalled,
+      automations: [
+        {
+          id: 'rule_installed_editorial-cadence-slotting-v2_1700000000',
+          name: 'Editorial Cadence Slotting V2',
+          trigger: { event: 'status_transition' },
+          actions: [],
+        },
+      ],
+    };
+
+    render(
+      <AutomationsGalleryView
+        settings={variantSettings}
+        onSettingsUpdated={vi.fn()}
+      />
+    );
+
+    expect(
+      screen.getByTestId('install-recipe-button-editorial-cadence-slotting')
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByTestId('recipe-installed-badge-editorial-cadence-slotting')
+    ).not.toBeInTheDocument();
+  });
 });

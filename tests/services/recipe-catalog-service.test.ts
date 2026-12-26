@@ -29,7 +29,10 @@ import {
   listAutomationRecipes,
   publishTenantRecipe,
 } from '@/lib/services/recipeCatalogService';
-import { DEFAULT_AUTOMATION_RECIPES } from '@/lib/seeds/automationRecipesCatalog';
+import {
+  AUTOMATION_RECIPES_PLATFORM_MIGRATION_SQL,
+  DEFAULT_AUTOMATION_RECIPES,
+} from '@/lib/seeds/automationRecipesCatalog';
 
 describe('recipeCatalogService', () => {
   beforeEach(() => {
@@ -108,5 +111,55 @@ describe('recipeCatalogService', () => {
     expect(res.error).toBeNull();
     expect(lastInserted.tenant_id).toBe('tenant-1');
     expect(lastInserted.slug).toBe('custom-alert-flow');
+  });
+
+  it('rejects malformed manifests on publishTenantRecipe and skips malformed DB rows', async () => {
+    const badRes = await publishTenantRecipe('tenant-1', {
+      slug: 'bad-manifest',
+      name: 'Bad',
+      category: 'general',
+      description: '',
+      version: '1.0.0',
+      parameters: [{ key: 'only-key' } as any],
+      required_custom_fields: [],
+      rule_template: { trigger: { event: 'item_created' }, actions: [] },
+    });
+    expect(badRes.recipe).toBeNull();
+    expect(badRes.error).toContain('Invalid recipe manifest');
+
+    mockResponse = {
+      data: [
+        {
+          id: 'bad-row',
+          tenant_id: 'tenant-1',
+          slug: 'broken-recipe',
+          name: 'Broken',
+          rule_template: 'not-an-object',
+        },
+        {
+          id: 'partial-row',
+          tenant_id: 'tenant-1',
+          slug: 'normalized-recipe',
+          name: 'Normalized',
+          parameters: null,
+          required_custom_fields: 'bad',
+          rule_template: { trigger: { event: 'item_created' }, actions: null },
+        },
+      ],
+      error: null,
+    };
+
+    const listRes = await listAutomationRecipes('tenant-1');
+    expect(listRes.recipes.some((r) => r.slug === 'broken-recipe')).toBe(false);
+    const normalized = listRes.recipes.find((r) => r.slug === 'normalized-recipe');
+    expect(normalized?.parameters).toEqual([]);
+    expect(normalized?.required_custom_fields).toEqual([]);
+    expect(normalized?.rule_template.actions).toEqual([]);
+  });
+
+  it('defines tenant-scoped partial unique indexes in AUTOMATION_RECIPES_PLATFORM_MIGRATION_SQL', () => {
+    expect(AUTOMATION_RECIPES_PLATFORM_MIGRATION_SQL).not.toContain('slug TEXT NOT NULL UNIQUE');
+    expect(AUTOMATION_RECIPES_PLATFORM_MIGRATION_SQL).toContain('WHERE tenant_id IS NULL');
+    expect(AUTOMATION_RECIPES_PLATFORM_MIGRATION_SQL).toContain('WHERE tenant_id IS NOT NULL');
   });
 });

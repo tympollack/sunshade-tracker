@@ -359,11 +359,44 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: updateErr.message }, { status: 500 });
   }
 
+  const finalItem = updatedItem || { ...item, status: newStatus, metadata: updatedMetadata };
+
+  // Emit github_pr_updated non-blockingly so installed GitHub PR recipes run on verified PR updates
+  try {
+    const { triggerAutomationEvent } = await import('@/lib/automation-engine');
+    await triggerAutomationEvent({
+      tenantId: item.tenant_id,
+      projectId: item.project_id,
+      event: 'github_pr_updated',
+      matchedItems: [finalItem],
+      payload: {
+        source: 'github',
+        pr: {
+          action,
+          merged: isMerged,
+          raw_state: pull_request.state || (action === 'closed' ? 'closed' : 'open'),
+          state: isMerged ? 'merged' : pull_request.state || 'open',
+          html_url: prUrl,
+          commit_sha: commitHash,
+          number: pull_request.number,
+          branch: prBranch,
+        },
+        pr_url: prUrl,
+        commit_sha: commitHash,
+        commit_hash: commitHash,
+        branch: prBranch,
+      },
+      actorName: 'Bounty PR Webhook',
+    });
+  } catch (autoErr) {
+    console.error('[bounties:verify] Non-blocking github_pr_updated dispatch failed:', autoErr);
+  }
+
   return NextResponse.json({
     success: true,
     action: isMerged ? 'completed' : action === 'closed' && !isMerged ? 'reopened' : 'updated',
     status: newStatus,
     external_ref_id: targetRefId,
-    item: updatedItem || { ...item, status: newStatus, metadata: updatedMetadata },
+    item: finalItem,
   });
 }

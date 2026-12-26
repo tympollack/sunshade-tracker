@@ -1,6 +1,68 @@
+import { z } from 'zod';
 import { supabaseAdmin } from '@/lib/db';
 import { DEFAULT_AUTOMATION_RECIPES } from '@/lib/seeds/automationRecipesCatalog';
 import type { AutomationRecipe } from '@/types/automation-recipes';
+
+const RecipeParameterSchema = z.object({
+  key: z.string().min(1),
+  label: z.string().min(1),
+  type: z.enum(['project_status', 'metadata_field', 'number', 'boolean', 'string']),
+  description: z.string().optional(),
+  default: z.union([z.string(), z.number(), z.boolean()]).optional(),
+  placeholder: z.string().optional(),
+  required: z.boolean().optional(),
+});
+
+const RecipeManifestSchema = z.object({
+  slug: z.string().min(1),
+  name: z.string().min(1),
+  category: z.enum(['editorial', 'devops', 'governance', 'observability', 'general']).optional(),
+  description: z.string().optional(),
+  icon: z.string().optional(),
+  version: z.string().optional(),
+  parameters: z.array(RecipeParameterSchema).optional(),
+  required_custom_fields: z.array(z.string()).optional(),
+  rule_template: z
+    .object({
+      name: z.string().optional(),
+      enabled: z.boolean().optional(),
+      trigger: z.record(z.any()),
+      conditions: z.array(z.any()).optional(),
+      actions: z.array(z.any()).optional(),
+      action: z.any().optional(),
+    })
+    .passthrough(),
+});
+
+function normalizeRecipeRow(row: any): AutomationRecipe | null {
+  if (!row || typeof row !== 'object' || typeof row.slug !== 'string' || !row.slug.trim()) {
+    return null;
+  }
+  const rt =
+    row.rule_template && typeof row.rule_template === 'object' && !Array.isArray(row.rule_template)
+      ? row.rule_template
+      : null;
+  if (!rt) return null;
+  return {
+    ...row,
+    name: typeof row.name === 'string' && row.name.trim() ? row.name : row.slug,
+    category: row.category || 'general',
+    description: typeof row.description === 'string' ? row.description : '',
+    version: typeof row.version === 'string' && row.version.trim() ? row.version : '1.0.0',
+    parameters: Array.isArray(row.parameters)
+      ? row.parameters.filter((p: any) => p && typeof p === 'object' && typeof p.key === 'string')
+      : [],
+    required_custom_fields: Array.isArray(row.required_custom_fields)
+      ? row.required_custom_fields.filter((f: any) => typeof f === 'string')
+      : [],
+    rule_template: {
+      ...rt,
+      actions: Array.isArray(rt.actions) ? rt.actions : rt.action ? [rt.action] : [],
+      trigger: rt.trigger && typeof rt.trigger === 'object' ? rt.trigger : { event: 'item_created' },
+    },
+    author: row.tenant_id ? 'Organization' : 'SunShade Ecosystem',
+  } as AutomationRecipe;
+}
 
 /**
  * Detects PostgreSQL / PostgREST errors indicating `tracker.automation_recipes`
@@ -66,10 +128,9 @@ export async function listAutomationRecipes(tenantId?: string | null): Promise<{
     if (!row?.slug) continue;
     // Extra defense-in-depth tenant isolation filter
     if (row.tenant_id && row.tenant_id !== tenantId) continue;
-    bySlug.set(row.slug, {
-      ...row,
-      author: row.tenant_id ? 'Organization' : 'SunShade Ecosystem',
-    } as AutomationRecipe);
+    const normalized = normalizeRecipeRow(row);
+    if (!normalized) continue;
+    bySlug.set(normalized.slug, normalized);
   }
 
   return {
@@ -102,19 +163,28 @@ export async function publishTenantRecipe(
     return { recipe: null, error: 'Recipe slug, name, and rule_template are required.' };
   }
 
+  const parsed = RecipeManifestSchema.safeParse(recipe);
+  if (!parsed.success) {
+    return {
+      recipe: null,
+      error: `Invalid recipe manifest: ${parsed.error.errors
+        .map((e) => `${e.path.join('.') || 'manifest'}: ${e.message}`)
+        .join('; ')}`,
+    };
+  }
+
+  const valid = parsed.data;
   const record = {
     tenant_id: tenantId,
-    slug: recipe.slug.trim().toLowerCase().replace(/[^a-z0-9-_]/g, '-'),
-    name: recipe.name.trim(),
-    category: recipe.category || 'general',
-    description: recipe.description || '',
-    icon: recipe.icon || 'Sparkles',
-    version: recipe.version || '1.0.0',
-    parameters: Array.isArray(recipe.parameters) ? recipe.parameters : [],
-    required_custom_fields: Array.isArray(recipe.required_custom_fields)
-      ? recipe.required_custom_fields
-      : [],
-    rule_template: recipe.rule_template,
+    slug: valid.slug.trim().toLowerCase().replace(/[^a-z0-9-_]/g, '-'),
+    name: valid.name.trim(),
+    category: valid.category || 'general',
+    description: valid.description || '',
+    icon: valid.icon || 'Sparkles',
+    version: valid.version || '1.0.0',
+    parameters: valid.parameters || [],
+    required_custom_fields: valid.required_custom_fields || [],
+    rule_template: valid.rule_template,
   };
 
   const { data, error } = await supabaseAdmin

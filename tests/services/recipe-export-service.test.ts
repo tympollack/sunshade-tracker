@@ -50,4 +50,46 @@ describe('recipeExportService', () => {
     expect((manifest.rule_template.actions?.[0] as any).weekday).toBe('Monday');
     expect(manifest.parameters).toHaveLength(2);
   });
+
+  it('emits boolean parameter type for boolean conditions and strips webhook secrets recursively', () => {
+    const secretRule: AutomationRule = {
+      id: 'rule-secret',
+      name: 'Signed Digest',
+      enabled: true,
+      trigger: { event: 'status_transition', status: 'complete' },
+      conditions: [
+        { field: 'metadata.suppress_changelog', operator: '$ne', value: true },
+        { field: 'metadata.webhook_secret', operator: '$eq', value: 'should-ignore' },
+      ],
+      actions: [
+        {
+          type: 'dispatch_webhook',
+          url: 'https://example.com/hook',
+          secret: 'super-secret-signing-key',
+          metadata: { api_key: 'sk-live-secret', nested_ok: 'keep' },
+        },
+      ],
+    };
+
+    const candidates = extractExportableParameters(secretRule);
+    const boolCand = candidates.find((c) => c.id === 'conditions.0.value');
+    expect(boolCand?.type).toBe('boolean');
+    expect(boolCand?.currentValue).toBe(true);
+    expect(candidates.some((c) => c.id === 'conditions.1.value')).toBe(false);
+
+    const manifest = buildRecipeManifestFromRule({
+      rule: secretRule,
+      name: 'Safe Export',
+      category: 'governance',
+      description: 'Redacted manifest',
+      selectedParameterIds: ['conditions.0.value'],
+    });
+
+    expect(manifest.parameters[0].type).toBe('boolean');
+    expect(manifest.parameters[0].default).toBe(true);
+    const json = JSON.stringify(manifest);
+    expect(json).not.toContain('super-secret-signing-key');
+    expect(json).not.toContain('sk-live-secret');
+    expect(json).toContain('keep');
+  });
 });

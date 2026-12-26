@@ -68,12 +68,7 @@ export const DEFAULT_AUTOMATION_RECIPES: AutomationRecipe[] = [
           cadence_days: '{{parameters.cadence_days}}' as any,
           weekday: '{{parameters.weekday}}',
           utc_time: '14:00',
-        },
-        {
-          type: 'patch_metadata',
-          metadata: {
-            '{{parameters.slot_field}}': '{{metadata.scheduled_slot_date}}',
-          },
+          output_field: '{{parameters.slot_field}}',
         },
       ],
     },
@@ -238,6 +233,7 @@ export const DEFAULT_AUTOMATION_RECIPES: AutomationRecipe[] = [
         {
           type: 'create_bug',
           item_type: 'bug',
+          external_ref_id: '{{external_ref_id}}',
           status: '{{parameters.triage_status}}',
           priority: 'Critical',
           title: '[P0 Alert] {{error_signature}}',
@@ -259,7 +255,7 @@ export const AUTOMATION_RECIPES_PLATFORM_MIGRATION_SQL = `-- Target repo: sunsha
 CREATE TABLE IF NOT EXISTS tracker.automation_recipes (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   tenant_id UUID REFERENCES tracker.tenants(id) ON DELETE CASCADE,
-  slug TEXT NOT NULL UNIQUE,
+  slug TEXT NOT NULL,
   name TEXT NOT NULL,
   category TEXT NOT NULL CHECK (category IN ('editorial', 'devops', 'governance', 'observability', 'general')),
   description TEXT NOT NULL,
@@ -270,6 +266,14 @@ CREATE TABLE IF NOT EXISTS tracker.automation_recipes (
   rule_template JSONB NOT NULL,
   created_at TIMESTAMPTZ DEFAULT clock_timestamp()
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_automation_recipes_global_slug
+  ON tracker.automation_recipes (slug)
+  WHERE tenant_id IS NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_automation_recipes_tenant_slug
+  ON tracker.automation_recipes (tenant_id, slug)
+  WHERE tenant_id IS NOT NULL;
 
 ALTER TABLE tracker.automation_recipes ENABLE ROW LEVEL SECURITY;
 

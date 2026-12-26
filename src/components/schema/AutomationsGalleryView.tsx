@@ -47,7 +47,7 @@ export interface AutomationsGalleryViewProps {
   projectId?: string | null;
   tenantSlug?: string;
   readOnly?: boolean;
-  onSettingsUpdated: (nextSettings: ProjectSettings) => void;
+  onSettingsUpdated: (nextSettings: ProjectSettings, persisted?: boolean) => void;
   onConfigureExisting?: () => void;
 }
 
@@ -87,19 +87,19 @@ export function AutomationsGalleryView({
     const installed = new Set<string>();
     const automations = Array.isArray(settings.automations) ? settings.automations : [];
     for (const rule of automations) {
-      if (typeof (rule as any)?.recipe_slug === 'string') {
-        installed.add((rule as any).recipe_slug);
+      if (typeof (rule as any)?.recipe_slug === 'string' && (rule as any).recipe_slug.trim()) {
+        installed.add((rule as any).recipe_slug.trim());
+        continue;
       }
-      if (typeof rule?.id === 'string' && rule.id.startsWith('rule_installed_')) {
-        for (const r of recipes) {
-          if (rule.id.startsWith(`rule_installed_${r.slug}`)) {
-            installed.add(r.slug);
-          }
+      if (typeof rule?.id === 'string') {
+        const match = rule.id.match(/^rule_installed_(.+)_\d+$/);
+        if (match?.[1]) {
+          installed.add(match[1]);
         }
       }
     }
     return installed;
-  }, [settings.automations, recipes]);
+  }, [settings.automations]);
 
   const filteredRecipes = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -114,9 +114,18 @@ export function AutomationsGalleryView({
     });
   }, [recipes, searchQuery, selectedCategory]);
 
-  const handleInstalled = (nextSettings: ProjectSettings, recipe: AutomationRecipe) => {
-    onSettingsUpdated(nextSettings);
-    setToastMessage(`Installed ${recipe.name} successfully!`);
+  const handleInstalled = (
+    nextSettings: ProjectSettings,
+    recipe: AutomationRecipe,
+    _addedFields: string[],
+    persisted?: boolean
+  ) => {
+    onSettingsUpdated(nextSettings, persisted);
+    setToastMessage(
+      persisted
+        ? `Installed ${recipe.name} successfully!`
+        : `Added ${recipe.name} to schema draft. Click Save Schema to apply.`
+    );
     setDetailRecipe(null);
     setTimeout(() => setToastMessage(null), 4000);
   };
@@ -293,9 +302,9 @@ export function AutomationsGalleryView({
 
               <div className="space-y-2">
                 <h4 className="font-bold uppercase tracking-wider text-slate-400 text-[10px]">
-                  Parameters ({detailRecipe.parameters.length})
+                  Parameters ({Array.isArray(detailRecipe.parameters) ? detailRecipe.parameters.length : 0})
                 </h4>
-                {detailRecipe.parameters.map((p) => (
+                {(Array.isArray(detailRecipe.parameters) ? detailRecipe.parameters : []).map((p) => (
                   <div
                     key={p.key}
                     className="p-2.5 rounded-lg bg-slate-900 border border-slate-800"
@@ -309,7 +318,7 @@ export function AutomationsGalleryView({
                 ))}
               </div>
 
-              {detailRecipe.required_custom_fields.length > 0 && (
+              {Array.isArray(detailRecipe.required_custom_fields) && detailRecipe.required_custom_fields.length > 0 && (
                 <div className="space-y-1.5">
                   <h4 className="font-bold uppercase tracking-wider text-slate-400 text-[10px]">
                     Auto-Provisioned Custom Fields
@@ -332,8 +341,8 @@ export function AutomationsGalleryView({
                   Execution Flow Preview
                 </h4>
                 <div className="p-3 rounded-lg bg-slate-900 border border-slate-800 font-mono text-[11px] text-sky-300 space-y-1">
-                  <div>When: {detailRecipe.rule_template.trigger?.event}</div>
-                  {(detailRecipe.rule_template.actions || []).map((a, idx) => (
+                  <div>When: {detailRecipe.rule_template?.trigger?.event || 'unknown'}</div>
+                  {(Array.isArray(detailRecipe.rule_template?.actions) ? detailRecipe.rule_template.actions : []).map((a, idx) => (
                     <div key={idx} className="text-emerald-300">
                       → Action: {a.type}
                     </div>

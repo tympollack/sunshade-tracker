@@ -11,6 +11,7 @@ export type RecipeParameterType =
   | 'project_status'
   | 'metadata_field'
   | 'number'
+  | 'boolean'
   | 'string';
 
 export interface RecipeParameter {
@@ -18,7 +19,7 @@ export interface RecipeParameter {
   label: string;
   type: RecipeParameterType;
   description?: string;
-  default?: string | number;
+  default?: string | number | boolean;
   placeholder?: string;
   required?: boolean;
 }

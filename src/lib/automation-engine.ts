@@ -4,6 +4,10 @@ import { supabaseAdmin } from '@/lib/db';
 import { computeChangedFields, recordBulkAuditLogs } from '@/lib/audit-log';
 import { isUuid, isMissingSprintIdColumnError } from '@/lib/bulk-items';
 import { matchesCondition } from '@/lib/automation/predicateEvaluator';
+import { evaluateTransitionGuards } from '@/lib/automation/guardEvaluator';
+import { executeNonBlockingCompletionSideEffects } from '@/lib/service-refusal-server';
+
+const MAX_TRANSITION_DEPTH = 2;
 import {
   formatCiBugRefId,
   sanitizeLogSecrets,
@@ -126,10 +130,15 @@ export function interpolate(templateString: string, contextItem: Record<string, 
 
     if (lookupPath.startsWith('metadata.')) {
       const metaKey = lookupPath.slice('metadata.'.length);
-      resolved = contextItem.metadata?.[metaKey];
+      resolved = getByDotPath(contextItem.metadata, metaKey);
     } else if (lookupPath.startsWith('settings.')) {
       const settingsKey = lookupPath.slice('settings.'.length);
       resolved = getByDotPath(contextItem.settings, settingsKey);
+    } else if (lookupPath.includes('.')) {
+      resolved = getByDotPath(contextItem, lookupPath);
+      if (resolved === undefined && contextItem.metadata) {
+        resolved = getByDotPath(contextItem.metadata, lookupPath);
+      }
     } else {
       resolved = contextItem[lookupPath];
       if (resolved === undefined && contextItem.metadata) {
@@ -667,6 +676,7 @@ export interface ExecuteAutomationsOptions {
   source?: string;
   event_type?: string;
   payload?: Record<string, any>;
+  transitionDepth?: number;
 }
 
 export interface ExecuteAutomationsResult {
@@ -861,7 +871,18 @@ export async function provisionCiFailureBugItem(options: {
 export async function executeProjectAutomations(
   options: ExecuteAutomationsOptions
 ): Promise<ExecuteAutomationsResult | void> {
-  const { tenantId, projectId, settings, items = [], itemMutationSnapshots, actorId, actorName, eventType: explicitEventType, eventPayload } = options;
+  const {
+    tenantId,
+    projectId,
+    settings,
+    items = [],
+    itemMutationSnapshots,
+    actorId,
+    actorName,
+    eventType: explicitEventType,
+    eventPayload,
+    transitionDepth = 0,
+  } = options;
   const result: ExecuteAutomationsResult = {
     executedRuleIds: [],
     updatedItems: [],
@@ -1069,13 +1090,87 @@ export async function executeProjectAutomations(
               }
             }
 
+            const externalRefId = (action as any).external_ref_id
+              ? interpolate((action as any).external_ref_id, contextItem).trim()
+              : eventPayload?.external_ref_id || null;
+
+            // Deduplicate recurring alerts/items by (project_id, external_ref_id, deleted_at IS NULL)
+            let existingItem: any = null;
+            if (externalRefId && supabaseAdmin && typeof supabaseAdmin.from === 'function') {
+              try {
+                let findQuery: any = supabaseAdmin
+                  .from('work_items')
+                  .select('*')
+                  .eq('project_id', projectId)
+                  .eq('external_ref_id', externalRefId);
+                if (tenantId && typeof findQuery?.eq === 'function') {
+                  findQuery = findQuery.eq('tenant_id', tenantId);
+                }
+                if (typeof findQuery?.is === 'function') {
+                  findQuery = findQuery.is('deleted_at', null);
+                }
+                if (typeof findQuery?.maybeSingle === 'function') {
+                  const { data: found, error: findErr } = await findQuery.maybeSingle();
+                  if (!findErr && found) {
+                    existingItem = found;
+                  }
+                }
+              } catch {
+                existingItem = null;
+              }
+            }
+
+            if (existingItem) {
+              const nowIso = new Date().toISOString();
+              const nextMeta = {
+                ...(existingItem.metadata || {}),
+                ...itemMetadata,
+                occurrence_count: Number(existingItem.metadata?.occurrence_count || 1) + 1,
+                last_seen_at: nowIso,
+              };
+              const nextDesc = description || existingItem.description;
+              let updateBuilder: any = supabaseAdmin
+                .from('work_items')
+                .update({
+                  description: nextDesc,
+                  metadata: nextMeta,
+                  updated_at: nowIso,
+                });
+              if (typeof updateBuilder?.eq === 'function') {
+                updateBuilder = updateBuilder.eq('id', existingItem.id);
+              }
+              if (tenantId && typeof updateBuilder?.eq === 'function') {
+                updateBuilder = updateBuilder.eq('tenant_id', tenantId);
+              }
+              if (typeof updateBuilder?.select === 'function') {
+                const { data: updatedRow, error: upErr } = await updateBuilder.select().single();
+                if (upErr) {
+                  console.error(
+                    '[tracker:automation] Failed to update existing item in rule:',
+                    rule.name || rule.id,
+                    upErr
+                  );
+                } else {
+                  result.updatedItems.push(
+                    (updatedRow || { ...existingItem, description: nextDesc, metadata: nextMeta }) as WorkItem
+                  );
+                }
+              } else {
+                await updateBuilder;
+                result.updatedItems.push({
+                  ...existingItem,
+                  description: nextDesc,
+                  metadata: nextMeta,
+                } as WorkItem);
+              }
+              continue;
+            }
+
             const newItemRecord = {
               tenant_id: tenantId,
               project_id: projectId,
               parent_id: (action as any).parent_id || eventPayload?.parent_id || null,
-              external_ref_id: (action as any).external_ref_id
-                ? interpolate((action as any).external_ref_id, contextItem)
-                : eventPayload?.external_ref_id || null,
+              external_ref_id: externalRefId,
               item_type: targetType,
               status: targetStatus,
               title,
@@ -1280,6 +1375,14 @@ export async function executeProjectAutomations(
               calculated_at: new Date().toISOString(),
             };
 
+            const rawOutputField =
+              typeof (action as any).output_field === 'string'
+                ? interpolate((action as any).output_field, contextItem).trim()
+                : '';
+            if (rawOutputField && rawOutputField !== 'scheduled_slot_date') {
+              patchedFields[rawOutputField] = scheduledSlotDate;
+            }
+
             const nextMetadata = { ...(item.metadata || {}), ...patchedFields };
             item.metadata = nextMetadata;
 
@@ -1306,6 +1409,127 @@ export async function executeProjectAutomations(
 
             if (!result.updatedItems.some((u) => u.id === item.id)) {
               result.updatedItems.push(item);
+            }
+          } else if (actionType === 'transition_status') {
+            const rawTarget = String((action as any).status || '').trim();
+            const nextStatus = interpolate(rawTarget, contextItem).trim();
+            const configuredStatuses = Array.isArray(settings?.statuses) ? settings.statuses : [];
+            if (
+              !nextStatus ||
+              (configuredStatuses.length > 0 && !configuredStatuses.some((s) => s?.id === nextStatus))
+            ) {
+              console.warn(
+                '[tracker:automation] Skipping transition_status because resolved status is not configured in project settings:',
+                rule.name || rule.id,
+                nextStatus || rawTarget
+              );
+              continue;
+            }
+
+            const priorStatus = item.status;
+            if (nextStatus !== priorStatus) {
+              const guardResult = evaluateTransitionGuards(item, nextStatus, settings);
+              if (!guardResult.allowed) {
+                console.warn(
+                  '[tracker:automation] Skipping transition_status blocked by project transition guard:',
+                  rule.name || rule.id,
+                  guardResult.violations.join('; ')
+                );
+                continue;
+              }
+
+              const priorSnapshot = {
+                ...item,
+                metadata: { ...(item.metadata || {}) },
+              };
+
+              if (item.id && supabaseAdmin && typeof supabaseAdmin.from === 'function') {
+                let updateBuilder: any = supabaseAdmin
+                  .from('work_items')
+                  .update({
+                    status: nextStatus,
+                    updated_at: new Date().toISOString(),
+                  });
+                if (typeof updateBuilder?.eq === 'function') {
+                  updateBuilder = updateBuilder.eq('id', item.id);
+                }
+                if (tenantId && typeof updateBuilder?.eq === 'function') {
+                  updateBuilder = updateBuilder.eq('tenant_id', tenantId);
+                }
+                if (projectId && typeof updateBuilder?.eq === 'function') {
+                  updateBuilder = updateBuilder.eq('project_id', projectId);
+                }
+                const { error: statusErr } = await updateBuilder;
+                if (statusErr) {
+                  console.error(
+                    '[tracker:automation] Failed to transition status in rule:',
+                    rule.name || rule.id,
+                    statusErr
+                  );
+                  continue;
+                }
+              }
+
+              item.status = nextStatus;
+              contextItem.status = nextStatus;
+              if (item.id) {
+                await recordBulkAuditLogs([
+                  {
+                    tenant_id: tenantId,
+                    project_id: projectId,
+                    item_id: item.id,
+                    actor_id: actorId || null,
+                    actor_name: actorName || 'Automation Engine',
+                    action: 'update',
+                    changed_fields: {
+                      status: { before: priorStatus, after: nextStatus },
+                    },
+                  },
+                ]).catch(() => {});
+              }
+
+              const sideEffects = await executeNonBlockingCompletionSideEffects({
+                supabaseClient: supabaseAdmin,
+                tenantId,
+                priorItem: priorSnapshot,
+                updatedItem: item,
+                projectSettings: settings,
+              });
+              if (sideEffects?.item?.metadata && sideEffects.item.metadata !== item.metadata) {
+                item.metadata = sideEffects.item.metadata;
+                contextItem.metadata = sideEffects.item.metadata;
+              }
+
+              if (!result.updatedItems.some((u) => u.id === item.id)) {
+                result.updatedItems.push(item);
+              }
+
+              if (transitionDepth < MAX_TRANSITION_DEPTH && settings?.automations?.length) {
+                const followUp = await executeProjectAutomations({
+                  tenantId,
+                  projectId,
+                  settings,
+                  items: [item],
+                  itemMutationSnapshots: [{ item, prior: priorSnapshot }],
+                  eventType: 'status_transition',
+                  actorId,
+                  actorName,
+                  transitionDepth: transitionDepth + 1,
+                });
+                if (followUp) {
+                  for (const ruleId of followUp.executedRuleIds || []) {
+                    if (!result.executedRuleIds.includes(ruleId)) {
+                      result.executedRuleIds.push(ruleId);
+                    }
+                  }
+                  for (const u of followUp.updatedItems || []) {
+                    if (!result.updatedItems.some((existing) => existing.id === u.id)) {
+                      result.updatedItems.push(u);
+                    }
+                  }
+                  result.createdItems.push(...(followUp.createdItems || []));
+                }
+              }
             }
           }
         } catch (actionErr) {

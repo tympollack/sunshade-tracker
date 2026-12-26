@@ -718,7 +718,14 @@ export function ProjectSchemaView({
             projectId={projectId}
             tenantSlug={tenantSlug}
             readOnly={readOnly}
-            onSettingsUpdated={handleFormChange}
+            onSettingsUpdated={(nextSettings, persisted) => {
+              handleFormChange(nextSettings);
+              if (persisted) {
+                const formatted = JSON.stringify(nextSettings, null, 2);
+                savedBaselineJsonRef.current = formatted;
+                setRawText(formatted);
+              }
+            }}
             onConfigureExisting={() => handleSwitchMode('visual')}
           />
         )}

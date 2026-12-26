@@ -16,7 +16,12 @@ export interface RecipeInstallWizardModalProps {
   tenantSlug?: string;
   projectId?: string | null;
   onClose: () => void;
-  onInstalled: (nextSettings: ProjectSettings, recipe: AutomationRecipe, addedFields: string[]) => void;
+  onInstalled: (
+    nextSettings: ProjectSettings,
+    recipe: AutomationRecipe,
+    addedFields: string[],
+    persisted?: boolean
+  ) => void;
 }
 
 export function RecipeInstallWizardModal({
@@ -56,7 +61,9 @@ export function RecipeInstallWizardModal({
     if (!recipe || !isOpen) return;
     const initial: Record<string, string> = {};
     for (const param of recipe.parameters || []) {
-      if (param.type === 'project_status') {
+      if (param.type === 'boolean') {
+        initial[param.key] = param.default === true || String(param.default).toLowerCase() === 'true' ? 'true' : 'false';
+      } else if (param.type === 'project_status') {
         const matched = statuses.find((s) => s.id === param.default);
         initial[param.key] = matched?.id || statuses[0]?.id || String(param.default || '');
       } else if (param.type === 'metadata_field') {
@@ -95,41 +102,41 @@ export function RecipeInstallWizardModal({
         setError(`Please provide a value for "${param.label}".`);
         return;
       }
-      resolvedBindings[param.key] = param.type === 'number' ? Number(val) : val;
+      resolvedBindings[param.key] =
+        param.type === 'number'
+          ? Number(val)
+          : param.type === 'boolean'
+          ? val === 'true'
+          : val;
     }
 
     setIsSubmitting(true);
     try {
       let nextSettings: ProjectSettings;
       let addedFields: string[] = [];
+      let persisted = false;
 
-      const isUuid = Boolean(
-        projectId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(projectId)
-      );
-
-      if (tenantSlug && isUuid && projectId) {
+      if (tenantSlug && projectId) {
         const res = await installRecipeAction({
           tenantSlug,
           projectId,
           recipeId: recipe.slug,
           bindings: resolvedBindings,
         });
-        if (res.success && (res as any).settings) {
-          nextSettings = (res as any).settings;
-          addedFields = res.addedCustomFields || [];
-        } else {
-          // Graceful fallback to local draft compilation if unauthenticated or offline
-          const compiled = compileRecipeIntoProjectSettings(recipe, resolvedBindings, projectSettings);
-          nextSettings = compiled.nextSettings;
-          addedFields = compiled.addedCustomFields;
+        if (!res.success || !(res as any).settings) {
+          setError(res.error || 'Failed to persist installed recipe.');
+          return;
         }
+        nextSettings = (res as any).settings;
+        addedFields = res.addedCustomFields || [];
+        persisted = true;
       } else {
         const compiled = compileRecipeIntoProjectSettings(recipe, resolvedBindings, projectSettings);
         nextSettings = compiled.nextSettings;
         addedFields = compiled.addedCustomFields;
       }
 
-      onInstalled(nextSettings, recipe, addedFields);
+      onInstalled(nextSettings, recipe, addedFields, persisted);
       onClose();
     } catch (err: any) {
       setError(err?.message || 'Failed to install recipe.');
@@ -244,6 +251,17 @@ export function RecipeInstallWizardModal({
                     />
                   )}
                 </div>
+              ) : param.type === 'boolean' ? (
+                <select
+                  id={`recipe-param-${param.key}`}
+                  data-testid={`recipe-param-select-${param.key}`}
+                  value={bindings[param.key] === 'true' ? 'true' : 'false'}
+                  onChange={(e) => setBindings((prev) => ({ ...prev, [param.key]: e.target.value }))}
+                  className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-emerald-500"
+                >
+                  <option value="true">true</option>
+                  <option value="false">false</option>
+                </select>
               ) : (
                 <input
                   id={`recipe-param-${param.key}`}

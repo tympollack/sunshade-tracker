@@ -32,11 +32,13 @@ export async function installRecipeToProject(
     };
   }
 
+  const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(projectId);
+
   let projQuery: any = supabaseAdmin
     .from('projects')
     .select('id, tenant_id, slug, settings')
-    .eq('tenant_id', tenantId)
-    .eq('id', projectId);
+    .eq('tenant_id', tenantId);
+  projQuery = isUuid ? projQuery.eq('id', projectId) : projQuery.eq('slug', projectId);
   if (typeof projQuery.is === 'function') {
     projQuery = projQuery.is('deleted_at', null);
   }

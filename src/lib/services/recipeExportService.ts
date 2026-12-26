@@ -12,7 +12,32 @@ export interface ExportableParameterCandidate {
   key: string;
   label: string;
   type: RecipeParameterType;
-  currentValue: string | number;
+  currentValue: string | number | boolean;
+}
+
+const SECRET_FIELD_KEYS = new Set([
+  'secret',
+  'webhook_secret',
+  'github_webhook_secret',
+  'api_key',
+  'token',
+  'authorization',
+  'password',
+]);
+
+function stripSecretFieldsDeep<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripSecretFieldsDeep(item)) as unknown as T;
+  }
+  if (value && typeof value === 'object') {
+    const cleaned: Record<string, any> = {};
+    for (const [k, v] of Object.entries(value as Record<string, any>)) {
+      if (SECRET_FIELD_KEYS.has(k.toLowerCase())) continue;
+      cleaned[k] = stripSecretFieldsDeep(v);
+    }
+    return cleaned as T;
+  }
+  return value;
 }
 
 function slugify(raw: string): string {
@@ -43,12 +68,26 @@ export function extractExportableParameters(rule: AutomationRule): ExportablePar
 
   (rule?.conditions || []).forEach((cond, idx) => {
     if (cond?.value !== undefined && cond?.value !== null && typeof cond.value !== 'object') {
+      const condFieldLower = String(cond.field || '').toLowerCase();
+      if (
+        Array.from(SECRET_FIELD_KEYS).some(
+          (sk) => condFieldLower === sk || condFieldLower.endsWith(`.${sk}`)
+        )
+      ) {
+        return;
+      }
+      const inferredType: RecipeParameterType =
+        typeof cond.value === 'boolean'
+          ? 'boolean'
+          : typeof cond.value === 'number'
+          ? 'number'
+          : 'string';
       candidates.push({
         id: `conditions.${idx}.value`,
         path: `conditions.${idx}.value`,
         key: `condition_value_${idx + 1}`,
         label: `Condition (${cond.field}) Value`,
-        type: typeof cond.value === 'number' ? 'number' : 'string',
+        type: inferredType,
         currentValue: cond.value,
       });
     }
@@ -141,7 +180,7 @@ export function buildRecipeManifestFromRule(options: {
     version = '1.0.0',
   } = options;
 
-  const clonedRule: AutomationRule = JSON.parse(JSON.stringify(rule));
+  const clonedRule: AutomationRule = stripSecretFieldsDeep(JSON.parse(JSON.stringify(rule)));
   delete clonedRule.id;
   clonedRule.name = name;
 

@@ -12,11 +12,17 @@ function resolveBindingValue(
   recipe: AutomationRecipe,
   userBindings: Record<string, any>
 ): any {
-  const param = recipe.parameters.find((p) => p.key === key);
+  const param = (recipe.parameters || []).find((p) => p.key === key);
   const raw = userBindings[key] ?? param?.default;
   if (param?.type === 'number' && raw !== undefined && raw !== null && raw !== '') {
     const num = Number(raw);
     return Number.isNaN(num) ? raw : num;
+  }
+  if (param?.type === 'boolean' && raw !== undefined && raw !== null && raw !== '') {
+    if (typeof raw === 'boolean') return raw;
+    const norm = String(raw).trim().toLowerCase();
+    if (norm === 'true') return true;
+    if (norm === 'false') return false;
   }
   return raw;
 }
@@ -81,9 +87,17 @@ export function compileRecipeIntoProjectSettings(
   const existingCustomFields = Array.isArray(currentSettings.custom_fields)
     ? [...currentSettings.custom_fields]
     : [];
-  const existingKeys = new Set(
-    existingCustomFields.map((f) => normalizeCustomField(f).key.trim().toLowerCase()).filter(Boolean)
-  );
+  const existingKeys = new Set<string>();
+  for (const f of existingCustomFields) {
+    const key = normalizeCustomField(f).key.trim().toLowerCase();
+    if (key) existingKeys.add(key);
+  }
+  if (Array.isArray(currentSettings.custom_metadata_fields)) {
+    for (const f of currentSettings.custom_metadata_fields) {
+      const key = (typeof f === 'string' ? f : f?.key || '').trim().toLowerCase();
+      if (key) existingKeys.add(key);
+    }
+  }
   const addedCustomFields: string[] = [];
 
   for (const rawField of recipe.required_custom_fields || []) {

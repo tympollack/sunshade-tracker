@@ -28,7 +28,13 @@ vi.mock('@/lib/db', () => ({
           },
           is: () => q,
           maybeSingle: async () => ({
-            data: mockProjects.find((p) => p.id === filters.id && p.tenant_id === filters.tenant_id) ?? null,
+            data:
+              mockProjects.find(
+                (p) =>
+                  p.tenant_id === filters.tenant_id &&
+                  ((filters.id && p.id === filters.id) ||
+                    (filters.slug && p.slug === filters.slug))
+              ) ?? null,
             error: null,
           }),
           update: (payload: any) => {
@@ -71,7 +77,7 @@ describe('recipeCompiler & recipeInstallerService', () => {
     updateShouldFail = false;
     mockProjects = [
       {
-        id: 'proj-1',
+        id: '11111111-1111-4111-8111-111111111111',
         tenant_id: 'tenant-1',
         slug: 'editorial',
         settings: baseSettings,
@@ -110,7 +116,7 @@ describe('recipeCompiler & recipeInstallerService', () => {
   it('persists installed rule via installRecipeToProject and surfaces DB errors', async () => {
     const okRes = await installRecipeToProject(
       'tenant-1',
-      'proj-1',
+      '11111111-1111-4111-8111-111111111111',
       'github-pr-commit-guardrails',
       {
         staging_status: 'complete',
@@ -126,11 +132,59 @@ describe('recipeCompiler & recipeInstallerService', () => {
     updateShouldFail = true;
     const failRes = await installRecipeToProject(
       'tenant-1',
-      'proj-1',
+      '11111111-1111-4111-8111-111111111111',
       'github-pr-commit-guardrails',
       { staging_status: 'complete', pr_field: 'pr_url' }
     );
     expect(failRes.success).toBe(false);
     expect(failRes.error).toContain('write failed');
+  });
+
+  it('installs by project slug, avoids shadowing custom_metadata_fields, and preserves booleans', async () => {
+    const slugRes = await installRecipeToProject(
+      'tenant-1',
+      'editorial',
+      'editorial-cadence-slotting',
+      {
+        trigger_status: 'scheduled',
+        cadence_days: 7,
+        weekday: 'Monday',
+        slot_field: 'publish_date',
+      }
+    );
+    expect(slugRes.success).toBe(true);
+    expect((slugRes.rule?.actions || [])).toHaveLength(1);
+    expect((slugRes.rule?.actions?.[0] as any).output_field).toBe('publish_date');
+
+    const typedSettings: ProjectSettings = {
+      ...baseSettings,
+      custom_fields: [],
+      custom_metadata_fields: [
+        { key: 'publish_date', label: 'Publish Date', type: 'date' },
+      ],
+    };
+    const compiled = compileRecipeIntoProjectSettings(
+      {
+        slug: 'bool-recipe',
+        name: 'Boolean Recipe',
+        category: 'governance',
+        description: 'Preserves booleans',
+        version: '1.0.0',
+        parameters: [
+          { key: 'flag', label: 'Flag', type: 'boolean', default: true, required: true },
+        ],
+        required_custom_fields: ['publish_date', 'new_flag'],
+        rule_template: {
+          name: 'Bool Rule',
+          trigger: { event: 'item_updated' },
+          conditions: [{ field: 'metadata.enabled', operator: '$eq', value: '{{parameters.flag}}' as any }],
+          actions: [],
+        },
+      },
+      { flag: 'false' },
+      typedSettings
+    );
+    expect(compiled.addedCustomFields).toEqual(['new_flag']);
+    expect(compiled.compiledRule.conditions?.[0].value).toBe(false);
   });
 });
