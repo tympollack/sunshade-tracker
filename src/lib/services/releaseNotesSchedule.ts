@@ -135,17 +135,25 @@ export function evaluateReleaseScheduleDue(
   }
 
   if (force) {
-    const forceEnd = isBeforeTodaysScheduledTime ? now : latestOccurrence;
+    // On-demand forced weekly digests always harvest the rolling 7 days ending at `now`
+    // and use a distinct periodKey so they never suppress the scheduled occurrence.
     return {
       due: true,
-      periodKey: `weekly:${toUtcDateKey(isBeforeTodaysScheduledTime ? now : latestOccurrence)}`,
-      windowStart: new Date(forceEnd.getTime() - 7 * 24 * 60 * 60 * 1000).toISOString(),
-      windowEnd: forceEnd.toISOString(),
+      periodKey: `weekly_forced:${toUtcDateKey(now)}`,
+      windowStart: new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000).toISOString(),
+      windowEnd: now.toISOString(),
     };
   }
 
   const periodKey = `weekly:${toUtcDateKey(latestOccurrence)}`;
-  const windowStart = new Date(latestOccurrence.getTime() - 7 * 24 * 60 * 60 * 1000).toISOString();
+  let windowStartDate = new Date(latestOccurrence.getTime() - 7 * 24 * 60 * 60 * 1000);
+  if (config.last_dispatched_window_end) {
+    const prevEndMs = new Date(config.last_dispatched_window_end).getTime();
+    if (!Number.isNaN(prevEndMs) && prevEndMs < latestOccurrence.getTime()) {
+      windowStartDate = new Date(prevEndMs);
+    }
+  }
+  const windowStart = windowStartDate.toISOString();
   const windowEnd = latestOccurrence.toISOString();
 
   if (isBeforeTodaysScheduledTime) {

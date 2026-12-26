@@ -97,6 +97,10 @@ export function ReleaseNotesConfigPanel({
       ...(typeof raw?.last_dispatched_at === 'string' && raw.last_dispatched_at.trim()
         ? { last_dispatched_at: raw.last_dispatched_at.trim() }
         : {}),
+      ...(typeof raw?.last_dispatched_window_end === 'string' &&
+      raw.last_dispatched_window_end.trim()
+        ? { last_dispatched_window_end: raw.last_dispatched_window_end.trim() }
+        : {}),
     };
   }, [settings.release_notes_config, availableStatuses]);
 

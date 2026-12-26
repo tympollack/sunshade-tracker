@@ -143,6 +143,7 @@ describe('ReleaseNotesConfigPanel', () => {
         destinations: [],
         last_dispatched_period: 'sprint:sprint-99',
         last_dispatched_at: '2026-12-25T17:00:00Z',
+        last_dispatched_window_end: '2026-12-25T12:00:00.000Z',
       },
     };
 
@@ -164,6 +165,7 @@ describe('ReleaseNotesConfigPanel', () => {
           tone: 'executive_value',
           last_dispatched_period: 'sprint:sprint-99',
           last_dispatched_at: '2026-12-25T17:00:00Z',
+          last_dispatched_window_end: '2026-12-25T12:00:00.000Z',
         }),
       })
     );

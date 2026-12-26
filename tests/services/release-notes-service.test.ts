@@ -247,11 +247,13 @@ describe('getCompletedReleaseScope', () => {
         cadence: 'sprint_close' as const,
         last_dispatched_period: 'sprint:sprint-1',
         last_dispatched_at: '2026-12-21T17:00:00Z',
+        last_dispatched_window_end: '2026-12-21T12:00:00.000Z',
       },
     };
     const resolved = resolveReleaseNotesConfig(settings);
     expect(resolved.last_dispatched_period).toBe('sprint:sprint-1');
     expect(resolved.last_dispatched_at).toBe('2026-12-21T17:00:00Z');
+    expect(resolved.last_dispatched_window_end).toBe('2026-12-21T12:00:00.000Z');
 
     const evalNextDay = evaluateReleaseScheduleDue(
       resolved,
