@@ -138,4 +138,95 @@ describe('evaluateAutomationsDryRun', () => {
     // Low priority skips rule-template condition
     expect(result.ruleResults.find((r) => r.ruleId === 'rule-template')?.status).toBe('skipped');
   });
+
+  it('rejects null, non-object, or array schema drafts', () => {
+    expect(() => evaluateAutomationsDryRun(null as any, { eventType: 'item_created' })).toThrow();
+    expect(() => evaluateAutomationsDryRun([] as any, { eventType: 'item_created' })).toThrow();
+    expect(() => evaluateAutomationsDryRun('bad' as any, { eventType: 'item_created' })).toThrow();
+  });
+
+  it('does not treat empty-string trigger fields as wildcards', () => {
+    const emptyTriggerSchema: ProjectSettings = {
+      ...sampleSchema,
+      automations: [
+        {
+          id: 'rule-empty-status',
+          name: 'Empty status trigger',
+          enabled: true,
+          trigger: { event: 'status_transition', status: '' },
+          actions: [{ type: 'patch_metadata', metadata: { hit: true } }],
+        },
+      ],
+    };
+
+    const result = evaluateAutomationsDryRun(emptyTriggerSchema, {
+      eventType: 'status_transition',
+      fromStatus: 'not_started',
+      toStatus: 'in_review',
+      metadata: {},
+    });
+
+    expect(result.matchedCount).toBe(0);
+    expect(result.ruleResults[0].status).toBe('skipped');
+  });
+
+  it('keeps evaluationContext immutable across rules and patch fields', () => {
+    const chainedSchema: ProjectSettings = {
+      ...sampleSchema,
+      automations: [
+        {
+          id: 'rule-a',
+          name: 'Write ready flag',
+          enabled: true,
+          trigger: { event: 'status_transition', status: 'in_review' },
+          actions: [
+            {
+              type: 'patch_metadata',
+              metadata: {
+                ready: true,
+                copied_ready: '{{metadata.ready}}',
+              },
+            },
+          ],
+        },
+        {
+          id: 'rule-b',
+          name: 'Requires ready flag',
+          enabled: true,
+          trigger: { event: 'status_transition', status: 'in_review' },
+          conditions: [{ field: 'metadata.ready', operator: '$eq', value: true }],
+          actions: [{ type: 'dispatch_webhook', url: 'https://example.com/ready' }],
+        },
+      ],
+    };
+
+    const result = evaluateAutomationsDryRun(chainedSchema, {
+      eventType: 'status_transition',
+      fromStatus: 'not_started',
+      toStatus: 'in_review',
+      metadata: {},
+    });
+
+    expect(result.ruleResults.find((r) => r.ruleId === 'rule-a')?.status).toBe('matched');
+    expect(result.ruleResults.find((r) => r.ruleId === 'rule-b')?.status).toBe('skipped');
+    expect(result.finalMetadata.ready).toBe(true);
+    expect(result.finalMetadata.copied_ready).toBe('');
+    expect(result.webhooksPreview).toHaveLength(0);
+  });
+
+  it('skips disallowed template child types based on hierarchy allowed_parents', () => {
+    const result = evaluateAutomationsDryRun(sampleSchema, {
+      eventType: 'status_transition',
+      fromStatus: 'not_started',
+      toStatus: 'in_review',
+      itemType: 'task',
+      externalRefId: 'TASK-9',
+      metadata: { priority: 'High' },
+    });
+
+    expect(result.createdItemsPreview).toHaveLength(0);
+    const tmplRule = result.ruleResults.find((r) => r.ruleId === 'rule-template');
+    expect(tmplRule?.actionPreviews[0].summary).toContain('0 eligible child items');
+    expect(tmplRule?.actionPreviews[0].summary).toContain('1 skipped by hierarchy');
+  });
 });

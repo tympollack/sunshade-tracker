@@ -13,6 +13,7 @@ import {
   resolveGuardTargetStatus,
 } from './guardEvaluator';
 import { matchesCondition } from './predicateEvaluator';
+import { isAllowedChildType, resolveDefaultChildType } from './hierarchyRules';
 
 export interface DryRunMockEvent {
   eventType: string;
@@ -159,7 +160,7 @@ export function matchesTriggerPure(
 
   for (const [key, expectedValue] of Object.entries(trigger)) {
     if (reservedKeys.has(key)) continue;
-    if (expectedValue === undefined || expectedValue === null || expectedValue === '') continue;
+    if (expectedValue === undefined || expectedValue === null) continue;
 
     if (key === 'metadata' && typeof expectedValue === 'object') {
       const itemMeta = item.metadata || {};
@@ -309,6 +310,10 @@ export function evaluateAutomationsDryRun(
   schemaDraft: ProjectSettings,
   mockEvent: DryRunMockEvent
 ): DryRunSimulationResult {
+  if (!schemaDraft || typeof schemaDraft !== 'object' || Array.isArray(schemaDraft)) {
+    throw new Error('Schema draft must be a valid JSON object before running simulation.');
+  }
+
   const now = mockEvent.now ? new Date(mockEvent.now) : new Date();
   const eventType = mockEvent.eventType || 'status_transition';
   const defaultStatus = schemaDraft.statuses?.[0]?.id || 'not_started';
@@ -394,6 +399,21 @@ export function evaluateAutomationsDryRun(
   const crossProjectEventsPreview: DryRunCrossProjectEventPreview[] = [];
   const commentsPreview: DryRunCommentPreview[] = [];
 
+  // Build ONE immutable evaluation context matching production executeProjectAutomations semantics.
+  // Proposed state changes (workingMetadata / proposedStatus) are tracked separately.
+  const evaluationContext: Record<string, any> = {
+    ...(mockEvent.eventPayload || {}),
+    ...baseMockItem,
+    status: initialStatus,
+    previous_status: mockEvent.fromStatus,
+    prior_status: mockEvent.fromStatus,
+    settings: schemaDraft,
+    metadata: {
+      ...(mockEvent.eventPayload?.metadata || {}),
+      ...JSON.parse(JSON.stringify(initialMetadata)),
+    },
+  };
+
   for (let idx = 0; idx < rules.length; idx++) {
     const rule = rules[idx];
     const ruleId = rule?.id || `rule-${idx + 1}`;
@@ -411,20 +431,7 @@ export function evaluateAutomationsDryRun(
       continue;
     }
 
-    const contextItem: Record<string, any> = {
-      ...(mockEvent.eventPayload || {}),
-      ...baseMockItem,
-      status: proposedStatus,
-      previous_status: mockEvent.fromStatus,
-      prior_status: mockEvent.fromStatus,
-      settings: schemaDraft,
-      metadata: {
-        ...(mockEvent.eventPayload?.metadata || {}),
-        ...workingMetadata,
-      },
-    };
-
-    if (!matchesTriggerPure(rule?.trigger, contextItem, eventType)) {
+    if (!matchesTriggerPure(rule?.trigger, evaluationContext, eventType)) {
       const expectedEv = rule?.trigger?.event || rule?.trigger?.type || 'any';
       ruleResults.push({
         ruleId,
@@ -445,7 +452,7 @@ export function evaluateAutomationsDryRun(
     const rawConditions = Array.isArray(rule?.conditions) ? rule.conditions : [];
     for (let cIdx = 0; cIdx < rawConditions.length; cIdx++) {
       const cond = rawConditions[cIdx];
-      const passed = matchesCondition(contextItem, cond);
+      const passed = matchesCondition(evaluationContext, cond);
       conditionResults.push({
         field: cond.field,
         operator: cond.operator,
@@ -488,10 +495,9 @@ export function evaluateAutomationsDryRun(
         const metaSource = (action as any).metadata || (action as any).fields || {};
         const patched: Record<string, any> = {};
         for (const [k, v] of Object.entries(metaSource)) {
-          const resolved = typeof v === 'string' ? interpolatePure(v, contextItem, now) : v;
+          const resolved = typeof v === 'string' ? interpolatePure(v, evaluationContext, now) : v;
           patched[k] = resolved;
           workingMetadata[k] = resolved;
-          contextItem.metadata[k] = resolved;
         }
         actionPreviews.push({
           type: actionType,
@@ -506,17 +512,15 @@ export function evaluateAutomationsDryRun(
         workingMetadata.scheduled_publish_at = scheduledDate;
         workingMetadata.scheduled_weekday = weekday;
         workingMetadata.scheduled_utc_time = utcTime;
-        contextItem.metadata.scheduled_slot_date = scheduledDate;
         actionPreviews.push({
           type: actionType,
           summary: `Slot scheduled for ${weekday} ${utcTime} UTC (${scheduledDate})`,
           details: { scheduled_slot_date: scheduledDate, scheduled_weekday: weekday },
         });
       } else if (actionType === 'transition_status') {
-        const nextStatus = interpolatePure(String((action as any).status || ''), contextItem, now).trim();
+        const nextStatus = interpolatePure(String((action as any).status || ''), evaluationContext, now).trim();
         if (nextStatus) {
           proposedStatus = nextStatus;
-          contextItem.status = nextStatus;
           actionPreviews.push({
             type: actionType,
             summary: `Transition status -> ${nextStatus}`,
@@ -532,25 +536,37 @@ export function evaluateAutomationsDryRun(
         const templateId = String((action as any).template_id || (action as any).target || '');
         const tmplItems = resolveTemplateItems(schemaDraft, templateId);
         const parentRef = baseMockItem.external_ref_id;
+        const defaultChildType = resolveDefaultChildType(baseMockItem, schemaDraft);
+        let eligibleCount = 0;
+        let skippedCountForHierarchy = 0;
         for (let tIdx = 0; tIdx < tmplItems.length; tIdx++) {
           const tmpl = tmplItems[tIdx];
+          const targetType = tmpl.item_type || defaultChildType;
+          if (!targetType || !isAllowedChildType(baseMockItem.item_type, targetType, schemaDraft)) {
+            skippedCountForHierarchy += 1;
+            continue;
+          }
+          eligibleCount += 1;
           const suffix = tmpl.external_ref_id
-            ? interpolatePure(tmpl.external_ref_id, contextItem, now)
+            ? interpolatePure(tmpl.external_ref_id, evaluationContext, now)
             : `SUB-${tIdx + 1}`;
           createdItemsPreview.push({
             external_ref_id: `${parentRef}${suffix.startsWith('-') ? suffix : `-${suffix}`}`,
-            item_type: tmpl.item_type || 'task',
+            item_type: targetType,
             status: tmpl.status || defaultStatus,
-            title: interpolatePure(tmpl.title || 'Template Child', contextItem, now),
+            title: interpolatePure(tmpl.title || 'Template Child', evaluationContext, now),
             description: tmpl.description
-              ? interpolatePure(tmpl.description, contextItem, now)
+              ? interpolatePure(tmpl.description, evaluationContext, now)
               : null,
             sourceRuleId: ruleId,
           });
         }
         actionPreviews.push({
           type: actionType,
-          summary: `Expand template "${templateId}" (${tmplItems.length} child item${tmplItems.length === 1 ? '' : 's'})`,
+          summary:
+            skippedCountForHierarchy > 0
+              ? `Expand template "${templateId}" (${eligibleCount} eligible child item${eligibleCount === 1 ? '' : 's'}, ${skippedCountForHierarchy} skipped by hierarchy)`
+              : `Expand template "${templateId}" (${eligibleCount} child item${eligibleCount === 1 ? '' : 's'})`,
         });
       } else if (
         actionType === 'create_item' ||
@@ -559,20 +575,20 @@ export function evaluateAutomationsDryRun(
       ) {
         const createdTitle = interpolatePure(
           String((action as any).title || 'Automated Item'),
-          contextItem,
+          evaluationContext,
           now
         );
         const createdType = String((action as any).item_type || 'bug');
         const createdStatus = String((action as any).status || defaultStatus);
         createdItemsPreview.push({
           external_ref_id: (action as any).external_ref_id
-            ? interpolatePure(String((action as any).external_ref_id), contextItem, now)
+            ? interpolatePure(String((action as any).external_ref_id), evaluationContext, now)
             : null,
           item_type: createdType,
           status: createdStatus,
           title: createdTitle,
           description: (action as any).description
-            ? interpolatePure(String((action as any).description), contextItem, now)
+            ? interpolatePure(String((action as any).description), evaluationContext, now)
             : null,
           sourceRuleId: ruleId,
         });
@@ -601,7 +617,7 @@ export function evaluateAutomationsDryRun(
       } else if (actionType === 'emit_cross_project_event') {
         const targetSlug = String((action as any).target_project_slug || '');
         const emittedEv = String((action as any).event || '');
-        const payload = deepInterpolatePure((action as any).payload || {}, contextItem, now);
+        const payload = deepInterpolatePure((action as any).payload || {}, evaluationContext, now);
         crossProjectEventsPreview.push({
           targetProjectSlug: targetSlug,
           event: emittedEv,
@@ -613,7 +629,7 @@ export function evaluateAutomationsDryRun(
           summary: `Emit "${emittedEv}" -> project "${targetSlug}" (simulated)`,
         });
       } else if (actionType === 'add_comment') {
-        const content = interpolatePure(String((action as any).content || ''), contextItem, now);
+        const content = interpolatePure(String((action as any).content || ''), evaluationContext, now);
         commentsPreview.push({ content, sourceRuleId: ruleId });
         actionPreviews.push({
           type: actionType,

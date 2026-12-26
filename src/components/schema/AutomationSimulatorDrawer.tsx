@@ -86,16 +86,27 @@ export function AutomationSimulatorDrawer({
       return;
     }
 
-    const simResult = evaluateAutomationsDryRun(schemaDraft, {
-      eventType,
-      fromStatus,
-      toStatus,
-      itemType,
-      externalRefId: mockRefId.trim() || 'MOCK-ITEM-1',
-      title: mockTitle.trim() || 'Mock Work Item',
-      metadata: parsedMetadata,
-    });
-    setResult(simResult);
+    if (!schemaDraft || typeof schemaDraft !== 'object' || Array.isArray(schemaDraft)) {
+      setResult(null);
+      setJsonError('Schema draft must be a valid JSON object before simulating.');
+      return;
+    }
+
+    try {
+      const simResult = evaluateAutomationsDryRun(schemaDraft, {
+        eventType,
+        fromStatus,
+        toStatus,
+        itemType,
+        externalRefId: mockRefId.trim() || 'MOCK-ITEM-1',
+        title: mockTitle.trim() || 'Mock Work Item',
+        metadata: parsedMetadata,
+      });
+      setResult(simResult);
+    } catch (err: any) {
+      setResult(null);
+      setJsonError(err?.message || 'Unable to evaluate schema draft.');
+    }
   };
 
   useEffect(() => {

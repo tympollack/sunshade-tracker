@@ -462,6 +462,9 @@ export function ProjectSchemaView({
   };
 
   const isRawInvalid = mode === 'raw' && (rawError !== null || syntaxError !== null);
+  const isDraftObjectValid =
+    draftData !== null && typeof draftData === 'object' && !Array.isArray(draftData);
+  const isSimulatorDisabled = isRawInvalid || !isDraftObjectValid;
   const isSaveDisabled = isSaving || isRawInvalid || lintErrors.length > 0;
 
   return (
@@ -563,10 +566,19 @@ export function ProjectSchemaView({
           {/* Test & Simulate Dry-Run Sandbox button */}
           <button
             type="button"
-            onClick={() => setIsSimulatorOpen(true)}
+            disabled={isSimulatorDisabled}
+            onClick={() => {
+              if (!isSimulatorDisabled) {
+                setIsSimulatorOpen(true);
+              }
+            }}
             data-testid="open-automation-simulator-button"
-            className="px-2.5 py-1.5 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 text-emerald-300 text-xs font-medium flex items-center space-x-1 transition-colors"
-            title="Test and simulate automation rules and transition guards without saving"
+            className="px-2.5 py-1.5 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 text-emerald-300 text-xs font-medium flex items-center space-x-1 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+            title={
+              isSimulatorDisabled
+                ? 'Fix JSON syntax or ensure the schema draft is a valid object before simulating'
+                : 'Test and simulate automation rules and transition guards without saving'
+            }
           >
             <FlaskConical className="w-3.5 h-3.5" />
             <span>Test &amp; Simulate</span>

@@ -77,4 +77,15 @@ describe('AutomationSimulatorDrawer', () => {
       'Missing Pull Request URL'
     );
   });
+
+  it('shows an error instead of crashing when schemaDraft is null or non-object', () => {
+    render(
+      <AutomationSimulatorDrawer isOpen={true} onClose={vi.fn()} schemaDraft={null as any} />
+    );
+
+    expect(screen.getByTestId('automation-simulator-drawer')).toBeInTheDocument();
+    expect(screen.getByTestId('simulator-json-error')).toHaveTextContent(
+      /valid JSON object/i
+    );
+  });
 });
