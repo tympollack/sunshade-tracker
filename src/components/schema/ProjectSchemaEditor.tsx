@@ -33,6 +33,7 @@ import { TransitionGuardsEditor } from './TransitionGuardsEditor';
 import { AutomationPipelineEditor } from './AutomationPipelineEditor';
 import { RowColumnsConfigEditor } from './RowColumnsConfigEditor';
 import { ReleaseNotesConfigPanel } from './ReleaseNotesConfigPanel';
+import { AssistantSettingsPanel } from './AssistantSettingsPanel';
 
 export {
   ProjectSettingsSchema,
@@ -657,6 +658,13 @@ export function ProjectSchemaEditor({
         projectId={projectId}
         tenantSlug={tenantSlug}
         activeItems={activeItems}
+        readOnly={readOnly}
+      />
+
+      {/* 7. Embedded Project Assistant Config */}
+      <AssistantSettingsPanel
+        settings={settings}
+        onChange={onChange}
         readOnly={readOnly}
       />
     </div>

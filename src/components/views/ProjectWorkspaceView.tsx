@@ -21,6 +21,8 @@ import { ProjectModals } from '@/components/board/ProjectModals';
 import { QuickAddPayload } from '@/components/QuickAddModal';
 import { BulkActionsToolbar } from '@/components/BulkActionsToolbar';
 import { MobileBottomNav } from '@/components/MobileBottomNav';
+import { AssistantDrawer } from '@/components/assistant/AssistantDrawer';
+import type { AssistantTriggerContext } from '@/lib/assistant/types';
 import { SprintGuardrailModal } from '@/components/sprints/SprintGuardrailModal';
 import { SprintDiffModal, TimelineSnapshotPoint } from '@/components/sprints';
 import { BulkDeleteConfirmModal } from '@/components/BulkDeleteConfirmModal';
@@ -142,9 +144,28 @@ interface ProjectInfo {
 export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   const router = useRouter();
   const [isMobileNavOpen, setIsMobileNavOpen] = useState(false);
+  const [isAssistantOpen, setIsAssistantOpen] = useState(false);
+  const [assistantTriggerContext, setAssistantTriggerContext] = useState<AssistantTriggerContext | null>(null);
   const [lhnPivotMode, setLhnPivotMode] = useState<PivotMode>('sprint');
   const [lhnActiveScope, setLhnActiveScope] = useState<TreeFilterScope>({});
   const { tenantSlug, projectSlug, searchParams = {} } = props;
+
+  const openAssistantWithContext = useCallback((ctx: AssistantTriggerContext) => {
+    setAssistantTriggerContext(ctx);
+    setIsAssistantOpen(true);
+  }, []);
+
+  // Global Cmd/Ctrl + J shortcut for Gemini Assistant drawer
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'j') {
+        e.preventDefault();
+        setIsAssistantOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, []);
 
   // Auto-close the mobile LHN drawer and reset scope on route / project change
   useEffect(() => {
@@ -4600,6 +4621,8 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
             tenantInfo={tenantInfo}
             onArchiveProject={() => setIsArchiveModalOpen(true)}
             onToggleMobileNav={() => setIsMobileNavOpen((prev) => !prev)}
+            isAssistantOpen={isAssistantOpen}
+            onToggleAssistant={() => setIsAssistantOpen((prev) => !prev)}
           />
         }
         leftPane={
@@ -4947,6 +4970,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
                   onLoadColdArchive={loadColdArchive}
                   tenantSlug={tenantSlug}
                   projectSlug={projectSlug}
+                  onPlanWithGemini={openAssistantWithContext}
                 />
               )}
 
@@ -5181,6 +5205,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         isSearchOpen={isSearchOpen}
         setIsSearchOpen={setIsSearchOpen}
         onMintRetried={handleMintRetried}
+        onAssistWithGemini={openAssistantWithContext}
       />
 
       {guardrailBarrierData && (
@@ -5307,6 +5332,22 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
           analyticsHref={`/${tenantSlug}/${projectSlug}/analytics`}
         />
       )}
+
+      {/* Dual-Scope Gemini Project Assistant Drawer */}
+      <AssistantDrawer
+        isOpen={isAssistantOpen}
+        onClose={() => setIsAssistantOpen(false)}
+        tenantSlug={tenantSlug}
+        activeProjectSlug={projectSlug}
+        availableProjects={allProjects}
+        isReadOnly={isReadOnly}
+        isWorkspaceAdmin={isWorkspaceAdmin}
+        triggerContext={assistantTriggerContext}
+        onConsumeTrigger={() => setAssistantTriggerContext(null)}
+        onProposalApplied={async () => {
+          await fetchData();
+        }}
+      />
     </div>
   );
 }
