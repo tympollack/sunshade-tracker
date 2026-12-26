@@ -42,7 +42,15 @@
 import { NextRequest, NextResponse, after } from 'next/server';
 import { supabaseAdmin } from '@/lib/db';
 import { authenticate } from '@/lib/auth-guard';
-import { IngestItemPayload } from '@/types/tracker';
+import {
+  IngestDiscrepancy,
+  IngestItemPayload,
+  IngestMergeStrategy,
+} from '@/types/tracker';
+import {
+  isPlainObject,
+  resolveIngestItemPayload,
+} from '@/lib/ingest-merge';
 import { recordBulkAuditLogs, computeChangedFields } from '@/lib/audit-log';
 import { getTenantMemberRecipients, dispatchItemNotifications } from '@/lib/notifications';
 import { deriveProjectPrefix, generateSequentialRefsForBatch } from '@/lib/ref-generator';
@@ -60,14 +68,11 @@ import {
 
 const MAX_INGEST_BATCHES = 25;
 const MAX_INGEST_BATCH_ITEMS = 500;
+const VALID_MERGE_STRATEGIES = new Set<IngestMergeStrategy>(['preserve_existing', 'overwrite']);
 
 interface IngestStats {
   created: number;
   updated: number;
-}
-
-function isPlainObject(v: unknown): v is Record<string, any> {
-  return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
 export async function POST(req: NextRequest) {
@@ -102,6 +107,15 @@ export async function POST(req: NextRequest) {
       if (body[flag] !== undefined && typeof body[flag] !== 'boolean') {
         return NextResponse.json({ error: `"${flag}" must be a boolean` }, { status: 400 });
       }
+    }
+    if (
+      body.merge_strategy !== undefined &&
+      !VALID_MERGE_STRATEGIES.has(body.merge_strategy as IngestMergeStrategy)
+    ) {
+      return NextResponse.json(
+        { error: '"merge_strategy" must be "preserve_existing" or "overwrite"' },
+        { status: 400 }
+      );
     }
 
     if (!hasBatches) {
@@ -179,15 +193,30 @@ export async function POST(req: NextRequest) {
         fail(`"${badFlag}" must be a boolean`);
         continue;
       }
+      if (
+        batch.merge_strategy !== undefined &&
+        !VALID_MERGE_STRATEGIES.has(batch.merge_strategy as IngestMergeStrategy)
+      ) {
+        fail('"merge_strategy" must be "preserve_existing" or "overwrite"');
+        continue;
+      }
 
       // Per-batch flags take precedence over top-level defaults
       const overrideCapacity = batch.override_capacity ?? body.override_capacity ?? false;
       const overrideSchema = batch.override_schema ?? body.override_schema ?? false;
+      const mergeStrategy: IngestMergeStrategy =
+        (batch.merge_strategy ?? body.merge_strategy ?? 'preserve_existing') as IngestMergeStrategy;
 
       try {
         const res = await ingestIntoProject(
           auth.context,
-          { project_slug: slug, items: batch.items, override_capacity: overrideCapacity, override_schema: overrideSchema },
+          {
+            project_slug: slug,
+            items: batch.items,
+            override_capacity: overrideCapacity,
+            override_schema: overrideSchema,
+            merge_strategy: mergeStrategy,
+          },
           stats
         );
         const json: any = await res.json().catch(() => ({}));
@@ -245,13 +274,24 @@ async function ingestIntoProject(
     const { tenant } = auth.context;
 
     // Resolve Target Project (with optional TRK-08 overrides)
-    const { project_slug, items, override_project_slug, override_sprint, override_assignee } = body as {
+    const {
+      project_slug,
+      items,
+      override_project_slug,
+      override_sprint,
+      override_assignee,
+      merge_strategy,
+    } = body as {
       project_slug: string;
       items: IngestItemPayload[];
       override_project_slug?: string;
       override_sprint?: string | null;
       override_assignee?: string | null;
+      merge_strategy?: IngestMergeStrategy;
     };
+
+    const mergeStrategy: IngestMergeStrategy =
+      merge_strategy === 'overwrite' ? 'overwrite' : 'preserve_existing';
 
     // Validate override fields
     if (override_project_slug !== undefined && override_project_slug !== null) {
@@ -464,6 +504,35 @@ async function ingestIntoProject(
       }
     }
 
+    // Pre-fetch external_ref_id for existing parent IDs so preserve_existing can detect unchanged vs reparenting
+    const existingParentRefMap = new Map<string, string>();
+    const existingParentIds = Array.from(
+      new Set(
+        Array.from(priorItemsMap.values())
+          .map((row) => (typeof row?.parent_id === 'string' && row.parent_id ? row.parent_id : ''))
+          .filter(Boolean)
+      )
+    );
+    if (existingParentIds.length > 0) {
+      try {
+        let parentLookupQuery: any = supabaseAdmin
+          .from('work_items')
+          .select('id, external_ref_id')
+          .eq('project_id', project.id);
+        if (typeof parentLookupQuery?.in === 'function') {
+          parentLookupQuery = parentLookupQuery.in('id', existingParentIds);
+          const { data: parentRows } = await parentLookupQuery;
+          for (const pRow of parentRows || []) {
+            if (pRow?.id && typeof pRow.external_ref_id === 'string' && pRow.external_ref_id.trim()) {
+              existingParentRefMap.set(pRow.id, pRow.external_ref_id.trim());
+            }
+          }
+        }
+      } catch (err) {
+        console.warn('[tracker:ingest] Error resolving existing parent refs:', err);
+      }
+    }
+
     const auditEntries: Array<{
       tenant_id: string;
       project_id: string;
@@ -496,7 +565,7 @@ async function ingestIntoProject(
       const policyRefusal = validateProtectedPolicyMetadataEdits({
         existingMetadata: prior?.metadata || {},
         incomingMetadata: item.metadata || {},
-        fullReplacement: false,
+        fullReplacement: mergeStrategy === 'overwrite' && Boolean(prior),
         isCallerAdmin,
       });
       if (policyRefusal) {
@@ -504,10 +573,14 @@ async function ingestIntoProject(
       }
     }
 
+    const allDiscrepancies: IngestDiscrepancy[] = [];
+    const mutatedFlags: boolean[] = [];
+
     // Items are written one at a time, so a mid-loop failure cannot roll back earlier writes.
     // Stop at the first failure, still run audit/notification/automation follow-ups for the
     // items already saved, and report them so callers do not resubmit (and duplicate) them.
     let writeError: any = null;
+    const nowIso = new Date().toISOString();
 
     try {
       for (const item of items) {
@@ -515,17 +588,21 @@ async function ingestIntoProject(
           ? item.external_ref_id.trim()
           : generatedBatchRefs[genRefIdx++];
 
+        const prior = resolvedExternalRefId ? priorItemsMap.get(resolvedExternalRefId) || null : null;
+
         // Resolve Parent ID if parent_ref_id is supplied
-        let resolvedParentId: string | null = null;
-        if (item.parent_ref_id) {
-          if (batchRefMap.has(item.parent_ref_id)) {
-            resolvedParentId = batchRefMap.get(item.parent_ref_id)!;
+        let resolvedIncomingParentId: string | null = null;
+        const trimmedParentRef =
+          typeof item.parent_ref_id === 'string' ? item.parent_ref_id.trim() : '';
+        if (trimmedParentRef) {
+          if (batchRefMap.has(trimmedParentRef)) {
+            resolvedIncomingParentId = batchRefMap.get(trimmedParentRef)!;
           } else {
             let parentQuery: any = supabaseAdmin
               .from('work_items')
               .select('id')
               .eq('project_id', project.id)
-              .eq('external_ref_id', item.parent_ref_id);
+              .eq('external_ref_id', trimmedParentRef);
 
             if (typeof parentQuery.is === 'function') {
               parentQuery = parentQuery.is('deleted_at', null); // don't link to soft-deleted parents
@@ -534,56 +611,58 @@ async function ingestIntoProject(
             const { data: parentItem } = await parentQuery.maybeSingle();
 
             if (parentItem) {
-              resolvedParentId = parentItem.id;
+              resolvedIncomingParentId = parentItem.id;
             }
           }
         }
 
-        const effectiveMetadata = { ...(item.metadata || {}) };
-        if (override_sprint !== undefined) {
-          if (override_sprint === '__none__' || override_sprint === null) {
-            delete effectiveMetadata.sprint;
-          } else if (override_sprint) {
-            effectiveMetadata.sprint = override_sprint;
-          }
+        const existingParentRef = prior?.parent_id
+          ? existingParentRefMap.get(prior.parent_id) ||
+            Array.from(batchRefMap.entries()).find(([, id]) => id === prior.parent_id)?.[0] ||
+            null
+          : null;
+
+        const { itemPayload, discrepancies, hasChanges, isRestore } = resolveIngestItemPayload({
+          item,
+          prior,
+          mergeStrategy,
+          resolvedExternalRefId: resolvedExternalRefId || null,
+          resolvedIncomingParentId,
+          existingParentRef,
+          tenantId: tenant.id,
+          projectId: project.id,
+          settings,
+          defaultType,
+          defaultStatus,
+          currentOrder,
+          overrideSprint: override_sprint,
+          overrideAssignee: override_assignee,
+          isSprintClosed,
+          nowIso,
+        });
+
+        if (discrepancies.length > 0) {
+          allDiscrepancies.push(...discrepancies);
         }
 
-        // If incoming item references a completed, closed, or locked sprint, fall back to unplanned
-        if (effectiveMetadata.sprint && isSprintClosed(effectiveMetadata.sprint)) {
-          delete effectiveMetadata.sprint;
+        if (!prior || item.order_index !== undefined) {
+          currentOrder += 1000.0;
         }
-
-        let effectiveAssignee = item.assignee || null;
-        if (override_assignee !== undefined) {
-          if (override_assignee === '__unassigned__' || override_assignee === null || override_assignee === '') {
-            effectiveAssignee = null;
-          } else {
-            effectiveAssignee = override_assignee;
-          }
-        }
-
-        const itemPayload = {
-          tenant_id: tenant.id,
-          project_id: project.id,
-          parent_id: resolvedParentId,
-          external_ref_id: resolvedExternalRefId || null,
-          item_type: item.item_type || defaultType,
-          status: item.status || defaultStatus,
-          title: item.title,
-          description: item.description || null,
-          assignee: effectiveAssignee,
-          order_index: item.order_index ?? currentOrder,
-          metadata: effectiveMetadata,
-          updated_at: new Date().toISOString()
-        };
-
-        currentOrder += 1000.0;
 
         // Upsert by project_id and external_ref_id if provided; otherwise insert.
         // Explicitly setting deleted_at: null restores any previously soft-deleted row
         // with the same external_ref_id rather than silently updating a hidden record.
         if (resolvedExternalRefId) {
-          const prior = priorItemsMap.get(resolvedExternalRefId) || null;
+          // Under preserve_existing, skip DB write when nothing changed to preserve updated_at integrity
+          if (prior && !isRestore && !hasChanges && discrepancies.length === 0) {
+            insertedItems.push(prior);
+            itemMutationSnapshots.push({ item: prior, prior });
+            mutatedFlags.push(false);
+            if (prior.id) {
+              batchRefMap.set(resolvedExternalRefId, prior.id);
+            }
+            continue;
+          }
 
           const { data: upserted, error: upsertErr } = await supabaseAdmin
             .from('work_items')
@@ -597,6 +676,7 @@ async function ingestIntoProject(
           if (upsertErr) throw upsertErr;
           insertedItems.push(upserted);
           itemMutationSnapshots.push({ item: upserted, prior });
+          mutatedFlags.push(true);
 
           if (upserted?.id && resolvedExternalRefId) {
             batchRefMap.set(resolvedExternalRefId, upserted.id);
@@ -644,6 +724,7 @@ async function ingestIntoProject(
           if (insertErr) throw insertErr;
           insertedItems.push(inserted);
           itemMutationSnapshots.push({ item: inserted, prior: null });
+          mutatedFlags.push(true);
 
           auditEntries.push({
             tenant_id: tenant.id,
@@ -664,8 +745,12 @@ async function ingestIntoProject(
       await recordBulkAuditLogs(auditEntries).catch(() => {});
     }
 
+    // Filter to items that actually created, restored, or mutated a row
+    const mutatedSnapshots = itemMutationSnapshots.filter((_, idx) => mutatedFlags[idx]);
+    const mutatedItems = insertedItems.filter((_, idx) => mutatedFlags[idx]);
+
     // Dispatch notifications for assigned items with preserved pre-mutation prior snapshot
-    const assignedMutations = itemMutationSnapshots.filter((snap) => snap.item?.assignee);
+    const assignedMutations = mutatedSnapshots.filter((snap) => snap.item?.assignee);
     if (assignedMutations.length > 0) {
       try {
         const resolver = await getTenantMemberRecipients(tenant.id);
@@ -703,14 +788,14 @@ async function ingestIntoProject(
     const hasActiveAutomations =
       Array.isArray(automations) && automations.some((r: any) => r && r.enabled !== false);
 
-    if (hasActiveAutomations && insertedItems.length > 0) {
+    if (hasActiveAutomations && mutatedItems.length > 0) {
       const runAutomations = () =>
         executeProjectAutomations({
           tenantId: tenant.id,
           projectId: project.id,
           settings: project.settings,
-          items: insertedItems,
-          itemMutationSnapshots,
+          items: mutatedItems,
+          itemMutationSnapshots: mutatedSnapshots,
           actorId: auth.context.userId || null,
           actorName: auth.context.userName || (auth.context.userId ? 'User' : 'Ingest Pipeline'),
         }).catch((autoErr) => {
@@ -742,7 +827,7 @@ async function ingestIntoProject(
 
     const telemetryTriggers =
       isAuthorizedTelemetryCaller && isCommercialProject
-        ? itemMutationSnapshots.filter(({ item, prior }) => {
+        ? mutatedSnapshots.filter(({ item, prior }) => {
             const meta = item?.metadata || {};
             const priorMeta = prior?.metadata || {};
             const artifactRef =
@@ -842,9 +927,10 @@ async function ingestIntoProject(
     }
 
     if (stats) {
-      for (const { prior } of itemMutationSnapshots) {
-        if (prior) stats.updated += 1;
-        else stats.created += 1;
+      for (let i = 0; i < itemMutationSnapshots.length; i++) {
+        const { prior } = itemMutationSnapshots[i];
+        if (!prior) stats.created += 1;
+        else if (mutatedFlags[i]) stats.updated += 1;
       }
     }
 
