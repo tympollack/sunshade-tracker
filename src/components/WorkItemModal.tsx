@@ -15,6 +15,11 @@ import { useModalScrollLock } from '@/hooks/useModalScrollLock';
 import { WorkItemComments } from '@/components/WorkItemComments';
 import { getCommentCount } from '@/app/actions/commentActions';
 import { MintAttestationBanner } from '@/components/work-items/MintAttestationBanner';
+import {
+  IngestConflictBanner,
+  getIngestConflicts,
+} from '@/components/work-items/IngestConflictBanner';
+import type { IngestConflictEntry } from '@/types/tracker';
 import { isItemCompletedInSettings } from '@/lib/sprint-utils';
 
 export interface ProjectInfo {
@@ -211,6 +216,7 @@ export function WorkItemModal(props: WorkItemModalProps) {
           childCount={childItems.length}
           auditLogsCount={auditLogs.length}
           commentsCount={commentsCount}
+          metadata={form.metadata}
           tenantSlug={tenantSlug}
           projectSettings={form.effectiveProjectSettings}
           onClose={onClose}
@@ -253,6 +259,74 @@ export function WorkItemModal(props: WorkItemModalProps) {
             />
           ) : (
             <div className="space-y-4">
+              <IngestConflictBanner
+                metadata={form.metadata}
+                isReadOnly={isReadOnly || form.isLocked}
+                onKeepCurrent={(conflict: IngestConflictEntry) => {
+                  const remaining = getIngestConflicts(form.metadata).filter(
+                    (c) => c.field !== conflict.field
+                  );
+                  if (remaining.length > 0) {
+                    form.handleUpdateMetaField('ingest_conflicts', JSON.stringify(remaining));
+                  } else {
+                    form.handleRemoveMetaField('ingest_conflicts');
+                  }
+                }}
+                onApplyIncoming={(conflict: IngestConflictEntry) => {
+                  if (conflict.field === 'status') {
+                    const nextStatus = String(conflict.incoming_value ?? '');
+                    if (!nextStatus) return 'Incoming status value is empty and cannot be applied.';
+                    form.setStatus(nextStatus);
+                  } else if (conflict.field === 'assignee') {
+                    form.setAssignee(
+                      conflict.incoming_value === null || conflict.incoming_value === undefined
+                        ? ''
+                        : String(conflict.incoming_value)
+                    );
+                  } else if (conflict.field === 'parent_ref_id') {
+                    if (conflict.incoming_value === null || conflict.incoming_value === undefined) {
+                      form.setParentId('');
+                    } else if (
+                      typeof conflict.incoming_parent_id === 'string' &&
+                      conflict.incoming_parent_id.trim()
+                    ) {
+                      form.setParentId(conflict.incoming_parent_id.trim());
+                    } else {
+                      const refKey = String(conflict.incoming_value).trim();
+                      const match = allItems.find(
+                        (candidate) =>
+                          candidate.project_id === item.project_id &&
+                          candidate.external_ref_id === refKey
+                      );
+                      if (!match) {
+                        return `Cannot apply parent '${refKey}': parent item not found in project.`;
+                      }
+                      form.setParentId(match.id);
+                    }
+                  } else if (conflict.field.startsWith('metadata.')) {
+                    const metaKey = conflict.field.slice('metadata.'.length);
+                    if (metaKey) {
+                      form.handleUpdateMetaField(
+                        metaKey,
+                        conflict.incoming_value === null || conflict.incoming_value === undefined
+                          ? ''
+                          : typeof conflict.incoming_value === 'object'
+                          ? JSON.stringify(conflict.incoming_value)
+                          : String(conflict.incoming_value)
+                      );
+                    }
+                  }
+                  const remaining = getIngestConflicts(form.metadata).filter(
+                    (c) => c.field !== conflict.field
+                  );
+                  if (remaining.length > 0) {
+                    form.handleUpdateMetaField('ingest_conflicts', JSON.stringify(remaining));
+                  } else {
+                    form.handleRemoveMetaField('ingest_conflicts');
+                  }
+                }}
+                testId="modal-ingest-conflict-banner"
+              />
               <MintAttestationBanner
                 item={item}
                 metadata={form.metadata}

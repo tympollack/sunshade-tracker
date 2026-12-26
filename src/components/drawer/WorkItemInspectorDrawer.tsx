@@ -42,6 +42,12 @@ import { TransitionGuardWarningBanner } from '@/components/board/TransitionGuard
 import { InlineMutationErrorBanner } from '@/components/board/MutationErrorFeedback';
 import { TransitionChecklist } from '@/components/work-items/TransitionChecklist';
 import { MintAttestationBanner } from '@/components/work-items/MintAttestationBanner';
+import {
+  IngestConflictBanner,
+  IngestConflictChip,
+  getIngestConflicts,
+} from '@/components/work-items/IngestConflictBanner';
+import type { IngestConflictEntry } from '@/types/tracker';
 import { isItemCompletedInSettings } from '@/lib/sprint-utils';
 import {
   ItemMutationError,
@@ -883,10 +889,16 @@ export function WorkItemInspectorDrawer({
           ...payload,
           ...(payload.metadata
             ? {
-                metadata: {
-                  ...(base.metadata || {}),
-                  ...payload.metadata,
-                },
+                metadata: (() => {
+                  const mergedMeta = {
+                    ...(base.metadata || {}),
+                    ...payload.metadata,
+                  };
+                  if (!Object.prototype.hasOwnProperty.call(payload.metadata, 'ingest_conflicts')) {
+                    delete mergedMeta.ingest_conflicts;
+                  }
+                  return mergedMeta;
+                })(),
               }
             : {}),
         };
@@ -901,6 +913,9 @@ export function WorkItemInspectorDrawer({
           if (payload.metadata.sprint === null) {
             delete hydratedDrawerDetailsRef.current.metadata.sprint;
             delete hydratedDrawerDetailsRef.current.metadata.sprint_id;
+          }
+          if (!Object.prototype.hasOwnProperty.call(payload.metadata, 'ingest_conflicts')) {
+            delete hydratedDrawerDetailsRef.current.metadata.ingest_conflicts;
           }
         }
         if (payload.description !== undefined) {
@@ -1198,6 +1213,93 @@ export function WorkItemInspectorDrawer({
     ? (localMeta.acceptance_criteria as string[])
     : null;
 
+  const ingestConflicts = getIngestConflicts(localMeta);
+
+  const buildMetadataWithoutConflict = (conflictField: string) => {
+    const remaining = getIngestConflicts(latestMetadataRef.current).filter(
+      (entry) => entry.field !== conflictField
+    );
+    const nextMeta = { ...latestMetadataRef.current };
+    if (remaining.length > 0) {
+      nextMeta.ingest_conflicts = remaining;
+    } else {
+      delete nextMeta.ingest_conflicts;
+    }
+    return nextMeta;
+  };
+
+  const handleKeepIngestConflict = async (conflict: IngestConflictEntry) => {
+    if (isReadOnly) return;
+    const nextMeta = buildMetadataWithoutConflict(conflict.field);
+    latestMetadataRef.current = { ...nextMeta };
+    setLocalMeta(nextMeta);
+    await handleFieldChange({ metadata: nextMeta });
+  };
+
+  const handleApplyIngestConflict = async (
+    conflict: IngestConflictEntry
+  ): Promise<string | void> => {
+    if (isReadOnly) return;
+    const nextMeta = buildMetadataWithoutConflict(conflict.field);
+    const updates: Partial<WorkItem> & { metadata: Record<string, any> } = {
+      metadata: nextMeta,
+    };
+
+    if (conflict.field === 'status') {
+      const nextStatus = String(conflict.incoming_value ?? '');
+      if (!nextStatus) {
+        return 'Incoming status value is empty and cannot be applied.';
+      }
+      setStatus(nextStatus);
+      updates.status = nextStatus;
+    } else if (conflict.field === 'assignee') {
+      const nextAssignee =
+        conflict.incoming_value === null || conflict.incoming_value === undefined
+          ? null
+          : String(conflict.incoming_value);
+      setAssignee(nextAssignee ? normalizeAssignee(nextAssignee) || nextAssignee : '');
+      updates.assignee = nextAssignee;
+    } else if (conflict.field === 'parent_ref_id') {
+      let nextParentId: string | null = null;
+      if (conflict.incoming_value !== null && conflict.incoming_value !== undefined) {
+        if (typeof conflict.incoming_parent_id === 'string' && conflict.incoming_parent_id.trim()) {
+          nextParentId = conflict.incoming_parent_id.trim();
+        } else {
+          const refKey = String(conflict.incoming_value).trim();
+          const matchedParent = allItems.find(
+            (candidate) =>
+              candidate.project_id === activeItem.project_id &&
+              candidate.external_ref_id === refKey
+          );
+          if (!matchedParent) {
+            return `Cannot apply parent '${refKey}': parent item not found in project.`;
+          }
+          nextParentId = matchedParent.id;
+        }
+      }
+      setParentId(nextParentId || '');
+      updates.parent_id = nextParentId;
+    } else if (conflict.field.startsWith('metadata.')) {
+      const metaKey = conflict.field.slice('metadata.'.length);
+      if (metaKey) {
+        nextMeta[metaKey] = conflict.incoming_value;
+        if (metaKey === metricConfig.field_key) {
+          const numericVal =
+            conflict.incoming_value === undefined ||
+            conflict.incoming_value === null ||
+            conflict.incoming_value === ''
+              ? ''
+              : Number(conflict.incoming_value);
+          setPoints(numericVal === '' || !Number.isFinite(numericVal) ? '' : numericVal);
+        }
+      }
+    }
+
+    latestMetadataRef.current = { ...nextMeta };
+    setLocalMeta(nextMeta);
+    await handleFieldChange(updates);
+  };
+
   const renderStatusBanners = () => (
     <>
       {(errorMessage || errorState) && (
@@ -1216,6 +1318,14 @@ export function WorkItemInspectorDrawer({
           overrideTestId="inspector-capacity-override-btn"
         />
       )}
+
+      <IngestConflictBanner
+        metadata={localMeta}
+        isReadOnly={isReadOnly}
+        onKeepCurrent={handleKeepIngestConflict}
+        onApplyIncoming={handleApplyIngestConflict}
+        testId="inspector-ingest-conflict-banner"
+      />
 
       <MintAttestationBanner
         item={activeItem}
@@ -1960,6 +2070,12 @@ export function WorkItemInspectorDrawer({
           <span className="text-xs px-2 py-0.5 rounded uppercase tracking-wider bg-slate-800 text-slate-300 font-mono text-[10px] shrink-0">
             {activeItem.item_type}
           </span>
+          {ingestConflicts.length > 0 && (
+            <IngestConflictChip
+              count={ingestConflicts.length}
+              testId="inspector-header-ingest-conflict-chip"
+            />
+          )}
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
