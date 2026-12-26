@@ -148,6 +148,11 @@ describe('PR #180 Review Fixes: Sprint Move Descendant Cascade & Capacity Valida
     expect(res.overflow).toBeDefined();
     expect(res.overflow?.requiredEjectionPoints).toBe(3);
     expect(res.overflow?.availableUnstartedItems.map((i) => i.id)).toEqual(['active-2']);
+    expect(res.overflow?.allSprintItems?.map((i) => i.id)).toEqual(
+      expect.arrayContaining(['active-1', 'active-2'])
+    );
+    expect(res.overflow?.committedPoints).toBe(10);
+    expect(res.overflow?.enteringItems).toHaveLength(1);
   });
 
   it('allows sprint move when active sprint has sufficient remaining capacity or target is planned/backlog', () => {

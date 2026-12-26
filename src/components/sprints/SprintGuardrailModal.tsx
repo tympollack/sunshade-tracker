@@ -9,9 +9,14 @@ import {
   AlertTriangle,
   Lock,
   Layers,
+  Sparkles,
 } from 'lucide-react';
 import { WorkItem } from '@/types/tracker';
-import { isUnstartedStatus } from '@/lib/services/sprintGuardrailService';
+import {
+  evaluateProjectedSprintCapacity,
+  isUnstartedStatus,
+} from '@/lib/services/sprintGuardrailService';
+import { recommendZeroSumSwaps } from '@/lib/governance/swapRecommender';
 
 export interface SprintGuardrailModalProps {
   isOpen: boolean;
@@ -28,6 +33,9 @@ export interface SprintGuardrailModalProps {
   sprintName: string;
   requiredEjectionPoints: number;
   availableUnstartedItems: WorkItem[];
+  allSprintItems?: WorkItem[];
+  committedPoints?: number;
+  enteringItems?: WorkItem[];
   isSubmitting?: boolean;
   metricKey?: string;
   unit?: string;
@@ -47,6 +55,9 @@ export const SprintGuardrailModal: React.FC<SprintGuardrailModalProps> = ({
   sprintName,
   requiredEjectionPoints,
   availableUnstartedItems = [],
+  allSprintItems,
+  committedPoints,
+  enteringItems,
   isSubmitting = false,
   metricKey,
   unit = 'pts',
@@ -73,22 +84,105 @@ export const SprintGuardrailModal: React.FC<SprintGuardrailModalProps> = ({
     return availableUnstartedItems.filter((it) => isUnstartedStatus(it.status));
   }, [availableUnstartedItems]);
 
-  // Differential math: points selected vs required
-  const selectedPoints = useMemo(() => {
-    return eligibleItems.reduce((acc, it) => {
-      if (selectedIds.has(it.id)) {
-        const raw = metricKey
-          ? (it.metadata?.[metricKey] ?? (metricKey === 'story_points' ? (it.metadata?.points ?? it.metadata?.estimate) : undefined))
-          : (it.metadata?.story_points ?? it.metadata?.points ?? 0);
-        const p = Number(raw);
-        return acc + (isNaN(p) || p < 0 ? 0 : p);
+  // Algorithmic zero-sum swap recommendations
+  const swapPlan = useMemo(() => {
+    return recommendZeroSumSwaps({
+      requiredEjectionPoints,
+      incomingPoints,
+      sprintItems: eligibleItems,
+      allProjectItems: allSprintItems || availableUnstartedItems,
+      incomingItemId: incomingItem.id,
+      committedPoints,
+      enteringItems:
+        enteringItems && enteringItems.length > 0
+          ? enteringItems
+          : [incomingItem as WorkItem],
+      metricKey,
+      unit,
+    });
+  }, [
+    requiredEjectionPoints,
+    incomingPoints,
+    eligibleItems,
+    allSprintItems,
+    availableUnstartedItems,
+    committedPoints,
+    enteringItems,
+    incomingItem,
+    metricKey,
+    unit,
+  ]);
+
+  // Differential math: use shared leaf capacity projection when full baseline is available
+  const { selectedPoints, isSwapSatisfied } = useMemo(() => {
+    const selectedRoots = eligibleItems.filter((it) => selectedIds.has(it.id));
+    if (
+      selectedRoots.length > 0 &&
+      allSprintItems &&
+      allSprintItems.length > 0 &&
+      committedPoints !== undefined &&
+      committedPoints !== null
+    ) {
+      const seen = new Set<string>();
+      const expandedEjected: WorkItem[] = [];
+      const addWithDescendants = (root: WorkItem) => {
+        if (!root?.id || seen.has(root.id)) return;
+        seen.add(root.id);
+        expandedEjected.push(root);
+        for (const cand of allSprintItems) {
+          if (!cand?.id || seen.has(cand.id)) continue;
+          if (
+            cand.parent_id === root.id ||
+            (root.external_ref_id && cand.parent_id === root.external_ref_id)
+          ) {
+            addWithDescendants(cand);
+          }
+        }
+      };
+      for (const root of selectedRoots) {
+        addWithDescendants(root);
       }
-      return acc;
+
+      const effectiveEntering =
+        enteringItems && enteringItems.length > 0
+          ? enteringItems
+          : [incomingItem as WorkItem];
+      const proj = evaluateProjectedSprintCapacity({
+        currentSprintItems: allSprintItems,
+        incomingItems: effectiveEntering,
+        ejectedItems: expandedEjected,
+        committedPoints,
+        metricKeyOrSettings: metricKey,
+      });
+      return {
+        selectedPoints: Math.max(0, proj.projectedPoints - proj.afterSwapPoints),
+        isSwapSatisfied: proj.isSwapSatisfied,
+      };
+    }
+
+    const total = selectedRoots.reduce((acc, it) => {
+      const raw = metricKey
+        ? (it.metadata?.[metricKey] ?? (metricKey === 'story_points' ? (it.metadata?.points ?? it.metadata?.estimate) : undefined))
+        : (it.metadata?.story_points ?? it.metadata?.points ?? 0);
+      const p = Number(raw);
+      return acc + (isNaN(p) || p < 0 ? 0 : p);
     }, 0);
-  }, [eligibleItems, selectedIds, metricKey]);
+    return {
+      selectedPoints: total,
+      isSwapSatisfied: total >= requiredEjectionPoints,
+    };
+  }, [
+    eligibleItems,
+    selectedIds,
+    allSprintItems,
+    committedPoints,
+    enteringItems,
+    incomingItem,
+    metricKey,
+    requiredEjectionPoints,
+  ]);
 
   const remainingNeeded = Math.max(0, requiredEjectionPoints - selectedPoints);
-  const isSwapSatisfied = selectedPoints >= requiredEjectionPoints;
 
   const toggleItem = (id: string) => {
     setSelectedIds((prev) => {
@@ -215,6 +309,51 @@ export const SprintGuardrailModal: React.FC<SprintGuardrailModalProps> = ({
               </span>
             </div>
           </div>
+
+          {/* Recommended Zero-Sum Trades Panel */}
+          {swapPlan.recommendations.length > 0 && (
+            <div
+              data-testid="swap-recommendations-panel"
+              className="p-3.5 rounded-xl bg-amber-950/20 border border-amber-500/30 space-y-2.5"
+            >
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-amber-300">
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>Recommended Zero-Sum Trades</span>
+              </div>
+              <p className="text-xs text-slate-200 leading-relaxed">{swapPlan.promptMessage}</p>
+              <div className="flex flex-wrap gap-2">
+                {swapPlan.recommendations.map((rec, idx) => {
+                  const isActive =
+                    rec.itemIds.length === selectedIds.size &&
+                    rec.itemIds.every((id) => selectedIds.has(id));
+                  return (
+                    <button
+                      key={rec.id}
+                      type="button"
+                      data-testid={`swap-recommendation-${idx}`}
+                      onClick={() => setSelectedIds(new Set(rec.itemIds))}
+                      className={`px-3 py-1.5 rounded-lg border text-xs font-mono flex items-center gap-2 transition-colors ${
+                        isActive
+                          ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200'
+                          : 'bg-slate-900/80 border-slate-700 text-slate-200 hover:border-amber-400/60'
+                      }`}
+                    >
+                      <span>{rec.summaryLabel}</span>
+                      <span
+                        className={`text-[10px] px-1.5 py-0.5 rounded ${
+                          rec.wastePoints === 0
+                            ? 'bg-emerald-500/20 text-emerald-300'
+                            : 'bg-amber-500/20 text-amber-300'
+                        }`}
+                      >
+                        {rec.wastePoints === 0 ? 'Exact match' : `+${rec.wastePoints} ${unit} buffer`}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {/* Ejection Item Multi-Select Picker */}
           <div className="space-y-2">
