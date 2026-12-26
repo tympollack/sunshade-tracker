@@ -138,6 +138,19 @@ export function categorizeReleaseItems(
   return grouped;
 }
 
+function collectAllDescendants(item: HarvestedWorkItem): HarvestedWorkItem[] {
+  const out: HarvestedWorkItem[] = [];
+  const stack = Array.isArray(item.children) ? [...item.children] : [];
+  while (stack.length > 0) {
+    const current = stack.shift()!;
+    out.push(current);
+    if (Array.isArray(current.children) && current.children.length > 0) {
+      stack.unshift(...current.children);
+    }
+  }
+  return out;
+}
+
 function formatBulletLine(item: HarvestedWorkItem, tone: ReleaseNotesTone): string {
   const summarySource =
     tone === 'technical_spec' && item.external_ref_id
@@ -149,12 +162,14 @@ function formatBulletLine(item: HarvestedWorkItem, tone: ReleaseNotesTone): stri
   if (item.docs_url) links.push(`[Docs](${item.docs_url})`);
   const linkSuffix = links.length > 0 ? ` (${links.join(' · ')})` : '';
 
-  if (item.children.length > 0) {
-    const childTitles = item.children
+  const allDescendants = collectAllDescendants(item);
+  if (allDescendants.length > 0) {
+    const childTitles = allDescendants
       .slice(0, 3)
       .map((c) => stripTechnicalJargon(c.title).replace(/\.$/, ''))
       .join('; ');
-    return `- **${summarySource.replace(/\.$/, '')}.** Includes: ${childTitles}.${linkSuffix}`;
+    const overflow = allDescendants.length > 3 ? ` (+ ${allDescendants.length - 3} more)` : '';
+    return `- **${summarySource.replace(/\.$/, '')}.** Includes: ${childTitles}${overflow}.${linkSuffix}`;
   }
 
   return `- ${summarySource}${linkSuffix}`;
@@ -284,7 +299,7 @@ export async function generateReleaseNotesDigest(
             description: it.description,
             item_type: it.item_type,
             pr_url: it.pr_url,
-            children: it.children.map((c) => c.title),
+            children: collectAllDescendants(it).map((c) => c.title),
           }))
         ),
       ].join('\n');

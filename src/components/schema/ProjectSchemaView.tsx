@@ -448,8 +448,24 @@ export function ProjectSchemaView({
         }
       }
 
-      // 3. Persist new schema
-      await executeSave(pendingPayloadToSave);
+      // 3. Apply statusRemaps to release_notes_config.tracked_statuses (deduped) and persist new schema
+      const payloadWithRemaps: ProjectSettings = { ...pendingPayloadToSave };
+      const rnTracked = payloadWithRemaps.release_notes_config?.tracked_statuses;
+      if (
+        Object.keys(statusRemaps).length > 0 &&
+        Array.isArray(rnTracked) &&
+        rnTracked.length > 0
+      ) {
+        const remappedTracked = Array.from(
+          new Set(rnTracked.map((statusId) => statusRemaps[statusId] ?? statusId))
+        );
+        payloadWithRemaps.release_notes_config = {
+          ...payloadWithRemaps.release_notes_config!,
+          tracked_statuses: remappedTracked,
+        };
+      }
+
+      await executeSave(payloadWithRemaps);
       setIsCascadeModalOpen(false);
       setPendingPayloadToSave(null);
     } catch (err: any) {

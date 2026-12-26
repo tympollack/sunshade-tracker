@@ -69,4 +69,65 @@ describe('releaseNotesFormatter', () => {
     expect(digest.markdown).toContain('https://github.com/tympollack/sunshade-tracker/pull/101');
     expect(digest.html).toContain('<h2>New Capabilities</h2>');
   });
+
+  it('includes nested grandchildren recursively with overflow indicator in markdown digest', async () => {
+    delete process.env.GEMINI_API_KEY;
+    const nestedHarvest: ReleaseScopeHarvest = {
+      ...sampleHarvest,
+      totalItems: 5,
+      items: [
+        {
+          id: 'epic-1',
+          item_type: 'epic',
+          status: 'complete',
+          title: 'Release Automation Epic',
+          completed_at: '2026-12-24T12:00:00Z',
+          metadata: {},
+          children: [
+            {
+              id: 'story-1',
+              item_type: 'story',
+              status: 'complete',
+              title: 'Added schedule evaluator',
+              completed_at: '2026-12-24T12:00:00Z',
+              metadata: {},
+              children: [
+                {
+                  id: 'task-1',
+                  item_type: 'task',
+                  status: 'complete',
+                  title: 'Enforced weekly UTC window',
+                  completed_at: '2026-12-24T12:00:00Z',
+                  metadata: {},
+                  children: [],
+                },
+                {
+                  id: 'task-2',
+                  item_type: 'task',
+                  status: 'complete',
+                  title: 'Persisted last dispatched period',
+                  completed_at: '2026-12-24T12:00:00Z',
+                  metadata: {},
+                  children: [],
+                },
+                {
+                  id: 'task-3',
+                  item_type: 'task',
+                  status: 'complete',
+                  title: 'Added cron GET handler',
+                  completed_at: '2026-12-24T12:00:00Z',
+                  metadata: {},
+                  children: [],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const digest = await generateReleaseNotesDigest(nestedHarvest);
+    expect(digest.markdown).toContain('Enforced weekly UTC window');
+    expect(digest.markdown).toContain('(+ 1 more)');
+  });
 });

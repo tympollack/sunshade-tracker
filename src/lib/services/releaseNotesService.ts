@@ -1,4 +1,5 @@
 import { supabaseAdmin } from '@/lib/db';
+import { fetchAllRows } from '@/lib/services/postgrest-pagination';
 import type { ProjectSettings } from '@/types/tracker';
 import {
   DEFAULT_RELEASE_NOTES_CATEGORIES,
@@ -50,9 +51,14 @@ export function resolveReleaseNotesConfig(
   };
 }
 
-function toHarvestedItem(row: Record<string, any>, fallbackTs: string): HarvestedWorkItem {
+function toHarvestedItem(
+  row: Record<string, any>,
+  fallbackTs: string,
+  auditCompletionMap?: Map<string, string>
+): HarvestedWorkItem {
   const meta = row.metadata && typeof row.metadata === 'object' ? row.metadata : {};
-  const completedAt = meta.completed_at || meta.merged_at || row.updated_at || fallbackTs;
+  const auditTs = row.id ? auditCompletionMap?.get(String(row.id)) : undefined;
+  const completedAt = meta.completed_at || meta.merged_at || auditTs || row.updated_at || fallbackTs;
   return {
     id: String(row.id),
     external_ref_id: row.external_ref_id || null,
@@ -82,12 +88,21 @@ function isSuppressedItem(row: Record<string, any>): boolean {
 export function buildReleaseScopeFromItems(params: {
   items: Array<Record<string, any>>;
   parentLookup?: Map<string, Record<string, any>>;
+  auditCompletionMap?: Map<string, string>;
   project: { id: string; name: string; slug: string; github_repo?: string | null };
   config: ReleaseNotesConfig;
   windowStart: string;
   windowEnd: string;
 }): ReleaseScopeHarvest {
-  const { items, parentLookup = new Map(), project, config, windowStart, windowEnd } = params;
+  const {
+    items,
+    parentLookup = new Map(),
+    auditCompletionMap,
+    project,
+    config,
+    windowStart,
+    windowEnd,
+  } = params;
   const startMs = new Date(windowStart).getTime();
   const endMs = new Date(windowEnd).getTime();
   const trackedSet = new Set(config.tracked_statuses.map((s) => s.trim().toLowerCase()));
@@ -109,7 +124,8 @@ export function buildReleaseScopeFromItems(params: {
     if (!trackedSet.has(statusNorm)) return false;
 
     const meta = row.metadata && typeof row.metadata === 'object' ? row.metadata : {};
-    const effectiveTs = meta.completed_at || meta.merged_at || row.updated_at;
+    const auditTs = row.id ? auditCompletionMap?.get(String(row.id)) : undefined;
+    const effectiveTs = meta.completed_at || meta.merged_at || auditTs || row.updated_at;
     if (!effectiveTs) return false;
     const tsMs = new Date(effectiveTs).getTime();
     if (Number.isNaN(tsMs)) return false;
@@ -118,7 +134,7 @@ export function buildReleaseScopeFromItems(params: {
 
   const harvestedById = new Map<string, HarvestedWorkItem>();
   for (const row of qualifying) {
-    harvestedById.set(String(row.id), toHarvestedItem(row, windowEnd));
+    harvestedById.set(String(row.id), toHarvestedItem(row, windowEnd, auditCompletionMap));
   }
 
   const rootItems: HarvestedWorkItem[] = [];
@@ -223,13 +239,65 @@ export async function getCompletedReleaseScope(
   if (typeof itemsQuery.gte === 'function') {
     itemsQuery = itemsQuery.gte('updated_at', startIso);
   }
+  if (typeof itemsQuery.order === 'function') {
+    itemsQuery = itemsQuery.order('id', { ascending: true });
+  }
 
-  const { data: rows, error: itemsErr } = await itemsQuery;
+  const { data: rows, error: itemsErr } = await fetchAllRows<Record<string, any>>(itemsQuery);
   if (itemsErr) {
     throw new Error(`Failed to query release scope items: ${itemsErr.message}`);
   }
 
   const rawItems: Array<Record<string, any>> = Array.isArray(rows) ? rows : [];
+  const trackedSet = new Set(config.tracked_statuses.map((s) => s.trim().toLowerCase()));
+
+  // Resolve latest qualifying status-transition timestamps from audit_logs for items
+  // missing explicit completed_at / merged_at metadata so routine edits do not republish old items.
+  const auditCompletionMap = new Map<string, string>();
+  const idsNeedingAudit = rawItems
+    .filter((r) => {
+      if (!r?.id || r.deleted_at) return false;
+      const meta = r.metadata && typeof r.metadata === 'object' ? r.metadata : {};
+      return !meta.completed_at && !meta.merged_at;
+    })
+    .map((r) => String(r.id));
+
+  const CHUNK_SIZE = 200;
+  if (idsNeedingAudit.length > 0 && supabaseAdmin && typeof supabaseAdmin.from === 'function') {
+    for (let i = 0; i < idsNeedingAudit.length; i += CHUNK_SIZE) {
+      const chunk = idsNeedingAudit.slice(i, i + CHUNK_SIZE);
+      try {
+        let logQuery: any = supabaseAdmin
+          .from('audit_logs')
+          .select('item_id, changed_fields, created_at')
+          .eq('tenant_id', tenantId);
+        if (typeof logQuery?.in !== 'function') break;
+        logQuery = logQuery.in('item_id', chunk);
+        if (typeof logQuery?.order === 'function') {
+          logQuery = logQuery.order('created_at', { ascending: false });
+        }
+        const { data: logs, error: logErr } = await fetchAllRows<any>(logQuery);
+        if (logErr || !Array.isArray(logs)) continue;
+
+        for (const log of logs) {
+          const itemId = log?.item_id ? String(log.item_id) : '';
+          if (!itemId || auditCompletionMap.has(itemId)) continue;
+          const rawAfter =
+            log?.changed_fields?.status?.after ??
+            (typeof log?.changed_fields?.status === 'string'
+              ? log.changed_fields.status
+              : undefined);
+          if (!rawAfter || !log?.created_at) continue;
+          if (trackedSet.has(String(rawAfter).trim().toLowerCase())) {
+            auditCompletionMap.set(itemId, String(log.created_at));
+          }
+        }
+      } catch {
+        // Non-fatal: fall back to updated_at when audit_logs table is unavailable
+      }
+    }
+  }
+
   const presentIds = new Set(rawItems.map((r) => String(r.id)));
   const missingParentIds = Array.from(
     new Set(
@@ -240,14 +308,15 @@ export async function getCompletedReleaseScope(
   );
 
   const parentLookup = new Map<string, Record<string, any>>();
-  if (missingParentIds.length > 0) {
+  for (let i = 0; i < missingParentIds.length; i += CHUNK_SIZE) {
+    const chunk = missingParentIds.slice(i, i + CHUNK_SIZE);
     let parentQuery: any = supabaseAdmin
       .from('work_items')
       .select('id, external_ref_id, parent_id, item_type, status, title, description, updated_at, metadata')
       .eq('tenant_id', tenantId)
       .eq('project_id', projectId);
     if (typeof parentQuery.in === 'function') {
-      parentQuery = parentQuery.in('id', missingParentIds);
+      parentQuery = parentQuery.in('id', chunk);
     }
     if (typeof parentQuery.is === 'function') {
       parentQuery = parentQuery.is('deleted_at', null);
@@ -264,6 +333,7 @@ export async function getCompletedReleaseScope(
   return buildReleaseScopeFromItems({
     items: rawItems,
     parentLookup,
+    auditCompletionMap,
     project: projectSummary,
     config,
     windowStart: startIso,

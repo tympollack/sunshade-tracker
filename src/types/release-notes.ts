@@ -12,7 +12,6 @@ export type ReleaseNotesDestination =
   | {
       type: 'webhook';
       url: string;
-      secret?: string;
     };
 
 export interface ReleaseNotesConfig {
@@ -24,6 +23,8 @@ export interface ReleaseNotesConfig {
   categories: string[];
   tone: ReleaseNotesTone;
   destinations: ReleaseNotesDestination[];
+  last_dispatched_period?: string;
+  last_dispatched_at?: string;
 }
 
 export interface HarvestedWorkItem {

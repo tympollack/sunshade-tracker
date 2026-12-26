@@ -127,18 +127,42 @@ export function ReleaseNotesConfigPanel({
   };
 
   const updateGithubPath = (filePath: string) => {
-    const others = config.destinations.filter((d) => d.type !== 'github_commit');
-    const next = filePath.trim()
-      ? [...others, { type: 'github_commit' as const, file_path: filePath }]
-      : others;
+    const idx = config.destinations.findIndex((d) => d.type === 'github_commit');
+    if (!filePath.trim()) {
+      if (idx === -1) return;
+      const next = config.destinations.filter((_, i) => i !== idx);
+      updateConfig({ destinations: next });
+      return;
+    }
+    if (idx === -1) {
+      updateConfig({
+        destinations: [...config.destinations, { type: 'github_commit' as const, file_path: filePath }],
+      });
+      return;
+    }
+    const next = config.destinations.map((d, i) =>
+      i === idx && d.type === 'github_commit' ? { ...d, file_path: filePath } : d
+    );
     updateConfig({ destinations: next });
   };
 
   const updateWebhookUrl = (url: string) => {
-    const others = config.destinations.filter((d) => d.type !== 'webhook');
-    const next = url.trim()
-      ? [...others, { type: 'webhook' as const, url }]
-      : others;
+    const idx = config.destinations.findIndex((d) => d.type === 'webhook');
+    if (!url.trim()) {
+      if (idx === -1) return;
+      const next = config.destinations.filter((_, i) => i !== idx);
+      updateConfig({ destinations: next });
+      return;
+    }
+    if (idx === -1) {
+      updateConfig({
+        destinations: [...config.destinations, { type: 'webhook' as const, url }],
+      });
+      return;
+    }
+    const next = config.destinations.map((d, i) =>
+      i === idx && d.type === 'webhook' ? { ...d, url } : d
+    );
     updateConfig({ destinations: next });
   };
 

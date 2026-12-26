@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 let mockProjects: any[] = [];
 let mockWorkItems: any[] = [];
+let mockAuditLogs: any[] = [];
 
 function makeQuery(rows: any[]) {
   let filtered = [...rows];
@@ -23,6 +24,19 @@ function makeQuery(rows: any[]) {
       filtered = filtered.filter((r) => new Date(r[col]).getTime() >= new Date(val).getTime());
       return q;
     },
+    order: (col: string, opts?: { ascending?: boolean }) => {
+      const asc = opts?.ascending !== false;
+      filtered = [...filtered].sort((a, b) => {
+        const av = String(a[col] ?? '');
+        const bv = String(b[col] ?? '');
+        return asc ? av.localeCompare(bv) : bv.localeCompare(av);
+      });
+      return q;
+    },
+    range: async (from: number, to: number) => ({
+      data: filtered.slice(from, to + 1),
+      error: null,
+    }),
     maybeSingle: async () => ({ data: filtered[0] ?? null, error: null }),
     then: (resolve: any, reject: any) =>
       Promise.resolve({ data: filtered, error: null }).then(resolve, reject),
@@ -35,6 +49,7 @@ vi.mock('@/lib/db', () => ({
     from: (table: string) => {
       if (table === 'projects') return makeQuery(mockProjects);
       if (table === 'work_items') return makeQuery(mockWorkItems);
+      if (table === 'audit_logs') return makeQuery(mockAuditLogs);
       return makeQuery([]);
     },
   },
@@ -44,6 +59,7 @@ import { getCompletedReleaseScope } from '@/lib/services/releaseNotesService';
 
 describe('getCompletedReleaseScope', () => {
   beforeEach(() => {
+    mockAuditLogs = [];
     mockProjects = [
       {
         id: 'proj-1',
@@ -152,5 +168,70 @@ describe('getCompletedReleaseScope', () => {
     expect(harvest.items[0].id).toBe('story-1');
     expect(harvest.items[0].children).toHaveLength(1);
     expect(harvest.items[0].children[0].id).toBe('task-child');
+  });
+
+  it('uses audit_logs status transition timestamp so editing an old completion does not republish it', async () => {
+    mockWorkItems = [
+      {
+        id: 'old-edited',
+        tenant_id: 'tenant-1',
+        project_id: 'proj-1',
+        parent_id: null,
+        external_ref_id: 'TASK-OLD-EDIT',
+        item_type: 'deliverable',
+        status: 'published',
+        title: 'Fixed typo in title today',
+        updated_at: '2026-12-24T12:00:00Z',
+        metadata: {},
+        deleted_at: null,
+      },
+    ];
+    mockAuditLogs = [
+      {
+        id: 'log-1',
+        tenant_id: 'tenant-1',
+        item_id: 'old-edited',
+        created_at: '2026-11-01T10:00:00Z',
+        changed_fields: { status: { before: 'draft', after: 'published' } },
+      },
+    ];
+
+    const harvest = await getCompletedReleaseScope(
+      'tenant-1',
+      'proj-1',
+      '2026-12-18T00:00:00Z',
+      '2026-12-25T23:59:59Z'
+    );
+    expect(harvest.totalItems).toBe(0);
+  });
+
+  it('paginates work_items past 1,000 rows in getCompletedReleaseScope', async () => {
+    mockWorkItems = [];
+    for (let i = 0; i < 1105; i++) {
+      mockWorkItems.push({
+        id: `item-${String(i).padStart(4, '0')}`,
+        tenant_id: 'tenant-1',
+        project_id: 'proj-1',
+        parent_id: null,
+        external_ref_id: `TASK-${i}`,
+        item_type: 'deliverable',
+        status: 'published',
+        title: `Completed item ${i}`,
+        updated_at: '2026-12-24T12:00:00Z',
+        metadata: {
+          completed_at: i === 1050 ? '2026-12-24T12:00:00Z' : '2026-11-01T12:00:00Z',
+        },
+        deleted_at: null,
+      });
+    }
+
+    const harvest = await getCompletedReleaseScope(
+      'tenant-1',
+      'proj-1',
+      '2026-12-18T00:00:00Z',
+      '2026-12-25T23:59:59Z'
+    );
+    expect(harvest.totalItems).toBe(1);
+    expect(harvest.items[0].id).toBe('item-1050');
   });
 });

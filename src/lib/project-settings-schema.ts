@@ -225,6 +225,19 @@ export function lintProjectSettings(settings: unknown): {
     seenStatuses.add(s.id);
   });
 
+  // 3. Validate release_notes_config.tracked_statuses reference configured statuses
+  const rnTracked = data.release_notes_config?.tracked_statuses;
+  if (Array.isArray(rnTracked) && seenStatuses.size > 0) {
+    rnTracked.forEach((statusId, idx) => {
+      if (!seenStatuses.has(statusId)) {
+        errors.push({
+          path: `release_notes_config.tracked_statuses[${idx}]`,
+          message: `Tracked release notes status "${statusId}" does not exist in statuses`,
+        });
+      }
+    });
+  }
+
   return {
     valid: errors.length === 0,
     errors,

@@ -2,6 +2,7 @@ import React from 'react';
 import { describe, it, expect, vi } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { ReleaseNotesConfigPanel } from '@/components/schema/ReleaseNotesConfigPanel';
+import { lintProjectSettings } from '@/lib/project-settings-schema';
 import type { ProjectSettings, WorkItem } from '@/types/tracker';
 
 const baseSettings: ProjectSettings = {
@@ -68,6 +69,78 @@ describe('ReleaseNotesConfigPanel', () => {
     });
     expect(screen.getByTestId('release-notes-preview-markdown')).toHaveTextContent(
       'Added weekly digest preview drawer.'
+    );
+  });
+
+  it('preserves branch, commit_message, and extra destinations when editing GitHub path', () => {
+    const onChange = vi.fn();
+    const settingsWithDests: ProjectSettings = {
+      ...baseSettings,
+      release_notes_config: {
+        enabled: true,
+        cadence: 'weekly',
+        tracked_statuses: ['complete'],
+        categories: ['New Capabilities'],
+        tone: 'peplink_plain',
+        destinations: [
+          {
+            type: 'github_commit',
+            file_path: 'docs/old.md',
+            branch: 'release-docs',
+            commit_message: 'docs: custom msg',
+          },
+          {
+            type: 'github_commit',
+            file_path: 'docs/secondary.md',
+            branch: 'main',
+          },
+        ],
+      },
+    };
+
+    render(
+      <ReleaseNotesConfigPanel
+        settings={settingsWithDests}
+        onChange={onChange}
+        activeItems={activeItems}
+      />
+    );
+
+    const ghInput = screen.getByDisplayValue('docs/old.md');
+    fireEvent.change(ghInput, { target: { value: 'docs/new.md' } });
+
+    expect(onChange).toHaveBeenCalledWith(
+      expect.objectContaining({
+        release_notes_config: expect.objectContaining({
+          destinations: [
+            {
+              type: 'github_commit',
+              file_path: 'docs/new.md',
+              branch: 'release-docs',
+              commit_message: 'docs: custom msg',
+            },
+            {
+              type: 'github_commit',
+              file_path: 'docs/secondary.md',
+              branch: 'main',
+            },
+          ],
+        }),
+      })
+    );
+  });
+
+  it('lintProjectSettings rejects unknown release_notes_config.tracked_statuses IDs', () => {
+    const res = lintProjectSettings({
+      ...baseSettings,
+      release_notes_config: {
+        enabled: true,
+        tracked_statuses: ['complete', 'nonexistent_status'],
+      },
+    });
+    expect(res.valid).toBe(false);
+    expect(res.errors.some((e) => e.path.includes('release_notes_config.tracked_statuses'))).toBe(
+      true
     );
   });
 });
