@@ -4,7 +4,7 @@
   "crons": [
     {
       "path": "/api/cron/release-notes",
-      "schedule": "0 * * * *"
+      "schedule": "0 17 * * *"
     }
   ]
 }
