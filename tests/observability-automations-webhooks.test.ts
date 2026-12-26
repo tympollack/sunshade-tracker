@@ -660,5 +660,209 @@ describe('STORY-TRK-OBSERVABILITY-AUTOMATIONS: CI/CD & Observability Webhook Ing
       expect(insertedPayload.title).toBe('Payment Alert: Stripe Gateway Latency High');
       expect(insertedPayload.metadata.custom_alert_flag).toBe('true');
     });
+
+    it('runs configured project rules while suppressing built-in triage fallback when skipDefaultObservabilityTriage is true', async () => {
+      const ruleHitSettings: ProjectSettings = {
+        schema_version: '1.0',
+        hierarchy: [{ type: 'story', label: 'Story', level: 1, allowed_parents: [] }],
+        statuses: [{ id: 'in_progress', label: 'In Progress', color: '#38bdf8', order: 1 }],
+        custom_fields: [],
+        automations: [
+          {
+            id: 'rule-notify-attributed',
+            name: 'Stamp attributed alert metadata',
+            enabled: true,
+            trigger: { event: 'observability_alert' },
+            actions: [{ type: 'patch_metadata', metadata: { rule_ran: true } }],
+          },
+        ],
+      };
+
+      const matchedStory: WorkItem = {
+        id: 'story-attr-1',
+        tenant_id: 'tenant-123',
+        project_id: 'proj-1',
+        external_ref_id: 'STORY-ATTR-1',
+        item_type: 'story',
+        status: 'in_progress',
+        title: 'Attributed story',
+        order_index: 1000,
+        metadata: { commit_hash: 'deadbeef1234' },
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      };
+
+      const insertSpy = vi.fn();
+      const updateSpy = vi.fn(() => ({
+        eq: vi.fn().mockReturnThis(),
+        then: (resolve: any) => resolve({ data: null, error: null }),
+      }));
+      vi.mocked(supabaseAdmin.from).mockImplementation((table: string) => {
+        if (table === 'work_items') {
+          return { update: updateSpy, insert: insertSpy } as any;
+        }
+        return {} as any;
+      });
+
+      const result = await triggerAutomationEvent({
+        tenantId: 'tenant-123',
+        projectId: 'proj-1',
+        settings: ruleHitSettings,
+        event: 'observability_alert',
+        matchedItems: [matchedStory],
+        skipDefaultObservabilityTriage: true,
+        payload: { source: 'sentry', error_signature: 'ERR-1', title: 'Attributed crash' },
+      });
+
+      expect(result.executedRules).toContain('rule-notify-attributed');
+      expect(matchedStory.metadata.rule_ran).toBe(true);
+      expect(insertSpy).not.toHaveBeenCalled();
+    });
+
+    it('POST /api/v1/webhooks/observability returns minimal ack without full attributed_items and runs rules', async () => {
+      const ruleHitProject = {
+        ...mockProject,
+        settings: {
+          ...mockProject.settings,
+          hierarchy: [
+            { type: 'story', label: 'Story', level: 1, allowed_parents: [] },
+            { type: 'bug', label: 'Bug', level: 2, allowed_parents: ['story'] },
+          ],
+          statuses: [
+            { id: 'in_progress', label: 'In Progress', color: '#38bdf8', order: 1 },
+            { id: 'complete', label: 'Complete', color: '#22c55e', order: 2, is_completed: true },
+          ],
+          automations: [
+            {
+              id: 'rule-attributed-hook',
+              name: 'Tag story on alert',
+              enabled: true,
+              trigger: { event: 'observability_alert' },
+              actions: [{ type: 'patch_metadata', metadata: { webhook_rule_ran: true } }],
+            },
+          ],
+        },
+      };
+
+      const matchedStory = {
+        id: 'story-secret-1',
+        tenant_id: 'tenant-123',
+        project_id: 'proj-tracker-1',
+        external_ref_id: 'STORY-SEC-1',
+        item_type: 'story',
+        status: 'complete',
+        title: 'Internal sensitive title',
+        description: 'Confidential implementation notes',
+        order_index: 1000,
+        metadata: { commit_hash: 'cafebabe1234', internal_secret_note: 'should-not-leak' },
+        deleted_at: null,
+      };
+
+      const workItemsStore: any[] = [matchedStory];
+      const patchedMetas: any[] = [];
+
+      vi.mocked(supabaseAdmin.from).mockImplementation((table: string) => {
+        if (table === 'tenants') {
+          return {
+            select: vi.fn().mockReturnThis(),
+            eq: vi.fn().mockReturnThis(),
+            is: vi.fn().mockReturnThis(),
+            maybeSingle: vi.fn().mockResolvedValue({ data: mockTenant, error: null }),
+          } as any;
+        }
+        if (table === 'projects') {
+          const q: any = {
+            select: vi.fn().mockReturnThis(),
+            eq: vi.fn().mockReturnThis(),
+            is: vi.fn().mockReturnThis(),
+            then: (resolve: any) => resolve({ data: [ruleHitProject], error: null }),
+          };
+          return q;
+        }
+        if (table === 'work_items') {
+          let mode: 'select' | 'update' | 'insert' = 'select';
+          let payload: any = null;
+          const filters: Array<[string, any]> = [];
+          const q: any = {
+            select: vi.fn().mockReturnThis(),
+            eq: vi.fn((c: string, v: any) => {
+              filters.push([c, v]);
+              return q;
+            }),
+            is: vi.fn().mockReturnThis(),
+            order: vi.fn().mockReturnThis(),
+            range: vi.fn(async (from: number, to: number) => ({
+              data: workItemsStore.slice(from, to + 1),
+              error: null,
+            })),
+            update: vi.fn((p: any) => {
+              mode = 'update';
+              payload = p;
+              if (p?.metadata) patchedMetas.push(p.metadata);
+              return q;
+            }),
+            insert: vi.fn((p: any) => {
+              mode = 'insert';
+              payload = { id: 'reg-defect-1', ...p };
+              workItemsStore.push(payload);
+              return q;
+            }),
+            maybeSingle: vi.fn(async () => {
+              if (mode === 'update') {
+                const m = workItemsStore.find((w) => filters.every(([c, v]) => w[c] === v));
+                if (!m) return { data: null, error: null };
+                Object.assign(m, payload);
+                return { data: m, error: null };
+              }
+              const m = workItemsStore.find((w) => filters.every(([c, v]) => w[c] === v));
+              return { data: m ?? null, error: null };
+            }),
+            single: vi.fn(async () => ({ data: payload, error: null })),
+            then: (resolve: any) => resolve({ data: workItemsStore, error: null }),
+          };
+          return q;
+        }
+        return {
+          select: vi.fn().mockReturnThis(),
+          eq: vi.fn().mockReturnThis(),
+          is: vi.fn().mockReturnThis(),
+          maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }),
+        } as any;
+      });
+
+      const body = JSON.stringify({
+        source: 'sentry',
+        project_slug: 'sunshade-tracker',
+        incident_id: 'SENTRY-SEC-1',
+        title: 'Regression alert',
+        commit_sha: 'cafebabe1234',
+      });
+
+      const req = new NextRequest('https://track.sunshade.icu/api/v1/webhooks/observability', {
+        method: 'POST',
+        headers: {
+          'x-tenant-slug': 'pym-energy',
+          'x-hub-signature-256': `sha256=${signPayload(body, 'obs_secret_456')}`,
+        },
+        body,
+      });
+
+      const res = await observabilityWebhookHandler(req);
+      expect(res.status).toBe(200);
+      const json = await res.json();
+      expect(json.action).toBe('attributed_regression');
+      expect(json.attributed_items).toBeUndefined();
+      expect(json.attributed_count).toBe(1);
+      expect(json.attributed_refs).toEqual(['STORY-SEC-1']);
+      expect(json.flagged_sprint_count).toBe(0);
+      expect(json.item).toEqual({
+        id: 'reg-defect-1',
+        external_ref_id: expect.stringMatching(/^REG-cafebabe-/),
+        status: 'in_progress',
+      });
+      expect(JSON.stringify(json)).not.toContain('should-not-leak');
+      expect(JSON.stringify(json)).not.toContain('Internal sensitive title');
+      expect(patchedMetas.some((m) => m.webhook_rule_ran === true)).toBe(true);
+    });
   });
 });
