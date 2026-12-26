@@ -7,10 +7,10 @@
  *
  * For Client Components, import from '@/lib/supabase-browser' instead.
  */
-import { createClient as createSupabaseClient } from '@supabase/supabase-js';
 import {
   applySetCookiesToHeaders,
   createServerClient as createCanopyServerClient,
+  createServiceClient as createCanopyServiceClient,
 } from '@digitalcanopy/supabase/server';
 import type { NormalizedCookieToSet } from '@digitalcanopy/supabase';
 import { cookies, headers } from 'next/headers';
@@ -158,12 +158,11 @@ export async function createRouteHandlerClient() {
 // NEVER expose to browser.
 // ---------------------------------------------------------------------------
 export function createServiceClient() {
-  return createSupabaseClient(
+  return createCanopyServiceClient(
     requireEnv('NEXT_PUBLIC_SUPABASE_URL'),
     requireEnv('SUPABASE_SERVICE_ROLE_KEY'),
     {
       db: { schema: 'tracker' },
-      auth: { persistSession: false, autoRefreshToken: false },
     }
   );
 }

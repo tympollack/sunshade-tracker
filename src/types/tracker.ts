@@ -381,6 +381,18 @@ export interface EmitCrossProjectEventAction {
   [key: string]: any;
 }
 
+export interface TransitionStatusAction {
+  type: 'transition_status';
+  status: string;
+  [key: string]: any;
+}
+
+export interface AddCommentAction {
+  type: 'add_comment';
+  content: string;
+  [key: string]: any;
+}
+
 export interface GenericAutomationAction {
   type: string;
   target?: string;
@@ -399,6 +411,8 @@ export type AutomationAction =
   | CreateItemAction
   | CalculateCalendarSlotAction
   | EmitCrossProjectEventAction
+  | TransitionStatusAction
+  | AddCommentAction
   | GenericAutomationAction;
 
 export interface AutomationCondition {
