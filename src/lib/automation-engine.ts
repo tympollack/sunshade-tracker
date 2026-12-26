@@ -134,7 +134,7 @@ export function interpolate(templateString: string, contextItem: Record<string, 
 
     if (lookupPath.startsWith('metadata.')) {
       const metaKey = lookupPath.slice('metadata.'.length);
-      resolved = contextItem.metadata?.[metaKey];
+      resolved = getByDotPath(contextItem.metadata, metaKey);
     } else if (lookupPath.startsWith('settings.')) {
       const settingsKey = lookupPath.slice('settings.'.length);
       resolved = getByDotPath(contextItem.settings, settingsKey);
@@ -1108,13 +1108,87 @@ export async function executeProjectAutomations(
               }
             }
 
+            const externalRefId = (action as any).external_ref_id
+              ? interpolate((action as any).external_ref_id, contextItem).trim()
+              : eventPayload?.external_ref_id || null;
+
+            // Deduplicate recurring alerts/items by (project_id, external_ref_id, deleted_at IS NULL)
+            let existingItem: any = null;
+            if (externalRefId && supabaseAdmin && typeof supabaseAdmin.from === 'function') {
+              try {
+                let findQuery: any = supabaseAdmin
+                  .from('work_items')
+                  .select('*')
+                  .eq('project_id', projectId)
+                  .eq('external_ref_id', externalRefId);
+                if (tenantId && typeof findQuery?.eq === 'function') {
+                  findQuery = findQuery.eq('tenant_id', tenantId);
+                }
+                if (typeof findQuery?.is === 'function') {
+                  findQuery = findQuery.is('deleted_at', null);
+                }
+                if (typeof findQuery?.maybeSingle === 'function') {
+                  const { data: found, error: findErr } = await findQuery.maybeSingle();
+                  if (!findErr && found) {
+                    existingItem = found;
+                  }
+                }
+              } catch {
+                existingItem = null;
+              }
+            }
+
+            if (existingItem) {
+              const nowIso = new Date().toISOString();
+              const nextMeta = {
+                ...(existingItem.metadata || {}),
+                ...itemMetadata,
+                occurrence_count: Number(existingItem.metadata?.occurrence_count || 1) + 1,
+                last_seen_at: nowIso,
+              };
+              const nextDesc = description || existingItem.description;
+              let updateBuilder: any = supabaseAdmin
+                .from('work_items')
+                .update({
+                  description: nextDesc,
+                  metadata: nextMeta,
+                  updated_at: nowIso,
+                });
+              if (typeof updateBuilder?.eq === 'function') {
+                updateBuilder = updateBuilder.eq('id', existingItem.id);
+              }
+              if (tenantId && typeof updateBuilder?.eq === 'function') {
+                updateBuilder = updateBuilder.eq('tenant_id', tenantId);
+              }
+              if (typeof updateBuilder?.select === 'function') {
+                const { data: updatedRow, error: upErr } = await updateBuilder.select().single();
+                if (upErr) {
+                  console.error(
+                    '[tracker:automation] Failed to update existing item in rule:',
+                    rule.name || rule.id,
+                    upErr
+                  );
+                } else {
+                  result.updatedItems.push(
+                    (updatedRow || { ...existingItem, description: nextDesc, metadata: nextMeta }) as WorkItem
+                  );
+                }
+              } else {
+                await updateBuilder;
+                result.updatedItems.push({
+                  ...existingItem,
+                  description: nextDesc,
+                  metadata: nextMeta,
+                } as WorkItem);
+              }
+              continue;
+            }
+
             const newItemRecord = {
               tenant_id: tenantId,
               project_id: projectId,
               parent_id: (action as any).parent_id || eventPayload?.parent_id || null,
-              external_ref_id: (action as any).external_ref_id
-                ? interpolate((action as any).external_ref_id, contextItem)
-                : eventPayload?.external_ref_id || null,
+              external_ref_id: externalRefId,
               item_type: targetType,
               status: targetStatus,
               title,
@@ -1319,6 +1393,14 @@ export async function executeProjectAutomations(
               calculated_at: new Date().toISOString(),
             };
 
+            const rawOutputField =
+              typeof (action as any).output_field === 'string'
+                ? interpolate((action as any).output_field, contextItem).trim()
+                : '';
+            if (rawOutputField && rawOutputField !== 'scheduled_slot_date') {
+              patchedFields[rawOutputField] = scheduledSlotDate;
+            }
+
             let baseMetadata: Record<string, any> = { ...(item.metadata || {}) };
             if (
               isSyntheticPayloadItem &&
@@ -1447,7 +1529,6 @@ export async function executeProjectAutomations(
                 }
               }
             }
-
             if (
               !nextStatus ||
               (configuredStatuses.length > 0 && !configuredStatuses.some((s) => s?.id === nextStatus))

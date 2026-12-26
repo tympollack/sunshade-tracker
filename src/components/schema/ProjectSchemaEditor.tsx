@@ -647,6 +647,7 @@ export function ProjectSchemaEditor({
         settings={settings}
         onChange={onChange}
         readOnly={readOnly}
+        tenantSlug={tenantSlug}
       />
 
       {/* 6. What's New & Docs Sync Panel */}
