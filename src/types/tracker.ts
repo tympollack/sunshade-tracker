@@ -1,6 +1,7 @@
 import type { EfficiencyDashboardSchema } from '@/types/efficiency-dashboard';
+import type { ReleaseNotesConfig } from '@/types/release-notes';
 
-export type { EfficiencyDashboardSchema };
+export type { EfficiencyDashboardSchema, ReleaseNotesConfig };
 
 export type LifecycleStage = 'unstarted' | 'execution' | 'verification' | 'staging' | 'terminal';
 
@@ -501,6 +502,7 @@ export interface ProjectSettings {
   transition_guards?: TransitionGuard[];
   workflow?: Record<string, any>;
   templates?: Record<string, ProjectTemplateItem[]> | any;
+  release_notes_config?: ReleaseNotesConfig;
   [key: string]: any;
 }
 

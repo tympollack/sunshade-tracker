@@ -8,6 +8,50 @@ interface RouteContext {
   params: Promise<{ projectId: string }>;
 }
 
+const SECRET_KEY_NAMES = new Set([
+  'secret',
+  'webhook_secret',
+  'github_webhook_secret',
+  'api_key',
+  'token',
+  'authorization',
+  'password',
+]);
+
+function redactSecretsDeep(value: any): any {
+  if (Array.isArray(value)) {
+    return value.map((item) => redactSecretsDeep(item));
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, any> = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (SECRET_KEY_NAMES.has(k.toLowerCase())) continue;
+      out[k] = redactSecretsDeep(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+function sanitizeSettingsForRole(settings: any, role?: string | null): any {
+  if (!settings || typeof settings !== 'object' || role !== 'viewer') {
+    return settings;
+  }
+  const cloned = { ...settings };
+  if (cloned.release_notes_config && typeof cloned.release_notes_config === 'object') {
+    cloned.release_notes_config = {
+      ...cloned.release_notes_config,
+      destinations: Array.isArray(cloned.release_notes_config.destinations)
+        ? redactSecretsDeep(cloned.release_notes_config.destinations)
+        : cloned.release_notes_config.destinations,
+    };
+  }
+  if (Array.isArray(cloned.automations)) {
+    cloned.automations = redactSecretsDeep(cloned.automations);
+  }
+  return cloned;
+}
+
 /**
  * GET /api/v1/projects/[projectId]/settings
  *
@@ -48,7 +92,7 @@ export async function GET(req: NextRequest, context: RouteContext) {
     project_id: project.id,
     project_slug: project.slug,
     project_name: project.name,
-    settings: project.settings,
+    settings: sanitizeSettingsForRole(project.settings, authCtx.role),
   });
 }
 
