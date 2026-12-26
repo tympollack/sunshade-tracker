@@ -25,6 +25,7 @@ export interface ReleaseNotesConfig {
   destinations: ReleaseNotesDestination[];
   last_dispatched_period?: string;
   last_dispatched_at?: string;
+  last_dispatched_window_end?: string;
 }
 
 export interface HarvestedWorkItem {

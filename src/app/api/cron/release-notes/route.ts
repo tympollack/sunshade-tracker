@@ -134,14 +134,26 @@ async function handleReleaseNotesCron(req: NextRequest) {
       });
 
       const hasFailure = dispatchResults.some((d) => d.status === 'failed');
+      const hasSkipped = dispatchResults.some((d) => d.status === 'skipped');
+      const hasDelivered = dispatchResults.some((d) => d.status === 'dispatched');
+      const shouldPersistMarker = !force && !hasFailure && !hasSkipped && hasDelivered;
+
       let persistError: string | undefined;
-      if (!hasFailure && schedule.periodKey && supabaseAdmin && typeof supabaseAdmin.from === 'function') {
+      if (
+        shouldPersistMarker &&
+        schedule.periodKey &&
+        supabaseAdmin &&
+        typeof supabaseAdmin.from === 'function'
+      ) {
         const updatedSettings: ProjectSettings = {
           ...settings,
           release_notes_config: {
             ...(settings.release_notes_config || config),
             last_dispatched_period: schedule.periodKey,
             last_dispatched_at: now.toISOString(),
+            ...(config.cadence === 'weekly' && schedule.windowEnd
+              ? { last_dispatched_window_end: schedule.windowEnd }
+              : {}),
           },
         };
         const { error: updateErr } = await supabaseAdmin

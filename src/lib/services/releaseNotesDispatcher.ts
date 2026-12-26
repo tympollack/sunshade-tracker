@@ -180,7 +180,6 @@ export async function dispatchReleaseNotes(
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
-  const combinedAllowlist = [...tenantAllowlist, ...envAllowlist];
 
   for (const dest of destinations || []) {
     if (!dest || typeof dest !== 'object') continue;
@@ -220,12 +219,18 @@ export async function dispatchReleaseNotes(
         continue;
       }
 
-      // Require either a tenant-owned GitHub token or explicit repo allowlist authorization
+      // Require either a tenant-owned GitHub token or explicit workspace-scoped repo
+      // allowlist authorization (and deployment allowlist match when configured)
       // before committing with a shared deployment token.
-      if (
-        !tenantGithubToken &&
-        !isRepoAuthorizedByAllowlist(parsedRepo.owner, parsedRepo.repo, combinedAllowlist)
-      ) {
+      const authorizedByTenant = isRepoAuthorizedByAllowlist(
+        parsedRepo.owner,
+        parsedRepo.repo,
+        tenantAllowlist
+      );
+      const authorizedByEnv =
+        envAllowlist.length === 0 ||
+        isRepoAuthorizedByAllowlist(parsedRepo.owner, parsedRepo.repo, envAllowlist);
+      if (!tenantGithubToken && !(authorizedByTenant && authorizedByEnv)) {
         results.push({
           type: 'github_commit',
           target: `${parsedRepo.owner}/${parsedRepo.repo}:${targetPath}`,
@@ -321,11 +326,7 @@ export async function dispatchReleaseNotes(
         process.env.TRACKER_WEBHOOK_SECRET ||
         '';
 
-      if (
-        process.env.NODE_ENV === 'production' &&
-        process.env.ALLOW_UNSIGNED_WEBHOOKS !== 'true' &&
-        !effectiveSecret
-      ) {
+      if (process.env.NODE_ENV === 'production' && !effectiveSecret) {
         results.push({
           type: 'webhook',
           target: url,

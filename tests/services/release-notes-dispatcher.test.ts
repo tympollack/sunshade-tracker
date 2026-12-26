@@ -23,15 +23,66 @@ vi.mock('node:dns/promises', () => ({
   lookup: (hostname: string, opts?: any) => mockDnsLookup(hostname, opts),
 }));
 
+let mockCronProjects: any[] = [];
+let mockCronTenants: any[] = [];
+let mockCronSprints: any[] = [];
+let mockCronProjectUpdates: Array<{ id?: string; payload: any }> = [];
+
+function makeCronQuery(rows: any[], table: string) {
+  let filtered = [...rows];
+  let pendingUpdate: any = null;
+  const filters: Array<[string, any]> = [];
+  const q: any = {
+    select: () => q,
+    eq: (col: string, val: any) => {
+      filters.push([col, val]);
+      filtered = filtered.filter((r) => r[col] === val);
+      return q;
+    },
+    in: (col: string, vals: any[]) => {
+      filtered = filtered.filter((r) => vals.includes(r[col]));
+      return q;
+    },
+    is: (col: string, val: any) => {
+      filtered = filtered.filter((r) => (val === null ? r[col] === null || r[col] === undefined : r[col] === val));
+      return q;
+    },
+    gte: (col: string, val: any) => {
+      filtered = filtered.filter((r) => new Date(r[col]).getTime() >= new Date(val).getTime());
+      return q;
+    },
+    order: () => q,
+    range: async (from: number, to: number) => ({
+      data: filtered.slice(from, to + 1),
+      error: null,
+    }),
+    update: (payload: any) => {
+      pendingUpdate = payload;
+      return q;
+    },
+    maybeSingle: async () => ({ data: filtered[0] ?? null, error: null }),
+    then: (resolve: any, reject: any) => {
+      if (pendingUpdate && table === 'projects') {
+        const idFilter = filters.find(([c]) => c === 'id')?.[1];
+        mockCronProjectUpdates.push({ id: idFilter, payload: pendingUpdate });
+        const row = mockCronProjects.find((r) => filters.every(([c, v]) => r[c] === v));
+        if (row) Object.assign(row, pendingUpdate);
+        return Promise.resolve({ data: null, error: null }).then(resolve, reject);
+      }
+      return Promise.resolve({ data: filtered, error: null }).then(resolve, reject);
+    },
+  };
+  return q;
+}
+
 vi.mock('@/lib/db', () => ({
   supabaseAdmin: {
-    from: () => ({
-      select: () => ({
-        is: () => ({
-          order: () => Promise.resolve({ data: [], error: null }),
-        }),
-      }),
-    }),
+    from: (table: string) => {
+      if (table === 'projects') return makeCronQuery(mockCronProjects, table);
+      if (table === 'tenants') return makeCronQuery(mockCronTenants, table);
+      if (table === 'sprints') return makeCronQuery(mockCronSprints, table);
+      return makeCronQuery([], table);
+    },
   },
 }));
 
@@ -76,6 +127,10 @@ describe('releaseNotesDispatcher & cron route', () => {
 
   beforeEach(() => {
     vi.restoreAllMocks();
+    mockCronProjects = [];
+    mockCronTenants = [];
+    mockCronSprints = [];
+    mockCronProjectUpdates = [];
     process.env.GITHUB_TOKEN = 'ghp_test_token';
     process.env.CRON_SECRET = 'cron-secret-123';
   });
@@ -190,13 +245,13 @@ describe('releaseNotesDispatcher & cron route', () => {
     expect(await assertSafeWebhookUrl('https://example.com/hook')).toBe(true);
   });
 
-  it('refuses unsigned release webhooks in production', async () => {
+  it('refuses unsigned release webhooks in production even when ALLOW_UNSIGNED_WEBHOOKS is true', async () => {
     const origNodeEnv = process.env.NODE_ENV;
     const origAllow = process.env.ALLOW_UNSIGNED_WEBHOOKS;
     const origSecret = process.env.TRACKER_WEBHOOK_SECRET;
     try {
       (process.env as any).NODE_ENV = 'production';
-      delete process.env.ALLOW_UNSIGNED_WEBHOOKS;
+      process.env.ALLOW_UNSIGNED_WEBHOOKS = 'true';
       delete process.env.TRACKER_WEBHOOK_SECRET;
 
       const res = await dispatchReleaseNotes({
@@ -216,6 +271,62 @@ describe('releaseNotesDispatcher & cron route', () => {
       else process.env.ALLOW_UNSIGNED_WEBHOOKS = origAllow;
       if (origSecret === undefined) delete process.env.TRACKER_WEBHOOK_SECRET;
       else process.env.TRACKER_WEBHOOK_SECRET = origSecret;
+    }
+  });
+
+  it('requires tenant allowlist scope even when deployment RELEASE_NOTES_ALLOWED_REPOS is set', async () => {
+    const origEnvRepos = process.env.RELEASE_NOTES_ALLOWED_REPOS;
+    try {
+      process.env.RELEASE_NOTES_ALLOWED_REPOS = 'other-org/shared-docs';
+      const denied = await dispatchReleaseNotes({
+        tenantId: 't-1',
+        projectId: 'p-1',
+        projectSettings: {
+          schema_version: '1.0',
+          hierarchy: [],
+          statuses: [],
+          custom_fields: [],
+          github_repo: 'other-org/shared-docs',
+        },
+        tenantMetadata: {},
+        harvest: sampleHarvest,
+        digest: sampleDigest,
+        destinations: [{ type: 'github_commit', file_path: 'docs/notes.md' }],
+      });
+
+      expect(denied[0].status).toBe('failed');
+      expect(denied[0].error).toContain('not authorized');
+
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce(new Response('{}', { status: 404 }))
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ commit: { sha: 'abc123' } }), { status: 201 })
+        );
+
+      const allowed = await dispatchReleaseNotes({
+        tenantId: 't-1',
+        projectId: 'p-1',
+        projectSettings: {
+          schema_version: '1.0',
+          hierarchy: [],
+          statuses: [],
+          custom_fields: [],
+          github_repo: 'other-org/shared-docs',
+        },
+        tenantMetadata: {
+          allowed_github_repos: ['other-org/*'],
+        },
+        harvest: sampleHarvest,
+        digest: sampleDigest,
+        destinations: [{ type: 'github_commit', file_path: 'docs/notes.md' }],
+      });
+
+      expect(allowed[0].status).toBe('dispatched');
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      if (origEnvRepos === undefined) delete process.env.RELEASE_NOTES_ALLOWED_REPOS;
+      else process.env.RELEASE_NOTES_ALLOWED_REPOS = origEnvRepos;
     }
   });
 
@@ -290,5 +401,144 @@ describe('releaseNotesDispatcher & cron route', () => {
         [closedSprint]
       ).due
     ).toBe(false);
+
+    // Evening weekly digest (Friday 18:00 UTC) must catch up on Saturday 17:00 UTC cron tick
+    const eveningConfig = { ...weeklyConfig, utc_time: '18:00' };
+    const fridayAt17 = new Date('2026-12-25T17:00:00Z');
+    const saturdayAt17 = new Date('2026-12-26T17:00:00Z');
+    expect(evaluateReleaseScheduleDue(eveningConfig, fridayAt17).due).toBe(false);
+    expect(evaluateReleaseScheduleDue(eveningConfig, fridayAt17).reason).toBe('before_scheduled_time');
+    const catchUp = evaluateReleaseScheduleDue(eveningConfig, saturdayAt17);
+    expect(catchUp.due).toBe(true);
+    expect(catchUp.periodKey).toBe('weekly:2026-12-25');
+    expect(catchUp.windowEnd).toBe('2026-12-25T18:00:00.000Z');
+    expect(catchUp.windowStart).toBe('2026-12-18T18:00:00.000Z');
+    expect(
+      evaluateReleaseScheduleDue(
+        { ...eveningConfig, last_dispatched_period: 'weekly:2026-12-25' },
+        saturdayAt17
+      ).due
+    ).toBe(false);
+
+    // Early manual force run on Friday 12:00 UTC must not suppress Friday 17:00 UTC scheduled run
+    const fridayAt12 = new Date('2026-12-25T12:00:00Z');
+    const earlyForced = evaluateReleaseScheduleDue(weeklyConfig, fridayAt12, [], true);
+    expect(earlyForced.due).toBe(true);
+    expect(earlyForced.periodKey).toBe('weekly_forced:2026-12-25');
+    expect(earlyForced.windowEnd).toBe('2026-12-25T12:00:00.000Z');
+    const scheduledAfterForce = evaluateReleaseScheduleDue(
+      { ...weeklyConfig, last_dispatched_period: earlyForced.periodKey },
+      new Date('2026-12-25T17:00:00Z')
+    );
+    expect(scheduledAfterForce.due).toBe(true);
+    expect(scheduledAfterForce.periodKey).toBe('weekly:2026-12-25');
+
+    // Midweek forced run on Wednesday must harvest rolling 7 days ending at now (not previous Friday)
+    const wednesdayAt15 = new Date('2026-12-30T15:00:00Z');
+    const midweekForced = evaluateReleaseScheduleDue(weeklyConfig, wednesdayAt15, [], true);
+    expect(midweekForced.due).toBe(true);
+    expect(midweekForced.windowEnd).toBe('2026-12-30T15:00:00.000Z');
+    expect(midweekForced.windowStart).toBe('2026-12-23T15:00:00.000Z');
+
+    // Moving weekly utc_time later uses persisted last_dispatched_window_end to avoid gaps
+    const shiftedConfig = {
+      ...weeklyConfig,
+      utc_time: '15:00',
+      last_dispatched_period: 'weekly:2026-12-25',
+      last_dispatched_window_end: '2026-12-25T12:00:00.000Z',
+    };
+    const nextFridayAt15 = new Date('2027-01-01T15:00:00Z');
+    const shiftedEval = evaluateReleaseScheduleDue(shiftedConfig, nextFridayAt15);
+    expect(shiftedEval.due).toBe(true);
+    expect(shiftedEval.periodKey).toBe('weekly:2027-01-01');
+    expect(shiftedEval.windowStart).toBe('2026-12-25T12:00:00.000Z');
+    expect(shiftedEval.windowEnd).toBe('2027-01-01T15:00:00.000Z');
+  });
+
+  it('does not persist sprint_close dispatch marker when no destinations are configured, then persists once delivered', async () => {
+    const origWebhookSecret = process.env.TRACKER_WEBHOOK_SECRET;
+    process.env.TRACKER_WEBHOOK_SECRET = 'wh-cron-secret';
+    try {
+      mockCronTenants = [
+        { id: 't-cron', slug: 'acme', metadata: {}, deleted_at: null },
+      ];
+      mockCronSprints = [
+        {
+          id: 'sprint-7',
+          tenant_id: 't-cron',
+          project_id: 'p-cron',
+          status: 'completed',
+          started_at: '2026-12-01T00:00:00Z',
+          completed_at: '2026-12-20T12:00:00Z',
+          deleted_at: null,
+        },
+      ];
+      mockCronProjects = [
+        {
+          id: 'p-cron',
+          tenant_id: 't-cron',
+          name: 'Acme',
+          slug: 'acme-app',
+          deleted_at: null,
+          settings: {
+            schema_version: '1.0',
+            hierarchy: [],
+            statuses: [{ id: 'done', label: 'Done', color: '#22c55e', order: 1, is_completed: true }],
+            custom_fields: [],
+            release_notes_config: {
+              enabled: true,
+              cadence: 'sprint_close',
+              tracked_statuses: ['done'],
+              categories: ['New Capabilities'],
+              tone: 'peplink_plain',
+              destinations: [],
+            },
+          },
+        },
+      ];
+
+      // First run: no destinations configured -> must NOT persist last_dispatched_period
+      const firstRes = await cronPost(
+        new NextRequest('http://localhost:3000/api/cron/release-notes', {
+          method: 'POST',
+          headers: { authorization: 'Bearer cron-secret-123' },
+        })
+      );
+      expect(firstRes.status).toBe(200);
+      expect(mockCronProjectUpdates).toHaveLength(0);
+      expect(mockCronProjects[0].settings.release_notes_config.last_dispatched_period).toBeUndefined();
+
+      // Admin adds webhook destination -> second run MUST still be eligible, deliver, and persist marker
+      mockCronProjects[0].settings.release_notes_config.destinations = [
+        { type: 'webhook', url: 'https://example.com/release-notes' },
+      ];
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response('ok', { status: 200 }));
+
+      const secondRes = await cronPost(
+        new NextRequest('http://localhost:3000/api/cron/release-notes', {
+          method: 'POST',
+          headers: { authorization: 'Bearer cron-secret-123' },
+        })
+      );
+      expect(secondRes.status).toBe(200);
+      const secondJson = await secondRes.json();
+      expect(secondJson.projects_processed).toBe(1);
+      expect(mockCronProjects[0].settings.release_notes_config.last_dispatched_period).toBe(
+        'sprint:sprint-7'
+      );
+
+      // Third run: already dispatched -> must skip
+      const thirdRes = await cronPost(
+        new NextRequest('http://localhost:3000/api/cron/release-notes', {
+          method: 'POST',
+          headers: { authorization: 'Bearer cron-secret-123' },
+        })
+      );
+      const thirdJson = await thirdRes.json();
+      expect(thirdJson.projects_processed).toBe(0);
+    } finally {
+      if (origWebhookSecret === undefined) delete process.env.TRACKER_WEBHOOK_SECRET;
+      else process.env.TRACKER_WEBHOOK_SECRET = origWebhookSecret;
+    }
   });
 });

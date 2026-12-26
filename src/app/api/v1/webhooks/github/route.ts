@@ -147,12 +147,14 @@ export async function POST(req: NextRequest) {
   const workspaceSecret = tenantSecret || (isPlatformWorkspace ? globalSecret : '');
 
   let hasAnyConfiguredSecret = Boolean(workspaceSecret);
+  const projectsWithOwnSecretIds = new Set<string>();
   const projectSecretAuthorizedProjects: any[] = [];
 
   for (const proj of candidateProjects) {
     const projSecret = getTenantProjectSecret(proj);
     if (!projSecret) continue;
     hasAnyConfiguredSecret = true;
+    projectsWithOwnSecretIds.add(proj.id);
     if (signature && verifyHmacSignature(rawBody, signature, projSecret)) {
       projectSecretAuthorizedProjects.push(proj);
     }
@@ -179,8 +181,14 @@ export async function POST(req: NextRequest) {
     signature &&
     verifyHmacSignature(rawBody, signature, workspaceSecret)
   ) {
-    isValidSig = true;
-    authorizedProjects = candidateProjects;
+    // Never let a workspace/platform fallback secret authorize projects with their own secret
+    const fallbackAuthorized = candidateProjects.filter(
+      (proj) => !projectsWithOwnSecretIds.has(proj.id)
+    );
+    if (fallbackAuthorized.length > 0) {
+      isValidSig = true;
+      authorizedProjects = fallbackAuthorized;
+    }
   }
 
   if (!isValidSig) {

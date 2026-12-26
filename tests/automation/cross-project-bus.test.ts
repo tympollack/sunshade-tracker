@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 let mockProjects: any[] = [];
 let mockWorkItems: any[] = [];
 let mockInsertedItems: any[] = [];
+let mockInsertedComments: any[] = [];
 let mockUpdatedItems: Array<{ id?: string; payload: any }> = [];
 
 vi.mock('@/lib/db', () => ({
@@ -26,6 +27,10 @@ vi.mock('@/lib/db', () => ({
           return builder;
         },
         insert: (record: any) => {
+          if (table === 'work_item_comments') {
+            mockInsertedComments.push(record);
+            return Promise.resolve({ data: record, error: null });
+          }
           const inserted = { id: `created-${mockInsertedItems.length + 1}`, ...record };
           mockInsertedItems.push(inserted);
           return {
@@ -65,6 +70,7 @@ import { executeProjectAutomations } from '@/lib/automation-engine';
 describe('crossProjectBus & emit_cross_project_event', () => {
   beforeEach(() => {
     mockInsertedItems = [];
+    mockInsertedComments = [];
     mockUpdatedItems = [];
     mockWorkItems = [];
     mockProjects = [
@@ -303,5 +309,57 @@ describe('crossProjectBus & emit_cross_project_event', () => {
       owner: 'alice',
       synced: true,
     });
+  });
+
+  it('prevents routed add_comment from posting to an item outside workspace/project scope', async () => {
+    mockProjects.push({
+      id: 'proj-comment-target',
+      tenant_id: 'tenant-1',
+      slug: 'target-comment',
+      name: 'Target Comment',
+      deleted_at: null,
+      settings: {
+        schema_version: '1.0',
+        hierarchy: [{ type: 'task', label: 'Task', level: 1, allowed_parents: [] }],
+        statuses: [{ id: 'not_started', label: 'Not Started', color: '#94a3b8', order: 1 }],
+        custom_fields: [],
+        automations: [
+          {
+            id: 'rule-comment-dest',
+            name: 'Comment on routed item',
+            enabled: true,
+            trigger: { event: 'dependency_migrated' },
+            actions: [
+              {
+                type: 'add_comment',
+                content: 'Cross-project update',
+              },
+            ],
+          },
+        ],
+      },
+    });
+    mockWorkItems.push({
+      id: 'foreign-item-999',
+      tenant_id: 'tenant-2',
+      project_id: 'proj-foreign',
+      external_ref_id: 'EXT-999',
+      item_type: 'task',
+      status: 'not_started',
+      title: 'Foreign workspace item',
+      metadata: {},
+      deleted_at: null,
+    });
+
+    const busRes = await emitCrossProjectEvent({
+      tenantId: 'tenant-1',
+      sourceProjectId: 'proj-db',
+      targetProjectSlug: 'target-comment',
+      event: 'dependency_migrated',
+      payload: { id: 'foreign-item-999' },
+    });
+
+    expect(busRes.dispatched).toBe(true);
+    expect(mockInsertedComments).toHaveLength(0);
   });
 });

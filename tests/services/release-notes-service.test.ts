@@ -55,7 +55,11 @@ vi.mock('@/lib/db', () => ({
   },
 }));
 
-import { getCompletedReleaseScope } from '@/lib/services/releaseNotesService';
+import {
+  getCompletedReleaseScope,
+  resolveReleaseNotesConfig,
+} from '@/lib/services/releaseNotesService';
+import { evaluateReleaseScheduleDue } from '@/lib/services/releaseNotesSchedule';
 
 describe('getCompletedReleaseScope', () => {
   beforeEach(() => {
@@ -233,5 +237,36 @@ describe('getCompletedReleaseScope', () => {
     );
     expect(harvest.totalItems).toBe(1);
     expect(harvest.items[0].id).toBe('item-1050');
+  });
+
+  it('preserves last_dispatched_period and last_dispatched_at so sprint_close digests do not resend daily', () => {
+    const settings = {
+      ...mockProjects[0].settings,
+      release_notes_config: {
+        ...mockProjects[0].settings.release_notes_config,
+        cadence: 'sprint_close' as const,
+        last_dispatched_period: 'sprint:sprint-1',
+        last_dispatched_at: '2026-12-21T17:00:00Z',
+        last_dispatched_window_end: '2026-12-21T12:00:00.000Z',
+      },
+    };
+    const resolved = resolveReleaseNotesConfig(settings);
+    expect(resolved.last_dispatched_period).toBe('sprint:sprint-1');
+    expect(resolved.last_dispatched_at).toBe('2026-12-21T17:00:00Z');
+    expect(resolved.last_dispatched_window_end).toBe('2026-12-21T12:00:00.000Z');
+
+    const evalNextDay = evaluateReleaseScheduleDue(
+      resolved,
+      new Date('2026-12-22T17:00:00Z'),
+      [
+        {
+          id: 'sprint-1',
+          status: 'completed',
+          completed_at: '2026-12-21T12:00:00Z',
+        },
+      ]
+    );
+    expect(evalNextDay.due).toBe(false);
+    expect(evalNextDay.reason).toBe('already_dispatched');
   });
 });

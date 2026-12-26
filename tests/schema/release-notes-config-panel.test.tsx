@@ -130,6 +130,47 @@ describe('ReleaseNotesConfigPanel', () => {
     );
   });
 
+  it('preserves last_dispatched_period and last_dispatched_at when editing config', () => {
+    const onChange = vi.fn();
+    const settingsWithDispatch: ProjectSettings = {
+      ...baseSettings,
+      release_notes_config: {
+        enabled: true,
+        cadence: 'sprint_close',
+        tracked_statuses: ['complete'],
+        categories: ['New Capabilities'],
+        tone: 'peplink_plain',
+        destinations: [],
+        last_dispatched_period: 'sprint:sprint-99',
+        last_dispatched_at: '2026-12-25T17:00:00Z',
+        last_dispatched_window_end: '2026-12-25T12:00:00.000Z',
+      },
+    };
+
+    render(
+      <ReleaseNotesConfigPanel
+        settings={settingsWithDispatch}
+        onChange={onChange}
+        activeItems={activeItems}
+      />
+    );
+
+    fireEvent.change(screen.getByTestId('release-notes-tone-select'), {
+      target: { value: 'executive_value' },
+    });
+
+    expect(onChange).toHaveBeenCalledWith(
+      expect.objectContaining({
+        release_notes_config: expect.objectContaining({
+          tone: 'executive_value',
+          last_dispatched_period: 'sprint:sprint-99',
+          last_dispatched_at: '2026-12-25T17:00:00Z',
+          last_dispatched_window_end: '2026-12-25T12:00:00.000Z',
+        }),
+      })
+    );
+  });
+
   it('lintProjectSettings rejects unknown release_notes_config.tracked_statuses IDs', () => {
     const res = lintProjectSettings({
       ...baseSettings,

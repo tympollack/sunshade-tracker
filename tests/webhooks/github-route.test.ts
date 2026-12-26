@@ -420,6 +420,103 @@ describe('POST /api/v1/webhooks/github', () => {
     );
   });
 
+  it('prevents platform secret from authorizing projects with their own tenant-configured secret', async () => {
+    process.env.GITHUB_WEBHOOK_SECRET = 'platform-fallback-secret';
+    mockTenants = [
+      {
+        id: 'tenant-plat',
+        slug: 'sunshade',
+        name: 'SunShade',
+        tier: 'demo',
+        metadata: {
+          project_webhook_secrets: {
+            'proj-protected': 'protected-secret',
+          },
+        },
+        deleted_at: null,
+      },
+    ];
+    mockProjects = [
+      {
+        id: 'proj-protected',
+        tenant_id: 'tenant-plat',
+        slug: 'proj-protected',
+        name: 'Protected Project',
+        settings: { github_repo: 'org/monorepo' },
+        deleted_at: null,
+      },
+      {
+        id: 'proj-open',
+        tenant_id: 'tenant-plat',
+        slug: 'proj-open',
+        name: 'Open Project',
+        settings: { github_repo: 'org/monorepo' },
+        deleted_at: null,
+      },
+    ];
+    mockWorkItems = [
+      {
+        id: 'item-prot',
+        tenant_id: 'tenant-plat',
+        project_id: 'proj-protected',
+        external_ref_id: 'TASK-SHARED-9',
+        status: 'in_progress',
+        title: 'Protected Item',
+        metadata: {},
+        deleted_at: null,
+      },
+      {
+        id: 'item-open',
+        tenant_id: 'tenant-plat',
+        project_id: 'proj-open',
+        external_ref_id: 'TASK-SHARED-9',
+        status: 'in_progress',
+        title: 'Open Item',
+        metadata: {},
+        deleted_at: null,
+      },
+    ];
+
+    const payload = {
+      action: 'opened',
+      repository: { full_name: 'org/monorepo' },
+      pull_request: {
+        number: 55,
+        title: 'Platform secret test',
+        html_url: 'https://github.com/org/monorepo/pull/55',
+        state: 'open',
+        merged: false,
+        head: { ref: 'feat/TASK-SHARED-9', sha: '123456' },
+      },
+    };
+    const raw = JSON.stringify(payload);
+    const res = await POST(
+      makeReq(payload, {
+        'x-github-event': 'pull_request',
+        'x-tenant-slug': 'sunshade',
+        'x-hub-signature-256': sign(raw, 'platform-fallback-secret'),
+      })
+    );
+    expect(res.status).toBe(200);
+    expect(mockTriggerAutomationEvent).toHaveBeenCalledTimes(1);
+    expect(mockTriggerAutomationEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ projectId: 'proj-open' })
+    );
+
+    // Targeting only the protected project with the platform secret must return 401
+    mockTriggerAutomationEvent.mockClear();
+    const resProtected = await POST(
+      makeReq(payload, {
+        'x-github-event': 'pull_request',
+        'x-tenant-slug': 'sunshade',
+        'x-project-slug': 'proj-protected',
+        'x-hub-signature-256': sign(raw, 'platform-fallback-secret'),
+      })
+    );
+    expect(resProtected.status).toBe(401);
+    expect(mockTriggerAutomationEvent).not.toHaveBeenCalled();
+  });
+
   it('paginates work_items past the 1,000-row PostgREST cap to match late items', async () => {
     mockWorkItems = [];
     for (let i = 0; i < 1205; i++) {
