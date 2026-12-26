@@ -279,7 +279,7 @@ const VALID_REFRESH_INTERVALS = new Set<number>([0, 30000, 60000, 120000]);
 
 export const EfficiencyWidgetOverrideZod = z.object({
   id: z.string().trim().min(1, 'Widget id is required'),
-  visible: z.boolean({ required_error: 'Widget visible flag must be a boolean' }),
+  visible: z.boolean({ error: 'Widget visible flag must be a boolean' }),
   order: z.number().int('Order must be an integer').min(0, 'Order must be >= 0').optional(),
   label: z.string().trim().min(1, 'Label cannot be empty').max(80).optional(),
 });
@@ -369,7 +369,7 @@ export function validateEfficiencyDashboardSchema(input: unknown): {
   if (!parsed.success) {
     return {
       valid: false,
-      errors: parsed.error.errors.map((err) => ({
+      errors: parsed.error.issues.map((err) => ({
         path: formatZodPath(err.path),
         message: err.message,
       })),
