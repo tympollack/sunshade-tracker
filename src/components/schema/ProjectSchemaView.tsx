@@ -13,18 +13,22 @@ import {
   ChevronsLeftRight,
   X,
   Copy,
+  Store,
+  FlaskConical,
 } from 'lucide-react';
 import { ProjectSettings, WorkItem } from '@/types/tracker';
 import { lintProjectSettings, SchemaLintError } from '@/lib/project-settings-schema';
 import { ProjectSchemaEditor } from './ProjectSchemaEditor';
 import { JsonTreeNode } from './JsonTreeNode';
+import { AutomationsGalleryView } from './AutomationsGalleryView';
+import { AutomationSimulatorDrawer } from './AutomationSimulatorDrawer';
 import {
   SchemaKeyCascadeModal,
   OrphanStatusEntry,
   OrphanHierarchyEntry,
 } from './SchemaKeyCascadeModal';
 
-export type SchemaViewMode = 'visual' | 'tree' | 'raw';
+export type SchemaViewMode = 'visual' | 'tree' | 'raw' | 'gallery';
 
 export interface ProjectSchemaViewProps {
   settings: ProjectSettings;
@@ -65,6 +69,7 @@ export function ProjectSchemaView({
   // Cascade remap migration state
   const [isCascadeModalOpen, setIsCascadeModalOpen] = useState(false);
   const [isCascadeMigrating, setIsCascadeMigrating] = useState(false);
+  const [isSimulatorOpen, setIsSimulatorOpen] = useState(false);
   const [pendingPayloadToSave, setPendingPayloadToSave] = useState<ProjectSettings | null>(null);
   const [pendingOrphanStatuses, setPendingOrphanStatuses] = useState<OrphanStatusEntry[]>([]);
   const [pendingOrphanHierarchies, setPendingOrphanHierarchies] = useState<OrphanHierarchyEntry[]>([]);
@@ -448,8 +453,24 @@ export function ProjectSchemaView({
         }
       }
 
-      // 3. Persist new schema
-      await executeSave(pendingPayloadToSave);
+      // 3. Apply statusRemaps to release_notes_config.tracked_statuses (deduped) and persist new schema
+      const payloadWithRemaps: ProjectSettings = { ...pendingPayloadToSave };
+      const rnTracked = payloadWithRemaps.release_notes_config?.tracked_statuses;
+      if (
+        Object.keys(statusRemaps).length > 0 &&
+        Array.isArray(rnTracked) &&
+        rnTracked.length > 0
+      ) {
+        const remappedTracked = Array.from(
+          new Set(rnTracked.map((statusId) => statusRemaps[statusId] ?? statusId))
+        );
+        payloadWithRemaps.release_notes_config = {
+          ...payloadWithRemaps.release_notes_config!,
+          tracked_statuses: remappedTracked,
+        };
+      }
+
+      await executeSave(payloadWithRemaps);
       setIsCascadeModalOpen(false);
       setPendingPayloadToSave(null);
     } catch (err: any) {
@@ -460,6 +481,9 @@ export function ProjectSchemaView({
   };
 
   const isRawInvalid = mode === 'raw' && (rawError !== null || syntaxError !== null);
+  const isDraftObjectValid =
+    draftData !== null && typeof draftData === 'object' && !Array.isArray(draftData);
+  const isSimulatorDisabled = isRawInvalid || !isDraftObjectValid;
   const isSaveDisabled = isSaving || isRawInvalid || lintErrors.length > 0;
 
   return (
@@ -519,6 +543,22 @@ export function ProjectSchemaView({
             </button>
           </div>
 
+          {/* Automations Gallery toggle button */}
+          <button
+            type="button"
+            onClick={() => handleSwitchMode(mode === 'gallery' ? 'visual' : 'gallery')}
+            data-testid="open-automations-gallery-button"
+            className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center space-x-1 transition-colors ${
+              mode === 'gallery'
+                ? 'bg-emerald-500 text-slate-950 border-emerald-400 font-semibold'
+                : 'bg-slate-900 hover:bg-slate-800 border-slate-800 text-emerald-300'
+            }`}
+            title="Browse and install reusable automation recipes"
+          >
+            <Store className="w-3.5 h-3.5" />
+            <span>Gallery</span>
+          </button>
+
           {/* Mode-specific actions */}
           {mode === 'tree' && (
             <button
@@ -557,6 +597,27 @@ export function ProjectSchemaView({
               </select>
             </div>
           )}
+
+          {/* Test & Simulate Dry-Run Sandbox button */}
+          <button
+            type="button"
+            disabled={isSimulatorDisabled}
+            onClick={() => {
+              if (!isSimulatorDisabled) {
+                setIsSimulatorOpen(true);
+              }
+            }}
+            data-testid="open-automation-simulator-button"
+            className="px-2.5 py-1.5 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 text-emerald-300 text-xs font-medium flex items-center space-x-1 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+            title={
+              isSimulatorDisabled
+                ? 'Fix JSON syntax or ensure the schema draft is a valid object before simulating'
+                : 'Test and simulate automation rules and transition guards without saving'
+            }
+          >
+            <FlaskConical className="w-3.5 h-3.5" />
+            <span>Test &amp; Simulate</span>
+          </button>
 
           {/* Format button pinned across modes */}
           <button
@@ -690,6 +751,26 @@ export function ProjectSchemaView({
             activeItems={activeItems}
             readOnly={readOnly}
             hideValidationBanner={true}
+            projectId={projectId}
+            tenantSlug={tenantSlug}
+          />
+        )}
+
+        {mode === 'gallery' && (
+          <AutomationsGalleryView
+            settings={draftData}
+            projectId={projectId}
+            tenantSlug={tenantSlug}
+            readOnly={readOnly}
+            onSettingsUpdated={(nextSettings, persisted) => {
+              handleFormChange(nextSettings);
+              if (persisted) {
+                const formatted = JSON.stringify(nextSettings, null, 2);
+                savedBaselineJsonRef.current = formatted;
+                setRawText(formatted);
+              }
+            }}
+            onConfigureExisting={() => handleSwitchMode('visual')}
           />
         )}
 
@@ -746,6 +827,12 @@ export function ProjectSchemaView({
           isMigrating={isCascadeMigrating}
         />
       )}
+
+      <AutomationSimulatorDrawer
+        isOpen={isSimulatorOpen}
+        onClose={() => setIsSimulatorOpen(false)}
+        schemaDraft={draftData}
+      />
     </div>
   );
 }

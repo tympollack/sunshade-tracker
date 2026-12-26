@@ -12,6 +12,7 @@ export interface RecordAuditLogParams {
 }
 
 const AUDITED_FIELDS: (keyof WorkItem)[] = [
+  'project_id',
   'title',
   'description',
   'status',

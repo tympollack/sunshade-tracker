@@ -1,7 +1,7 @@
 import React from 'react';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, within } from '@testing-library/react';
 import { describe, it, expect, vi } from 'vitest';
-import { WorkspaceShell } from '@/components/layout/WorkspaceShell';
+import { WorkspaceShell, useWorkspaceShellRhn } from '@/components/layout/WorkspaceShell';
 
 describe('TASK-TRK-VIEWPORT-LOCK-SCAFFOLD: WorkspaceShell', () => {
   it('renders root container locking viewport to 100dvh with zero outer overflow', () => {
@@ -266,5 +266,181 @@ describe('TASK-TRK-VIEWPORT-LOCK-SCAFFOLD: WorkspaceShell', () => {
     expect(backdrop).toBeInTheDocument();
     fireEvent.click(backdrop);
     expect(screen.queryByTestId('workspace-lhn-mobile-overlay')).not.toBeInTheDocument();
+  });
+
+  describe('FEAT-TRK-RHN-DRAG-RESIZE-AND-EXPAND: RHN Drag-Resize & One-Click Expand Mode', () => {
+    it('renders RHN left-edge splitter handle and resizes inspector pane with persistence and clamping', () => {
+      localStorage.clear();
+      Object.defineProperty(window, 'innerWidth', { writable: true, configurable: true, value: 1440 });
+
+      render(
+        <WorkspaceShell
+          leftPane={<div>Tree Items</div>}
+          centerPane={<div>Central Board</div>}
+          rightPane={<div>Inspector</div>}
+          isRightOpen={true}
+        />
+      );
+
+      const dockedRhn = screen.getByTestId('workspace-rhn-docked');
+      const splitter = screen.getByTestId('workspace-rhn-splitter');
+      expect(splitter).toBeInTheDocument();
+      expect(splitter).toHaveAttribute('role', 'separator');
+      expect(splitter).toHaveAttribute('aria-orientation', 'vertical');
+      expect(splitter.className).toContain('touch-none');
+      expect(dockedRhn.style.width).toBe('384px');
+      expect(dockedRhn).toHaveAttribute('data-expanded', 'false');
+
+      // 1. Drag left by 140px (384 -> 524px)
+      fireEvent.mouseDown(splitter, { clientX: 1056 });
+      expect(document.body.classList.contains('select-none')).toBe(true);
+
+      fireEvent.mouseMove(window, { clientX: 916 });
+      expect(dockedRhn.style.width).toBe('524px');
+
+      fireEvent.mouseUp(window, { clientX: 916 });
+      expect(document.body.classList.contains('select-none')).toBe(false);
+      expect(dockedRhn.style.width).toBe('524px');
+      expect(localStorage.getItem('sunshade_rhn_width')).toBe('524');
+
+      // 2. Drag past expanded threshold (>= 680px) triggers expanded attribute
+      fireEvent.mouseDown(splitter, { clientX: 916 });
+      fireEvent.mouseMove(window, { clientX: 716 });
+      fireEvent.mouseUp(window, { clientX: 716 });
+      expect(dockedRhn.style.width).toBe('724px');
+      expect(dockedRhn).toHaveAttribute('data-expanded', 'true');
+      expect(localStorage.getItem('sunshade_rhn_width')).toBe('724');
+
+      // 3. Drag right past minimum clamps to 320px
+      fireEvent.mouseDown(splitter, { clientX: 716 });
+      fireEvent.mouseMove(window, { clientX: 1300 });
+      fireEvent.mouseUp(window, { clientX: 1300 });
+      expect(dockedRhn.style.width).toBe('320px');
+      expect(dockedRhn).toHaveAttribute('data-expanded', 'false');
+      expect(localStorage.getItem('sunshade_rhn_width')).toBe('320');
+    });
+
+    it('restores RHN width from localStorage and supports keyboard resize and double-click reset', () => {
+      localStorage.clear();
+      localStorage.setItem('sunshade_rhn_width', '480');
+      Object.defineProperty(window, 'innerWidth', { writable: true, configurable: true, value: 1440 });
+
+      render(
+        <WorkspaceShell
+          centerPane={<div>Central Board</div>}
+          rightPane={<div>Inspector</div>}
+          isRightOpen={true}
+        />
+      );
+
+      const dockedRhn = screen.getByTestId('workspace-rhn-docked');
+      const splitter = screen.getByTestId('workspace-rhn-splitter');
+      expect(dockedRhn.style.width).toBe('480px');
+
+      // ArrowLeft widens RHN by 10px
+      fireEvent.keyDown(splitter, { key: 'ArrowLeft' });
+      expect(dockedRhn.style.width).toBe('490px');
+      expect(localStorage.getItem('sunshade_rhn_width')).toBe('490');
+
+      // ArrowRight narrows RHN by 10px
+      fireEvent.keyDown(splitter, { key: 'ArrowRight' });
+      expect(dockedRhn.style.width).toBe('480px');
+      expect(localStorage.getItem('sunshade_rhn_width')).toBe('480');
+
+      // Double-click resets to default 384px
+      fireEvent.doubleClick(splitter);
+      expect(dockedRhn.style.width).toBe('384px');
+      expect(localStorage.getItem('sunshade_rhn_width')).toBe('384');
+    });
+
+    it('supports pointer/touch drag resizing and one-click expand toggle preserving custom pre-expand width', () => {
+      localStorage.clear();
+      localStorage.setItem('sunshade_rhn_width', '450');
+      Object.defineProperty(window, 'innerWidth', { writable: true, configurable: true, value: 1440 });
+
+      function TestRhnConsumer() {
+        const ctx = useWorkspaceShellRhn();
+        return (
+          <div>
+            <span data-testid="ctx-expanded">{String(ctx?.isEffectiveRightExpanded)}</span>
+            <button type="button" data-testid="ctx-toggle" onClick={() => ctx?.toggleRightExpand()}>
+              Toggle
+            </button>
+          </div>
+        );
+      }
+
+      render(
+        <WorkspaceShell
+          centerPane={<div>Central Board</div>}
+          rightPane={<TestRhnConsumer />}
+          isRightOpen={true}
+        />
+      );
+
+      const dockedRhn = screen.getByTestId('workspace-rhn-docked');
+      const splitter = screen.getByTestId('workspace-rhn-splitter');
+      const dockedScope = within(dockedRhn);
+      expect(dockedRhn.style.width).toBe('450px');
+      expect(dockedScope.getByTestId('ctx-expanded')).toHaveTextContent('false');
+
+      // One-click expand
+      fireEvent.click(dockedScope.getByTestId('ctx-toggle'));
+      expect(dockedScope.getByTestId('ctx-expanded')).toHaveTextContent('true');
+      expect(dockedRhn).toHaveAttribute('data-expanded', 'true');
+      expect(parseInt(dockedRhn.style.width, 10)).toBeGreaterThanOrEqual(680);
+
+      // One-click collapse restores pre-expand 450px width
+      fireEvent.click(dockedScope.getByTestId('ctx-toggle'));
+      expect(dockedScope.getByTestId('ctx-expanded')).toHaveTextContent('false');
+      expect(dockedRhn.style.width).toBe('450px');
+
+      // Touch drag resize
+      fireEvent.pointerDown(splitter, { clientX: 990, pointerType: 'touch' });
+      fireEvent.pointerMove(window, { clientX: 890, pointerType: 'touch' });
+      fireEvent.pointerUp(window, { clientX: 890, pointerType: 'touch' });
+      expect(dockedRhn.style.width).toBe('550px');
+      expect(localStorage.getItem('sunshade_rhn_width')).toBe('550');
+    });
+
+    it('allocates large saved LHN and RHN widths cleanly on viewport shrink without re-hydrating or looping during drag', () => {
+      localStorage.clear();
+      localStorage.setItem('sunshade_lhn_width', '500');
+      localStorage.setItem('sunshade_rhn_width', '900');
+      Object.defineProperty(window, 'innerWidth', { writable: true, configurable: true, value: 1920 });
+
+      render(
+        <WorkspaceShell
+          leftPane={<div>Tree Items</div>}
+          centerPane={<div>Central Board</div>}
+          rightPane={<div>Inspector</div>}
+          isRightOpen={true}
+        />
+      );
+
+      const lhn = screen.getByTestId('workspace-lhn');
+      const dockedRhn = screen.getByTestId('workspace-rhn-docked');
+      expect(lhn.style.width).toBe('500px');
+      expect(dockedRhn.style.width).toBe('900px');
+
+      // Shrink viewport from 1920px -> 1440px (available = 1440 - 320 = 1120px)
+      Object.defineProperty(window, 'innerWidth', { writable: true, configurable: true, value: 1440 });
+      fireEvent(window, new Event('resize'));
+
+      const lhnAfterShrink = parseInt(lhn.style.width, 10);
+      const rhnAfterShrink = parseInt(dockedRhn.style.width, 10);
+      expect(lhnAfterShrink + rhnAfterShrink).toBeLessThanOrEqual(1440 - 320);
+      expect(lhnAfterShrink).toBeGreaterThanOrEqual(200);
+      expect(rhnAfterShrink).toBeGreaterThanOrEqual(320);
+
+      // Drag LHN splitter while saved widths exist: live drag must not snap back to saved 500px
+      const lhnSplitter = screen.getByTestId('workspace-lhn-splitter');
+      fireEvent.mouseDown(lhnSplitter, { clientX: lhnAfterShrink });
+      fireEvent.mouseMove(window, { clientX: 210 });
+      expect(lhn.style.width).toBe('210px');
+      fireEvent.mouseUp(window, { clientX: 210 });
+      expect(lhn.style.width).toBe('210px');
+      expect(localStorage.getItem('sunshade_lhn_width')).toBe('210');
+    });
   });
 });

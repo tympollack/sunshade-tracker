@@ -1,5 +1,5 @@
 import Link from 'next/link';
-import { SiteFooter } from '@digitalcanopy/ui';
+import { SiteFooter } from '@digitalcanopy/ui/web';
 import { Layers, Zap, Cpu, Compass, Users, Building2 } from 'lucide-react';
 import { SunShadeLogo } from '@/components/SunShadeLogo';
 

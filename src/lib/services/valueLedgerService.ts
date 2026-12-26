@@ -34,6 +34,17 @@ export interface EfficiencyStatementDateRange {
   endDate: string;
 }
 
+export interface EfficiencyCacheMeta {
+  hit: boolean;
+  source: 'snapshot' | 'rollup' | 'live';
+  periodType: string;
+  periodKey: string;
+  configVersion: string;
+  sourceMaxUpdatedAt: string | null;
+  isClosed: boolean;
+  etag: string;
+}
+
 export interface EfficiencyMetricsPayload {
   tenant: {
     slug: string;
@@ -45,6 +56,7 @@ export interface EfficiencyMetricsPayload {
   itemizedYields: ItemizedYield[];
   ecosystemNote: string;
   generatedAt: string;
+  cache?: EfficiencyCacheMeta;
 }
 
 export interface ComputeMetricsOptions {
@@ -73,7 +85,84 @@ const DEFAULT_VELOCITY_FACTOR = '+18%';
 export const ECOSYSTEM_NOTE =
   'Built to eliminate busywork. Spend your reclaimed hours building, not managing administrative overhead.';
 
-export const COMPLETION_STATUSES = new Set(['complete', 'completed', 'done', 'closed', 'resolved']);
+export const COMPLETION_STATUSES = new Set([
+  'complete',
+  'completed',
+  'done',
+  'closed',
+  'resolved',
+  'shipped',
+  'published',
+]);
+
+/**
+ * Resolves the set of terminal completion status IDs for a project's workflow settings.
+ * Explicit `is_completed` / `lifecycle_category` flags and configured `completed_statuses`
+ * buckets take precedence; legacy final-column fallback applies only when no status
+ * explicitly opts into completion and the final column is not explicitly non-terminal.
+ * Note: `approved` is intentionally excluded from built-in defaults so pre-publish gates
+ * (e.g. Marketing template's Approved -> Published) do not inflate completed totals.
+ */
+export function resolveProjectCompletionStatuses(projectSettings?: any): Set<string> {
+  const completionSet = new Set<string>(COMPLETION_STATUSES);
+
+  const configuredCompletedBuckets = [
+    ...(Array.isArray(projectSettings?.completed_statuses)
+      ? projectSettings.completed_statuses
+      : []),
+    ...(Array.isArray(projectSettings?.sprint_metrics?.completed_statuses)
+      ? projectSettings.sprint_metrics.completed_statuses
+      : []),
+  ];
+  for (const s of configuredCompletedBuckets) {
+    if (typeof s === 'string' && s.trim()) {
+      completionSet.add(s.trim().toLowerCase());
+    }
+  }
+
+  const statuses: Array<{
+    id?: string;
+    label?: string;
+    is_completed?: boolean;
+    lifecycle_category?: string;
+  }> = Array.isArray(projectSettings?.statuses) ? projectSettings.statuses : [];
+
+  let hasExplicitTerminal = false;
+  for (const s of statuses) {
+    const id = String(s?.id || '').trim().toLowerCase();
+    const label = String(s?.label || '').trim().toLowerCase();
+    const lifecycle = String(s?.lifecycle_category || '').trim().toLowerCase();
+
+    if (s?.is_completed === false || (lifecycle && lifecycle !== 'terminal')) {
+      if (id) completionSet.delete(id);
+      continue;
+    }
+
+    if (s?.is_completed === true || lifecycle === 'terminal') {
+      hasExplicitTerminal = true;
+      if (id) completionSet.add(id);
+      continue;
+    }
+
+    if (COMPLETION_STATUSES.has(id) || COMPLETION_STATUSES.has(label)) {
+      if (id) completionSet.add(id);
+    }
+  }
+
+  if (statuses.length > 0 && !hasExplicitTerminal) {
+    const last = statuses[statuses.length - 1];
+    const lastLifecycle = String(last?.lifecycle_category || '').trim().toLowerCase();
+    if (
+      last?.id &&
+      last.is_completed !== false &&
+      (!lastLifecycle || lastLifecycle === 'terminal')
+    ) {
+      completionSet.add(String(last.id).trim().toLowerCase());
+    }
+  }
+
+  return completionSet;
+}
 
 export const GIT_COMMIT_SHA_REGEX = /^(commit-|sha-)?[0-9a-f]{3,40}$/i;
 export const PR_URL_REGEX = /^https?:\/\/[^\s/$.?#].[^\s]*(\/pull\/|\/merge_requests?\/|\/pull-requests?\/)\d+/i;
@@ -435,8 +524,14 @@ export function computeEfficiencyMetrics(
   ];
 
   const now = new Date();
-  const start = opts.startDate || new Date(now.getFullYear(), now.getMonth(), 1).toISOString();
+  const start = opts.startDate || new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
   const end = opts.endDate || now.toISOString();
+  const labelAnchor = new Date(start);
+  const formattedPeriodMonth = new Intl.DateTimeFormat('en-US', {
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'UTC',
+  }).format(!isNaN(labelAnchor.getTime()) ? labelAnchor : now);
 
   return {
     tenant: {
@@ -445,9 +540,7 @@ export function computeEfficiencyMetrics(
       tier: opts.tier || 'Self-Administered',
     },
     dateRange: {
-      periodLabel: `${new Intl.DateTimeFormat('en-US', { month: 'short', year: 'numeric' }).format(
-        now
-      )} Statement`,
+      periodLabel: `${formattedPeriodMonth} Statement`,
       startDate: start,
       endDate: end,
     },
@@ -517,6 +610,140 @@ export function formatEfficiencyStatementCSV(payload: EfficiencyMetricsPayload):
   ];
 
   return rows.map((r) => r.map(escape).join(',')).join('\r\n');
+}
+
+/**
+ * Returns true if `[startDate, endDate]` spans exact full UTC calendar days
+ * (`00:00:00.000Z` to `23:59:59.999Z`), along with the inclusive UTC day count.
+ */
+export function inspectFullUtcDayRange(
+  startDate: string,
+  endDate: string
+): { isFullUtcDays: boolean; startDay: string; endDay: string; expectedDays: number } {
+  const sDate = new Date(startDate);
+  const eDate = new Date(endDate);
+  if (isNaN(sDate.getTime()) || isNaN(eDate.getTime()) || eDate.getTime() < sDate.getTime()) {
+    return { isFullUtcDays: false, startDay: '', endDay: '', expectedDays: 0 };
+  }
+
+  const isStartMidnight =
+    sDate.getUTCHours() === 0 &&
+    sDate.getUTCMinutes() === 0 &&
+    sDate.getUTCSeconds() === 0 &&
+    sDate.getUTCMilliseconds() === 0;
+  const isEndOfDay =
+    eDate.getUTCHours() === 23 &&
+    eDate.getUTCMinutes() === 59 &&
+    eDate.getUTCSeconds() === 59 &&
+    eDate.getUTCMilliseconds() === 999;
+
+  const startDay = sDate.toISOString().slice(0, 10);
+  const endDay = eDate.toISOString().slice(0, 10);
+  const startDayMs = Date.UTC(sDate.getUTCFullYear(), sDate.getUTCMonth(), sDate.getUTCDate());
+  const endDayMs = Date.UTC(eDate.getUTCFullYear(), eDate.getUTCMonth(), eDate.getUTCDate());
+  const expectedDays = Math.floor((endDayMs - startDayMs) / (24 * 60 * 60 * 1000)) + 1;
+
+  return {
+    isFullUtcDays: isStartMidnight && isEndOfDay && expectedDays > 0,
+    startDay,
+    endDay,
+    expectedDays,
+  };
+}
+
+/**
+ * Derives a collision-free period key for snapshot storage & client cache keys.
+ * Uses bare calendar labels (`YYYY-MM`, `YYYY-Q#`, `YYYY`) ONLY when the
+ * effective bounds match the exact canonical UTC calendar period; otherwise
+ * embeds the full normalized UTC start/end ISO timestamps.
+ */
+export function deriveEfficiencyPeriodKey(
+  periodType: string,
+  startDate: string,
+  endDate: string
+): string {
+  const normType = (periodType || 'month').toLowerCase();
+  const dStart = new Date(startDate);
+  const dEnd = new Date(endDate);
+  const startIso = !isNaN(dStart.getTime()) ? dStart.toISOString() : (startDate || '').trim();
+  const endIso = !isNaN(dEnd.getTime()) ? dEnd.toISOString() : (endDate || '').trim();
+
+  if (!isNaN(dStart.getTime()) && !isNaN(dEnd.getTime())) {
+    const y = dStart.getUTCFullYear();
+    const m = dStart.getUTCMonth();
+
+    if (normType === 'month' || normType === 'monthly') {
+      const canonStart = Date.UTC(y, m, 1, 0, 0, 0, 0);
+      const canonEnd = Date.UTC(y, m + 1, 0, 23, 59, 59, 999);
+      const monthKey = `${y}-${String(m + 1).padStart(2, '0')}`;
+      if (dStart.getTime() === canonStart && dEnd.getTime() === canonEnd) {
+        return monthKey;
+      }
+      return `${monthKey}:${startIso}..${endIso}`;
+    }
+
+    if (normType === 'quarter') {
+      const q = Math.floor(m / 3);
+      const canonStart = Date.UTC(y, q * 3, 1, 0, 0, 0, 0);
+      const canonEnd = Date.UTC(y, q * 3 + 3, 0, 23, 59, 59, 999);
+      const qKey = `${y}-Q${q + 1}`;
+      if (dStart.getTime() === canonStart && dEnd.getTime() === canonEnd) {
+        return qKey;
+      }
+      return `${qKey}:${startIso}..${endIso}`;
+    }
+
+    if (normType === 'year') {
+      const canonStart = Date.UTC(y, 0, 1, 0, 0, 0, 0);
+      const canonEnd = Date.UTC(y, 11, 31, 23, 59, 59, 999);
+      const yKey = `${y}`;
+      if (dStart.getTime() === canonStart && dEnd.getTime() === canonEnd) {
+        return yKey;
+      }
+      return `${yKey}:${startIso}..${endIso}`;
+    }
+  }
+
+  if (normType === 'all-time') {
+    return `all-time:${startIso}..${endIso}`;
+  }
+  return `${startIso}..${endIso}`;
+}
+
+/**
+ * Returns true if the period's UTC endDate lies strictly before today's UTC midnight.
+ */
+export function isEfficiencyPeriodClosed(endDate: string, now: Date = new Date()): boolean {
+  const endMs = new Date(endDate).getTime();
+  if (isNaN(endMs)) return false;
+  const todayUtcStartMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  return endMs < todayUtcStartMs;
+}
+
+/**
+ * Period-aware Cache-Control header value for efficiency statement endpoints.
+ */
+export function buildEfficiencyCacheControl(isClosed: boolean): string {
+  if (isClosed) {
+    return 'private, max-age=3600, stale-while-revalidate=86400';
+  }
+  return 'private, max-age=60, stale-while-revalidate=300';
+}
+
+/**
+ * Checks whether an HTTP If-None-Match header matches a given ETag value.
+ * Supports weak validators (`W/"..."`), comma-separated lists, and `*`.
+ */
+export function matchesIfNoneMatch(headerValue: string | null | undefined, etag: string): boolean {
+  if (!headerValue || !etag) return false;
+  const normalize = (tag: string) => tag.trim().replace(/^W\//i, '').replace(/^"|"$/g, '');
+  const target = normalize(etag);
+  return headerValue.split(',').some((candidate) => {
+    const trimmed = candidate.trim();
+    if (!trimmed) return false;
+    if (trimmed === '*') return true;
+    return normalize(trimmed) === target;
+  });
 }
 
 /**

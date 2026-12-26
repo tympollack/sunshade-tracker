@@ -27,6 +27,7 @@ import { SprintHealthReport } from '@/lib/services/sprintAnalyticsService';
 import { SprintGuardrailModal } from '@/components/sprints/SprintGuardrailModal';
 import { SprintDiffModal } from '@/components/sprints/SprintDiffModal';
 import { WorkItem } from '@/types/tracker';
+import { compareSprints } from '@/lib/sprint-utils';
 
 /**
  * Skeleton placeholder matching exact dimensions and grid layout to guarantee
@@ -97,6 +98,10 @@ export function SprintAnalyticsContent({ tenantSlug }: { tenantSlug: string }) {
           id: string;
           name: string;
           status: string;
+          start_date?: string | null;
+          end_date?: string | null;
+          started_at?: string | null;
+          ends_at?: string | null;
           project_id?: string;
           project_slug?: string;
           project_name?: string;
@@ -112,6 +117,10 @@ export function SprintAnalyticsContent({ tenantSlug }: { tenantSlug: string }) {
                 id: s.id || s.name,
                 name: s.name,
                 status: s.status,
+                start_date: s.start_date,
+                end_date: s.end_date,
+                started_at: s.started_at,
+                ends_at: s.ends_at,
                 project_id: p.id,
                 project_slug: p.slug,
                 project_name: p.name,
@@ -120,6 +129,7 @@ export function SprintAnalyticsContent({ tenantSlug }: { tenantSlug: string }) {
           }
         }
 
+        sprintList.sort((a, b) => compareSprints(a as any, b as any));
         setAvailableSprints(sprintList);
 
         // Auto-select active sprint or first available

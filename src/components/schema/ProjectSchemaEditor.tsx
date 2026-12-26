@@ -1,17 +1,22 @@
 'use client';
 
 import React, { useMemo } from 'react';
-import { Eye, GitBranch, ListFilter, Sliders, Gauge, AlertCircle } from 'lucide-react';
+import { Eye, GitBranch, ListFilter, Sliders, Gauge, AlertCircle, CalendarClock } from 'lucide-react';
 import {
   ProjectSettings,
   StatusDefinition,
   HierarchyLevel,
   WorkItem,
   WorkMetricConfig,
+  SprintCadencePreset,
   getWorkMetricConfig,
   getProcessEfficiencyFactor,
   normalizeCustomField,
 } from '@/types/tracker';
+import {
+  SPRINT_CADENCE_OPTIONS,
+  getConfiguredSprintCadence,
+} from '@/lib/utils/sprintDateUtils';
 import { getDefaultLevelHex } from '@/lib/hierarchy-colors';
 import { formatNumber, t } from '@/lib/i18n';
 import { ProjectSettingsSchema, lintProjectSettings } from '@/lib/project-settings-schema';
@@ -27,6 +32,7 @@ import { StatusTaxonomyEditor } from './StatusTaxonomyEditor';
 import { TransitionGuardsEditor } from './TransitionGuardsEditor';
 import { AutomationPipelineEditor } from './AutomationPipelineEditor';
 import { RowColumnsConfigEditor } from './RowColumnsConfigEditor';
+import { ReleaseNotesConfigPanel } from './ReleaseNotesConfigPanel';
 
 export {
   ProjectSettingsSchema,
@@ -44,6 +50,8 @@ export interface ProjectSchemaEditorProps {
   readOnly?: boolean;
   hideValidationBanner?: boolean;
   locale?: string;
+  projectId?: string | null;
+  tenantSlug?: string;
 }
 
 export function ProjectSchemaEditor({
@@ -53,6 +61,8 @@ export function ProjectSchemaEditor({
   readOnly = false,
   hideValidationBanner = false,
   locale,
+  projectId,
+  tenantSlug,
 }: ProjectSchemaEditorProps) {
   const effectiveLocale =
     locale || (typeof navigator !== 'undefined' ? navigator.language : undefined);
@@ -199,6 +209,29 @@ export function ProjectSchemaEditor({
   const handleGithubRepoChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (readOnly) return;
     onChange({ ...settings, github_repo: e.target.value });
+  };
+
+  const configuredCadence = getConfiguredSprintCadence(settings);
+
+  const handleDefaultSprintCadenceChange = (rawVal: string) => {
+    if (readOnly) return;
+    const nextSettings: ProjectSettings = { ...settings };
+    if (!rawVal) {
+      delete nextSettings.default_sprint_cadence;
+      if (nextSettings.sprint_settings) {
+        const nextSprintSettings = { ...nextSettings.sprint_settings };
+        delete nextSprintSettings.default_sprint_cadence;
+        nextSettings.sprint_settings = nextSprintSettings;
+      }
+    } else {
+      const cadence = rawVal as SprintCadencePreset;
+      nextSettings.default_sprint_cadence = cadence;
+      nextSettings.sprint_settings = {
+        ...(nextSettings.sprint_settings || {}),
+        default_sprint_cadence: cadence,
+      };
+    }
+    onChange(nextSettings);
   };
 
   // Update Process Efficiency Factor
@@ -533,6 +566,41 @@ export function ProjectSchemaEditor({
             </div>
           </div>
 
+          {/* Sprint Cadence Setting */}
+          <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <h4 className="text-xs font-bold uppercase text-slate-300 tracking-wider flex items-center gap-1.5">
+                <CalendarClock className="w-3.5 h-3.5 text-slate-400" />
+                <span>Default Sprint Cadence</span>
+              </h4>
+              <span className="text-[10px] text-slate-500 font-mono">default_sprint_cadence</span>
+            </div>
+            <div className="space-y-1">
+              <label htmlFor="default-sprint-cadence-select" className="sr-only">
+                Default Sprint Cadence
+              </label>
+              <select
+                id="default-sprint-cadence-select"
+                data-testid="default-sprint-cadence-select"
+                aria-label="Default sprint cadence"
+                value={configuredCadence || ''}
+                disabled={readOnly}
+                onChange={(e) => handleDefaultSprintCadenceChange(e.target.value)}
+                className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-emerald-300 text-xs font-mono focus:outline-none focus:border-emerald-500 disabled:opacity-50 cursor-pointer"
+              >
+                <option value="">Not configured (2 Weeks fallback)</option>
+                {SPRINT_CADENCE_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label} ({opt.value})
+                  </option>
+                ))}
+              </select>
+              <p className="text-[10px] text-slate-500">
+                Pre-selects sprint duration preset when creating new sprints in this project.
+              </p>
+            </div>
+          </div>
+
           {/* GitHub Repository */}
           <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-2.5">
             <div className="flex items-center justify-between">
@@ -578,6 +646,17 @@ export function ProjectSchemaEditor({
       <AutomationPipelineEditor
         settings={settings}
         onChange={onChange}
+        readOnly={readOnly}
+        tenantSlug={tenantSlug}
+      />
+
+      {/* 6. What's New & Docs Sync Panel */}
+      <ReleaseNotesConfigPanel
+        settings={settings}
+        onChange={onChange}
+        projectId={projectId}
+        tenantSlug={tenantSlug}
+        activeItems={activeItems}
         readOnly={readOnly}
       />
     </div>

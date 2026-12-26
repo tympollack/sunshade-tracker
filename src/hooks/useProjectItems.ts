@@ -7,6 +7,12 @@ import {
   setProjectCache,
   DEFAULT_PROJECT_SETTINGS,
 } from '@/context/ProjectDataContext';
+import {
+  applyDeltaToStore,
+  isWorkItemStoreAvailable,
+  replaceScopeWorkItems,
+} from '@/lib/cache/workItemStore';
+import { hydrateFromStore, resolveSyncScope } from '@/lib/cache/syncOrchestrator';
 
 export interface UseProjectItemsOptions {
   projectId?: string;
@@ -33,9 +39,35 @@ export interface UseProjectItemsResult {
 }
 
 /**
+ * Deduplicates work items by `id`, keeping the last occurrence for any duplicate ID
+ * while preserving the position of its first appearance.
+ */
+export function dedupeItemsById(items: WorkItem[]): WorkItem[] {
+  if (!Array.isArray(items) || items.length <= 1) return Array.isArray(items) ? items : [];
+  const latestById = new Map<string, WorkItem>();
+  for (const item of items) {
+    if (!item?.id) continue;
+    latestById.set(item.id, item);
+  }
+  const emitted = new Set<string>();
+  const result: WorkItem[] = [];
+  for (const item of items) {
+    if (!item?.id) {
+      result.push(item);
+      continue;
+    }
+    if (emitted.has(item.id)) continue;
+    emitted.add(item.id);
+    result.push(latestById.get(item.id)!);
+  }
+  return result;
+}
+
+/**
  * Reconciles an incremental delta sync payload against existing state.
  * 1. Upserts mutated items (overwrites existing by ID, appends newly created).
  * 2. Evicts tombstoned records present in deletedIds.
+ * 3. Guarantees unique IDs across surviving and newly appended items.
  */
 export function reconcileDelta(
   currentItems: WorkItem[],
@@ -43,16 +75,18 @@ export function reconcileDelta(
   deletedIds: string[]
 ): WorkItem[] {
   const deletedSet = new Set(deletedIds);
-  const deltaMap = new Map(deltaItems.map((item) => [item.id, item]));
+  const dedupedCurrent = dedupeItemsById(currentItems);
+  const dedupedDelta = dedupeItemsById(deltaItems);
+  const deltaMap = new Map(dedupedDelta.map((item) => [item.id, item]));
 
   // Evict tombstoned IDs and update existing items
-  const surviving = currentItems
+  const surviving = dedupedCurrent
     .filter((item) => !deletedSet.has(item.id))
     .map((item) => deltaMap.get(item.id) ?? item);
 
   // Append newly created items not previously in local state
-  const existingIdSet = new Set(currentItems.map((i) => i.id));
-  const newItems = deltaItems.filter(
+  const existingIdSet = new Set(dedupedCurrent.map((i) => i.id));
+  const newItems = dedupedDelta.filter(
     (item) => !existingIdSet.has(item.id) && !deletedSet.has(item.id)
   );
 
@@ -60,16 +94,19 @@ export function reconcileDelta(
 }
 
 /**
- * Merges cold archived completed items smoothly into state without thrashing.
+ * Merges cold archived completed items smoothly into state without thrashing
+ * or introducing duplicate IDs.
  */
 export function mergeColdArchive(
   currentItems: WorkItem[],
   coldItems: WorkItem[]
 ): WorkItem[] {
-  const coldMap = new Map(coldItems.map((i) => [i.id, i]));
-  const updated = currentItems.map((i) => coldMap.get(i.id) || i);
-  const currentIdSet = new Set(currentItems.map((i) => i.id));
-  const newlyAdded = coldItems.filter((i) => !currentIdSet.has(i.id));
+  const dedupedCurrent = dedupeItemsById(currentItems);
+  const dedupedCold = dedupeItemsById(coldItems);
+  const coldMap = new Map(dedupedCold.map((i) => [i.id, i]));
+  const updated = dedupedCurrent.map((i) => coldMap.get(i.id) || i);
+  const currentIdSet = new Set(dedupedCurrent.map((i) => i.id));
+  const newlyAdded = dedupedCold.filter((i) => !currentIdSet.has(i.id));
   return [...updated, ...newlyAdded];
 }
 
@@ -95,6 +132,8 @@ export function useProjectItems(options: UseProjectItemsOptions = {}): UseProjec
 
   const lastSyncedAtRef = useRef<string | null>(cachedEntry?.latestAt || null);
   const isFetchingRef = useRef(false);
+  const hasLoadedColdArchiveRef = useRef(false);
+  const prevCacheKeyRef = useRef<string | undefined>(cacheKey);
 
   // Synchronize state updates to the client project cache immediately
   const setItems: React.Dispatch<React.SetStateAction<WorkItem[]>> = useCallback(
@@ -154,37 +193,84 @@ export function useProjectItems(options: UseProjectItemsOptions = {}): UseProjec
       setError(null);
 
       try {
-        const url = buildBaseUrl(false);
+        const requestedCold = hasLoadedColdArchiveRef.current;
+        const url = buildBaseUrl(requestedCold);
         const headers: Record<string, string> = {};
         if (tenantSlug) headers['x-tenant-slug'] = tenantSlug;
         const res = await fetch(url, { credentials: 'include', headers });
         if (res.ok) {
           const data = await res.json();
-          const fetchedItems = data.items || [];
-          _setItems(fetchedItems);
-          const latest = data.latest_at || new Date().toISOString();
+          const fetchedItems = dedupeItemsById(data.items || []);
+          const preserveColdFromRace = !requestedCold && hasLoadedColdArchiveRef.current;
+          const latest = data.cursor || data.latest_at || new Date().toISOString();
           lastSyncedAtRef.current = latest;
           setLastSyncedAt(latest);
 
-          if (cacheKey) {
-            const cur = getProjectCache(cacheKey, tenantSlug);
-            setProjectCache(
-              cacheKey,
+          if (tenantSlug && isWorkItemStoreAvailable() && !preserveColdFromRace) {
+            const scope = resolveSyncScope({ projectId, projectSlug, isAllProjects });
+            void replaceScopeWorkItems(
+              tenantSlug,
+              scope,
+              fetchedItems,
               {
-                items: fetchedItems,
-                settings: cur?.settings || DEFAULT_PROJECT_SETTINGS,
-                latestAt: latest,
-                tenantSlug,
-                isPartial: false,
-                hasSchema: cur?.hasSchema ?? false,
+                latest_at: latest,
+                project_id: isAllProjects ? undefined : projectId || data.project?.id,
+                project_slug: isAllProjects ? undefined : projectSlug || data.project?.slug,
+                include_cold_archive: requestedCold,
+                cold_count: typeof data.cold_count === 'number' ? data.cold_count : undefined,
+                cold_backlog_count:
+                  typeof data.cold_backlog_count === 'number' ? data.cold_backlog_count : undefined,
+                has_hydrated_full: true,
               },
-              projectId && projectSlug ? (cacheKey === projectId ? projectSlug : projectId) : undefined,
-              tenantSlug
+              isAllProjects ? undefined : projectId || data.project?.id
             );
           }
 
-          if (typeof data.cold_count === 'number') {
-            setColdCount(data.cold_count);
+          if (preserveColdFromRace) {
+            _setItems((prev) => {
+              const next = mergeColdArchive(prev, fetchedItems);
+              if (cacheKey) {
+                const cur = getProjectCache(cacheKey, tenantSlug);
+                setProjectCache(
+                  cacheKey,
+                  {
+                    items: next,
+                    settings: cur?.settings || DEFAULT_PROJECT_SETTINGS,
+                    latestAt: latest,
+                    tenantSlug,
+                    isPartial: false,
+                    hasSchema: cur?.hasSchema ?? false,
+                  },
+                  projectId && projectSlug ? (cacheKey === projectId ? projectSlug : projectId) : undefined,
+                  tenantSlug
+                );
+              }
+              return next;
+            });
+            setColdCount(0);
+          } else {
+            _setItems(fetchedItems);
+
+            if (cacheKey) {
+              const cur = getProjectCache(cacheKey, tenantSlug);
+              setProjectCache(
+                cacheKey,
+                {
+                  items: fetchedItems,
+                  settings: cur?.settings || DEFAULT_PROJECT_SETTINGS,
+                  latestAt: latest,
+                  tenantSlug,
+                  isPartial: false,
+                  hasSchema: cur?.hasSchema ?? false,
+                },
+                projectId && projectSlug ? (cacheKey === projectId ? projectSlug : projectId) : undefined,
+                tenantSlug
+              );
+            }
+
+            if (typeof data.cold_count === 'number') {
+              setColdCount(data.cold_count);
+            }
           }
         } else {
           const err = await res.json().catch(() => ({}));
@@ -210,6 +296,7 @@ export function useProjectItems(options: UseProjectItemsOptions = {}): UseProjec
         const data = await res.json();
         if (Array.isArray(data.items)) {
           setItems((prev) => mergeColdArchive(prev, data.items));
+          hasLoadedColdArchiveRef.current = true;
           setColdCount(0);
         }
         if (data.latest_at) {
@@ -228,7 +315,7 @@ export function useProjectItems(options: UseProjectItemsOptions = {}): UseProjec
 
     try {
       const syncedAt = lastSyncedAtRef.current;
-      const url = buildBaseUrl(false, syncedAt);
+      const url = buildBaseUrl(hasLoadedColdArchiveRef.current, syncedAt);
 
       const headers: Record<string, string> = {
         'If-Modified-Since': syncedAt,
@@ -248,9 +335,32 @@ export function useProjectItems(options: UseProjectItemsOptions = {}): UseProjec
       if (res.ok) {
         const data = await res.json();
         if (data.is_delta) {
+          const deltaItems = data.items || [];
+          const deletedIds = Array.from(
+            new Set([
+              ...(data.deleted_ids || []),
+              ...(data.tombstone_ids || []),
+              ...(data.evicted_ids || []),
+            ])
+          );
+          const nextLatestAt = data.cursor || data.latest_at || lastSyncedAtRef.current || new Date().toISOString();
+
+          if (tenantSlug && isWorkItemStoreAvailable()) {
+            const scope = resolveSyncScope({ projectId, projectSlug, isAllProjects });
+            void applyDeltaToStore(tenantSlug, scope, {
+              items: deltaItems,
+              deleted_ids: deletedIds,
+              tombstone_ids: Array.isArray(data.tombstone_ids) ? data.tombstone_ids : undefined,
+              evicted_ids: Array.isArray(data.evicted_ids) ? data.evicted_ids : undefined,
+              latest_at: nextLatestAt,
+              project_id: isAllProjects ? undefined : projectId || data.project?.id,
+              project_slug: isAllProjects ? undefined : projectSlug || data.project?.slug,
+              include_cold_archive: hasLoadedColdArchiveRef.current,
+            });
+          }
+
           _setItems((prev) => {
-            const next = reconcileDelta(prev, data.items || [], data.deleted_ids || []);
-            const newLatest = data.latest_at || lastSyncedAtRef.current || new Date().toISOString();
+            const next = reconcileDelta(prev, deltaItems, deletedIds);
             if (cacheKey) {
               const cur = getProjectCache(cacheKey, tenantSlug);
               setProjectCache(
@@ -258,7 +368,7 @@ export function useProjectItems(options: UseProjectItemsOptions = {}): UseProjec
                 {
                   items: next,
                   settings: cur?.settings || DEFAULT_PROJECT_SETTINGS,
-                  latestAt: newLatest,
+                  latestAt: nextLatestAt,
                   tenantSlug,
                   isPartial: false,
                   hasSchema: cur?.hasSchema ?? false,
@@ -270,9 +380,9 @@ export function useProjectItems(options: UseProjectItemsOptions = {}): UseProjec
             return next;
           });
 
-          if (data.latest_at) {
-            lastSyncedAtRef.current = data.latest_at;
-            setLastSyncedAt(data.latest_at);
+          if (data.cursor || data.latest_at) {
+            lastSyncedAtRef.current = nextLatestAt;
+            setLastSyncedAt(nextLatestAt);
           }
         }
       }
@@ -286,6 +396,12 @@ export function useProjectItems(options: UseProjectItemsOptions = {}): UseProjec
   // Initial load / project switch
   useEffect(() => {
     if (!cacheKey) return;
+
+    if (prevCacheKeyRef.current !== cacheKey) {
+      prevCacheKeyRef.current = cacheKey;
+      hasLoadedColdArchiveRef.current = false;
+      setColdCount(0);
+    }
 
     const entry = getProjectCache(cacheKey, tenantSlug);
     if (entry) {
@@ -302,10 +418,33 @@ export function useProjectItems(options: UseProjectItemsOptions = {}): UseProjec
         // Non-blocking background delta fetch
         pollDelta();
       }
+    } else if (tenantSlug && isWorkItemStoreAvailable()) {
+      let cancelled = false;
+      void hydrateFromStore({ tenantSlug, projectId, projectSlug, isAllProjects }).then((hydrated) => {
+        if (cancelled) return;
+        if (hydrated.hasCache && hydrated.cursor) {
+          _setItems(hydrated.items);
+          setLoading(false);
+          lastSyncedAtRef.current = hydrated.cursor.latest_at;
+          setLastSyncedAt(hydrated.cursor.latest_at);
+          if (typeof hydrated.cursor.cold_count === 'number') {
+            setColdCount(hydrated.cursor.cold_count);
+          }
+          if (hydrated.cursor.include_cold_archive) {
+            hasLoadedColdArchiveRef.current = true;
+          }
+          pollDelta();
+        } else {
+          fetchInitial();
+        }
+      });
+      return () => {
+        cancelled = true;
+      };
     } else {
       fetchInitial();
     }
-  }, [cacheKey, fetchInitial, pollDelta, tenantSlug]);
+  }, [cacheKey, fetchInitial, pollDelta, tenantSlug, projectId, projectSlug, isAllProjects]);
 
   // 2-minute delta polling loop and window focus re-activation
   useEffect(() => {

@@ -27,7 +27,10 @@ import { BulkDeleteConfirmModal } from '@/components/BulkDeleteConfirmModal';
 import { useTabUrlSync } from '@/components/rev_trk_02';
 import { detectSchemaDeviations, SchemaDeviation } from '@/lib/schema-deviation';
 import {
-  sortSprintNames,
+  collectAvailableSprintNames,
+  collectProjectEditableSprintDefs,
+  findProjectScopedDbSprint,
+  isDbSprintInProjectScope,
   isItemImmutableDueToCompletedSprint,
   calculateSprintLeafPoints,
   getItemWorkMetric,
@@ -50,6 +53,7 @@ import { WorkspaceShell } from '@/components/layout/WorkspaceShell';
 import { normalizeProjectSettings, DEFAULT_PROJECT_SETTINGS } from '@/hooks/useProjectSettings';
 import { ProjectViewErrorBoundary } from '@/components/schema/ProjectViewErrorBoundary';
 import { LeftHandNavTree } from '@/components/navigation/LeftHandNavTree';
+import { getPrimaryViewShortcut } from '@/components/Navigation';
 import type { PivotMode, TreeFilterScope } from '@/hooks/usePivotTree';
 import { WorkItemInspectorDrawer } from '@/components/drawer/WorkItemInspectorDrawer';
 import { SprintInspectorDrawer } from '@/components/drawer/SprintInspectorDrawer';
@@ -60,14 +64,25 @@ import {
   updateSprintAction,
   deleteSprintAction,
 } from '@/app/actions/sprintActions';
-import { mergeColdArchive, reconcileDelta } from '@/hooks/useProjectItems';
+import { dedupeItemsById, mergeColdArchive, reconcileDelta } from '@/hooks/useProjectItems';
 import {
   getProjectCache,
   setProjectCache,
   clearProjectCache,
+  hydratePortfolioProjectCaches,
+  isTenantSessionAuthorized,
+  markTenantSessionAuthorized,
   preloadPortfolioItems,
+  revokeTenantSessionAuthorized,
   syncOptimisticMutationToCache,
 } from '@/context/ProjectDataContext';
+import {
+  applyDeltaToStore,
+  clearTenantStore,
+  isWorkItemStoreAvailable,
+  replaceScopeWorkItems,
+} from '@/lib/cache/workItemStore';
+import { hydrateFromStore, resolveSyncScope } from '@/lib/cache/syncOrchestrator';
 import { resolveTargetSprint, UUID_REGEX } from '@/lib/sprint-resolver';
 import {
   expandMutableSprintMoveItems,
@@ -75,6 +90,21 @@ import {
 } from '@/lib/sprint-move-plan';
 import { validateTransitionGuards, formatGuardRejectionMessage } from '@/lib/automation/guardEvaluator';
 import { GuardRejectionToast } from '@/components/board/TransitionGuardFeedback';
+import { MutationErrorToast, MutationWarningToast } from '@/components/board/MutationErrorFeedback';
+import {
+  MutationWarning,
+  parseItemMutationError,
+  parseMutationWarnings,
+  toItemMutationError,
+} from '@/lib/item-mutation-error';
+import {
+  captureCapacityRetrySnapshot,
+  executeWorkspaceAssigneeMutation,
+  executeWorkspaceCascadeChildStatusUpdate,
+  executeWorkspaceFieldMutation,
+  executeWorkspaceStatusChange,
+  useWorkspaceCapacityRetry,
+} from '@/lib/workspace-mutation-retry';
 import { useAutoCollapsedTreeNodes, useAutoCollapsedSprints } from '@/hooks/useAutoCollapseState';
 import {
   TREE_COLLAPSE_STORAGE_PREFIX,
@@ -126,7 +156,9 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     initialTab: typeof searchParams?.tab === 'string' ? searchParams.tab : null,
   });
 
-  const initialCache = getProjectCache(projectSlug, tenantSlug);
+  const initialCache = isTenantSessionAuthorized(tenantSlug)
+    ? getProjectCache(projectSlug, tenantSlug)
+    : undefined;
 
   const syncFilterToUrl = useCallback((key: string, value: string | string[] | null) => {
     if (typeof window === 'undefined') return;
@@ -156,17 +188,22 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   }, [syncFilterToUrl]);
   const [deleteConfirmItem, setDeleteConfirmItem] = useState<WorkItem | null>(null);
   const [items, _setItems] = useState<WorkItem[]>(() => initialCache?.items || []);
+  const itemsRef = useRef<WorkItem[]>(items);
+  itemsRef.current = items;
   const [coldCount, setColdCount] = useState<number>(0);
+  const [coldBacklogCount, setColdBacklogCount] = useState<number>(0);
   const [isLoadingColdArchive, setIsLoadingColdArchive] = useState(false);
   const lastSyncedAtRef = useRef<string | null>(initialCache?.latestAt || null);
   const isPollingDeltaRef = useRef(false);
   const hasLoadedColdArchiveRef = useRef(false);
+  const autoColdArchiveAttemptKeyRef = useRef<string | null>(null);
   const projectSettingsRef = useRef<ProjectSettings>(initialCache?.settings || DEFAULT_PROJECT_SETTINGS);
 
   const setItems: React.Dispatch<React.SetStateAction<WorkItem[]>> = useCallback(
     (action) => {
       _setItems((prev) => {
         const next = typeof action === 'function' ? action(prev) : action;
+        itemsRef.current = next;
         if (projectSlug && projectSlug !== 'all') {
           const cur = getProjectCache(projectSlug, tenantSlug);
           setProjectCache(
@@ -201,6 +238,15 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     tenantSlug,
   });
 
+  const inspectorItemsRef = useRef<Map<string, WorkItem>>(new Map());
+  const handleHydratedAssociatedItems = useCallback((hydrated: WorkItem[]) => {
+    for (const it of hydrated) {
+      if (it?.id) {
+        inspectorItemsRef.current.set(it.id, it);
+      }
+    }
+  }, []);
+
   const [selectedSprintForEdit, setSelectedSprintForEdit] = useState<Partial<SprintDefinition> | null>(null);
   const [treeSelectedProjectId, setTreeSelectedProjectId] = useState<string | null>(null);
 
@@ -229,6 +275,17 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   const [isLhnCollapsed, setIsLhnCollapsed] = useState(false);
   const [isKioskMode, setIsKioskMode] = useState(false);
 
+  const exitKioskMode = useCallback(() => {
+    setIsKioskMode(false);
+    if (typeof document !== 'undefined') {
+      try {
+        if (document.fullscreenElement && typeof document.exitFullscreen === 'function') {
+          document.exitFullscreen().catch(() => {});
+        }
+      } catch {}
+    }
+  }, []);
+
   const handleToggleKioskMode = useCallback(() => {
     setIsKioskMode((prev) => {
       const next = !prev;
@@ -248,6 +305,13 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       return next;
     });
   }, []);
+
+  // Exit kiosk mode and fullscreen whenever navigating away from Live Deck
+  useEffect(() => {
+    if (isKioskMode && activeTab !== 'live') {
+      exitKioskMode();
+    }
+  }, [isKioskMode, activeTab, exitKioskMode]);
 
   // Tree View Filtering & Sorting States
   const [treeSelectedStatuses, setTreeSelectedStatuses] = useState<string[] | null>(null);
@@ -269,6 +333,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
 
   // Multi-Selection State for Bulk Actions
   const [selectedItemIds, setSelectedItemIds] = useState<Set<string>>(new Set());
+  const [bulkToolbarHeight, setBulkToolbarHeight] = useState<number>(0);
   const lastSelectedIdRef = useRef<string | null>(null);
 
   const [hideCompletedSprints, setHideCompletedSprints] = useState<boolean>(() => {
@@ -281,7 +346,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         if (stored !== null) return stored === 'true';
       } catch {}
     }
-    return false;
+    return true;
   });
 
   useEffect(() => {
@@ -297,9 +362,9 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     }
     try {
       const stored = localStorage.getItem(`tracker_hide_completed_sprints_${projectSlug}`);
-      setHideCompletedSprints(stored === 'true');
+      setHideCompletedSprints(stored !== null ? stored === 'true' : true);
     } catch {
-      setHideCompletedSprints(false);
+      setHideCompletedSprints(true);
     }
   }, [projectSlug]);
 
@@ -311,8 +376,8 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
           localStorage.setItem(`tracker_hide_completed_sprints_${projectSlug}`, String(next));
         } catch {}
         const url = new URL(window.location.href);
-        if (next) {
-          url.searchParams.set('hideCompleted', 'true');
+        if (!next) {
+          url.searchParams.set('hideCompleted', 'false');
         } else {
           url.searchParams.delete('hideCompleted');
         }
@@ -384,6 +449,115 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   const [isBulkApplying, setIsBulkApplying] = useState(false);
   const [bulkToast, setBulkToast] = useState<string | null>(null);
   const [guardToast, setGuardToast] = useState<{ message: string; errors?: string[] } | null>(null);
+  const [mutationWarningToast, setMutationWarningToast] = useState<MutationWarning[] | null>(null);
+  const [isRetryingMint, setIsRetryingMint] = useState(false);
+
+  const updateMintWarningsForItem = useCallback(
+    (
+      prev: MutationWarning[] | null,
+      targetWorkItemId: string,
+      replacementWarnings: MutationWarning[]
+    ): MutationWarning[] | null => {
+      const remaining = (prev || []).filter(
+        (w) => w.details?.work_item_id !== targetWorkItemId
+      );
+      const next = [...remaining, ...replacementWarnings];
+      return next.length > 0 ? next : null;
+    },
+    []
+  );
+
+  const handleMintRetried = useCallback((updatedItem: WorkItem) => {
+    if (!updatedItem?.id) return;
+    // Update board/drawer items list without replacing editingItem so active modal drafts are preserved.
+    setItems((prev) =>
+      prev.map((it) => {
+        if (it.id !== updatedItem.id) return it;
+        const nextMeta: Record<string, any> = {
+          ...(it.metadata || {}),
+          ...(updatedItem.metadata || {}),
+        };
+        if (!updatedItem.metadata?.mint_error) {
+          delete nextMeta.mint_error;
+        }
+        return { ...it, ...updatedItem, metadata: nextMeta };
+      })
+    );
+  }, []);
+
+  const handleRetryMint = useCallback(
+    async (workItemId: string) => {
+      if (!workItemId || isRetryingMint) return;
+      setIsRetryingMint(true);
+      try {
+        const res = await fetch(`/api/v1/items/${encodeURIComponent(workItemId)}/retry-mint`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(tenantSlug ? { 'x-tenant-slug': tenantSlug } : {}),
+          },
+        });
+        const data = await res.json().catch(() => null);
+        if (data?.item) {
+          handleMintRetried(data.item as WorkItem);
+        }
+        if (res.ok && data?.success !== false) {
+          setMutationWarningToast((prev) => updateMintWarningsForItem(prev, workItemId, []));
+          if (data?.status === 'skipped') {
+            setBulkToast(
+              (typeof data?.reason === 'string' && data.reason.trim()) ||
+                'Mint attestation skipped: work item is not eligible for minting.'
+            );
+          } else {
+            setBulkToast('Mint attestation confirmed via Bounty Engine.');
+          }
+          setTimeout(() => setBulkToast(null), 3000);
+        } else {
+          const warnings = parseMutationWarnings(data);
+          const nextItemWarnings: MutationWarning[] =
+            warnings.length > 0
+              ? warnings
+              : [
+                  {
+                    code: (data?.code as any) || 'MINT_FAILED',
+                    message:
+                      (typeof data?.error === 'string' && data.error) ||
+                      `Mint retry failed (HTTP ${res.status})`,
+                    mint_status: 'failed',
+                    details: { work_item_id: workItemId },
+                  },
+                ];
+          setMutationWarningToast((prev) =>
+            updateMintWarningsForItem(prev, workItemId, nextItemWarnings)
+          );
+        }
+      } catch (err: any) {
+        setMutationWarningToast((prev) =>
+          updateMintWarningsForItem(prev, workItemId, [
+            {
+              code: 'MINT_DEFERRED',
+              message: err?.message || 'Network error while retrying mint attestation.',
+              mint_status: 'deferred',
+              details: { work_item_id: workItemId },
+            },
+          ])
+        );
+      } finally {
+        setIsRetryingMint(false);
+      }
+    },
+    [handleMintRetried, isRetryingMint, tenantSlug, updateMintWarningsForItem]
+  );
+  const {
+    mutationErrorToast,
+    setMutationErrorToast,
+    pendingCapacityRetry,
+    setPendingCapacityRetry,
+    isRetryingMutation,
+    invalidateCapacityRetryForItem,
+    clearMutationError,
+    executeCapacityRetry,
+  } = useWorkspaceCapacityRetry({ items, itemsRef });
   const [guardRejectedItemIds, setGuardRejectedItemIds] = useState<Set<string>>(new Set());
   const [isBulkDeleteModalOpen, setIsBulkDeleteModalOpen] = useState(false);
   const [itemsToBulkDelete, setItemsToBulkDelete] = useState<WorkItem[]>([]);
@@ -473,6 +647,8 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   const [itemsLoadedKey, setItemsLoadedKey] = useState<string | null>(() =>
     !isOverviewSlug && initialCache ? `${tenantSlug}:${projectSlug}` : null
   );
+  const itemsLoadedKeyRef = useRef<string | null>(itemsLoadedKey);
+  itemsLoadedKeyRef.current = itemsLoadedKey;
   const fetchSeqRef = useRef(0);
 
   // Purge client project cache if active session tenant changes to prevent cross-account leaks
@@ -491,27 +667,58 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     }
   }, [tenantSlug]);
 
-  // Synchronize state immediately if projectSlug changes to a cached project
+  // Synchronize state immediately if projectSlug changes to a cached project within an authorized session
   useEffect(() => {
-    const cached = !isOverviewSlug ? getProjectCache(projectSlug, tenantSlug) : undefined;
+    const isAuthorized = isTenantSessionAuthorized(tenantSlug);
+    const cached =
+      !isOverviewSlug && isAuthorized ? getProjectCache(projectSlug, tenantSlug) : undefined;
     if (cached) {
       _setItems(cached.items);
       _setProjectSettings(cached.settings);
       projectSettingsRef.current = cached.settings;
       lastSyncedAtRef.current = cached.latestAt;
       setLoading(false);
-      setItemsLoadedKey(`${tenantSlug}:${projectSlug}`);
+      const cachedKey = `${tenantSlug}:${projectSlug}`;
+      itemsLoadedKeyRef.current = cachedKey;
+      setItemsLoadedKey(cachedKey);
       if (!cached.isPartial && cached.hasSchema) {
-        setSchemaLoadedKey(`${tenantSlug}:${projectSlug}`);
+        setSchemaLoadedKey(cachedKey);
       } else {
         setSchemaLoadedKey(null);
       }
     } else {
       setLoading(true);
+      itemsLoadedKeyRef.current = null;
       setItemsLoadedKey(null);
       setSchemaLoadedKey(null);
+
+      // Durable SWR fallback: hydrate from IndexedDB only once membership is authorized in this tab
+      if (!isOverviewSlug && isAuthorized && tenantSlug && isWorkItemStoreAvailable()) {
+        let cancelled = false;
+        const cachedKey = `${tenantSlug}:${projectSlug}`;
+        void hydrateFromStore({
+          tenantSlug,
+          projectSlug: isAllProjects ? undefined : projectSlug,
+          projectId: isAllProjects ? undefined : currentProjectId,
+          isAllProjects,
+        }).then((hydrated) => {
+          if (cancelled || itemsLoadedKeyRef.current === cachedKey) return;
+          if (!isTenantSessionAuthorized(tenantSlug)) return;
+          if (hydrated.hasCache && hydrated.cursor && hydrated.items.length > 0) {
+            _setItems(dedupeItemsById(hydrated.items));
+            itemsRef.current = dedupeItemsById(hydrated.items);
+            lastSyncedAtRef.current = hydrated.cursor.latest_at;
+            setLoading(false);
+            itemsLoadedKeyRef.current = cachedKey;
+            setItemsLoadedKey(cachedKey);
+          }
+        });
+        return () => {
+          cancelled = true;
+        };
+      }
     }
-  }, [projectSlug, tenantSlug, isOverviewSlug]);
+  }, [projectSlug, tenantSlug, isOverviewSlug, isAllProjects, currentProjectId]);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [fetchError, setFetchError] = useState<string | null>(null);
 
@@ -593,6 +800,9 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     tenantRole: tenantInfo?.role,
     fetchError,
   });
+
+  const isWorkspaceAdmin =
+    tenantInfo?.role === 'owner' || tenantInfo?.role === 'admin';
 
   const handleArchiveCurrentProject = async () => {
     const proj = allProjects.find((p) => p.slug === projectSlug);
@@ -770,10 +980,20 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     (itemsList: WorkItem[]) => {
       let res = itemsList;
       if (sprintSelectedStatuses !== null) {
-        res = res.filter((it) => effectiveSprintStatuses.includes(it.status));
+        const normalizedStatuses = new Set(
+          effectiveSprintStatuses.map((s) => (s || '').toLowerCase().trim())
+        );
+        res = res.filter((it) =>
+          normalizedStatuses.has((it.status || '').toLowerCase().trim())
+        );
       }
       if (sprintSelectedLevels !== null) {
-        res = res.filter((it) => effectiveSprintLevels.includes(it.item_type));
+        const normalizedLevels = new Set(
+          effectiveSprintLevels.map((l) => (l || '').toLowerCase().trim())
+        );
+        res = res.filter((it) =>
+          normalizedLevels.has((it.item_type || '').toLowerCase().trim())
+        );
       }
       return [...res].sort(sprintComparator);
     },
@@ -813,52 +1033,28 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   // Relational sprints loaded from tracker.sprints database table
   const [dbSprints, setDbSprints] = useState<SprintDefinition[]>([]);
 
-  // Derive all available sprints from database table (tracker.sprints), project settings, and work item metadata
+  // Derive all available sprints from database table (tracker.sprints), project settings, and work item metadata.
+  // Includes empty (0-item) and 'unplanned' lifecycle sprints so they remain selectable move destinations.
   const availableSprints = useMemo(() => {
-    const set = new Set<string>();
-
-    // 1. Configured relational sprints from tracker.sprints
-    (dbSprints || []).forEach((s: any) => {
-      if (!isAllProjects && currentProjectId && s.project_id && s.project_id !== currentProjectId) {
-        return;
-      }
-      if (s.name && s.status !== 'unplanned' && s.name.toLowerCase() !== 'unplanned') {
-        set.add(s.name);
-      }
+    return collectAvailableSprintNames({
+      dbSprints,
+      settingsSprints: projectSettings.sprint_settings?.sprints || [],
+      items,
+      isAllProjects,
+      currentProjectId,
     });
-
-    // 2. Configured sprints from project settings
-    (projectSettings.sprint_settings?.sprints || []).forEach((s: any) => {
-      if (s.name && s.status !== 'unplanned' && s.name.toLowerCase() !== 'unplanned') {
-        set.add(s.name);
-      }
-    });
-
-    // 3. Work item metadata sprints
-    items.forEach((it) => {
-      if (it.metadata?.sprint) {
-        const s = String(it.metadata.sprint).trim();
-        if (s && s.toLowerCase() !== 'unplanned' && s !== '__none__') {
-          set.add(s);
-        }
-      }
-    });
-
-    const scopedDbSprints = !isAllProjects && currentProjectId
-      ? (dbSprints || []).filter((s) => !s.project_id || s.project_id === currentProjectId)
-      : (dbSprints || []);
-    const mergedDefs = [
-      ...scopedDbSprints,
-      ...(projectSettings.sprint_settings?.sprints || []),
-    ];
-    return sortSprintNames(Array.from(set), mergedDefs);
   }, [items, projectSettings.sprint_settings, dbSprints, isAllProjects, currentProjectId]);
 
   const availableSprintDefs = useMemo<SprintDefinition[]>(() => {
     const map = new Map<string, SprintDefinition>();
 
-    // Relational sprints from tracker.sprints table
-    (dbSprints || []).forEach((s) => {
+    // Relational sprints from tracker.sprints table (project-specific takes precedence over workspace-wide)
+    const sortedDbSprints = [...(dbSprints || [])].sort((a, b) => {
+      const aProj = a.project_id ? 1 : 0;
+      const bProj = b.project_id ? 1 : 0;
+      return aProj - bProj;
+    });
+    sortedDbSprints.forEach((s) => {
       if (!isAllProjects && currentProjectId && s.project_id && s.project_id !== currentProjectId) {
         return;
       }
@@ -874,12 +1070,41 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
           ...(s.metadata || {}),
           ...(existing?.metadata?.summary ? { summary: existing.metadata.summary } : {}),
         };
-        const preservedId = (existing?.id && UUID_REGEX.test(existing.id))
-          ? existing.id
-          : (s.id && UUID_REGEX.test(s.id))
-          ? s.id
-          : existing?.id || s.id;
-        map.set(s.name, existing ? { ...existing, ...s, id: preservedId, metadata: mergedMetadata } : s);
+        const existingInCurrentScope =
+          Boolean(existing?.id) &&
+          (isAllProjects || !currentProjectId || existing?.project_id === currentProjectId);
+        const settingsHasOwnValidId =
+          Boolean(s.id) &&
+          UUID_REGEX.test(s.id) &&
+          (isAllProjects ||
+            !currentProjectId ||
+            !dbSprints.some((dbS) => dbS.id === s.id && !isDbSprintInProjectScope(dbS, currentProjectId)));
+        const preservedId =
+          existingInCurrentScope && existing?.id && UUID_REGEX.test(existing.id)
+            ? existing.id
+            : settingsHasOwnValidId
+            ? s.id
+            : existingInCurrentScope
+            ? existing?.id || s.id
+            : s.id && !dbSprints.some((dbS) => dbS.id === s.id && !isDbSprintInProjectScope(dbS, currentProjectId))
+            ? s.id
+            : s.name;
+        map.set(
+          s.name,
+          existing
+            ? {
+                ...existing,
+                ...s,
+                id: preservedId,
+                project_id: existingInCurrentScope ? existing.project_id : s.project_id || currentProjectId || undefined,
+                start_date: s.start_date !== undefined ? s.start_date : existing.start_date,
+                end_date: s.end_date !== undefined ? s.end_date : existing.end_date,
+                started_at: s.started_at !== undefined ? s.started_at : existing.started_at,
+                ends_at: s.ends_at !== undefined ? s.ends_at : existing.ends_at,
+                metadata: mergedMetadata,
+              }
+            : s
+        );
       }
     });
 
@@ -896,6 +1121,17 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     });
 
     return Array.from(map.values());
+  }, [dbSprints, projectSettings.sprint_settings?.sprints, items, isAllProjects, currentProjectId]);
+
+  // Project-owned editable sprint list (excludes workspace-wide templates from single-project management)
+  const editableSprintDefs = useMemo<SprintDefinition[]>(() => {
+    return collectProjectEditableSprintDefs({
+      dbSprints,
+      settingsSprints: projectSettings.sprint_settings?.sprints || [],
+      items,
+      isAllProjects,
+      currentProjectId,
+    });
   }, [dbSprints, projectSettings.sprint_settings?.sprints, items, isAllProjects, currentProjectId]);
 
   // Preserve project-scoped sprint definitions before name deduplication so All Projects
@@ -939,6 +1175,59 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     if (!hideCompletedSprints) return availableSprints;
     return availableSprints.filter((sprintName) => !completedSprintNameSet.has(sprintName));
   }, [availableSprints, hideCompletedSprints, completedSprintNameSet]);
+
+  const filterDropdownSprints = useMemo(() => {
+    if (!hideCompletedSprints) return availableSprints;
+    return availableSprints.filter(
+      (sprintName) => !completedSprintNameSet.has(sprintName) || sprintName === selectedSprint
+    );
+  }, [availableSprints, hideCompletedSprints, completedSprintNameSet, selectedSprint]);
+
+  const drawerSelectableSprints = useMemo(() => {
+    if (!hideCompletedSprints) return availableSprints;
+    const currentItemSprint = selectedDrawerItem?.metadata?.sprint;
+    return availableSprints.filter(
+      (sprintName) => !completedSprintNameSet.has(sprintName) || sprintName === currentItemSprint
+    );
+  }, [availableSprints, hideCompletedSprints, completedSprintNameSet, selectedDrawerItem?.metadata?.sprint]);
+
+  const isConfiguredWorkspaceSprint = useCallback(
+    (sprintName: string | null | undefined): boolean => {
+      if (!sprintName || sprintName === '__none__') return false;
+      if (dbSprints.some((s) => s.name === sprintName || s.id === sprintName)) return true;
+      if ((projectSettings.sprint_settings?.sprints || []).some((s) => s.name === sprintName || s.id === sprintName)) {
+        return true;
+      }
+      return allProjects.some((p) =>
+        (p.settings?.sprint_settings?.sprints || []).some((s) => s.name === sprintName || s.id === sprintName)
+      );
+    },
+    [dbSprints, projectSettings.sprint_settings?.sprints, allProjects]
+  );
+
+  const isExistingLegacySprintInProject = useCallback(
+    (sprintName: string, targetProjectId: string | null | undefined): boolean => {
+      if (!sprintName || !targetProjectId) return false;
+      const trimmed = sprintName.trim();
+      if (!trimmed) return false;
+      return items.some(
+        (it) =>
+          it.project_id === targetProjectId &&
+          typeof it.metadata?.sprint === 'string' &&
+          it.metadata.sprint.trim() === trimmed
+      );
+    },
+    [items]
+  );
+
+  const getProjectDisplayName = useCallback(
+    (projId: string | null): string => {
+      if (!projId) return 'Unknown project';
+      const found = allProjects.find((p) => p.id === projId || p.slug === projId);
+      return found?.name || found?.slug || projId;
+    },
+    [allProjects]
+  );
 
   // Unified sprint resolution helper: delegates to pure resolveTargetSprint from @/lib/sprint-resolver.
   // Scopes sprint definitions and UUIDs strictly to the target project, avoiding cross-project UUID borrowing.
@@ -1090,6 +1379,9 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     setDismissedBoardDeviationBanner(false);
     lastSprintInitializedProjectRef.current = null;
     hasLoadedColdArchiveRef.current = false;
+    autoColdArchiveAttemptKeyRef.current = null;
+    setColdCount(0);
+    setColdBacklogCount(0);
     lastSyncedAtRef.current = null;
   }, [projectSlug]);
 
@@ -1235,7 +1527,9 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     const seq = ++fetchSeqRef.current;
     const activeKey = `${tenantSlug}:${projectSlug}`;
     const cached = !isOverviewSlug ? getProjectCache(projectSlug, tenantSlug) : undefined;
-    if (!cached || isAllProjects) {
+    // Keep the already-loaded table mounted during same-project refetches (including All Projects mode)
+    const alreadyLoadedSameProject = itemsLoadedKeyRef.current === activeKey;
+    if (!alreadyLoadedSameProject && (!cached || isAllProjects)) {
       setLoading(true);
     }
     setIsRefreshing(true);
@@ -1243,14 +1537,15 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     try {
       let targetProjectId: string | undefined = undefined;
 
-      const coldQuery = hasLoadedColdArchiveRef.current ? '&include_cold_archive=true&include_archived=true' : '';
+      const requestedCold = hasLoadedColdArchiveRef.current;
+      const coldQuery = requestedCold ? '&include_cold_archive=true&include_archived=true' : '';
       const itemsUrl = isAllProjects
         ? `/api/v1/items?all_projects=true&tenant_slug=${tenantSlug}${coldQuery}`
         : `/api/v1/items?project_slug=${projectSlug}&tenant_slug=${tenantSlug}${coldQuery}`;
 
       const sprintsUrl = isAllProjects
         ? `/api/v1/sprints?tenant_slug=${tenantSlug}`
-        : `/api/v1/sprints?project_slug=${projectSlug}&tenant_slug=${tenantSlug}`;
+        : `/api/v1/sprints?project_slug=${projectSlug}&tenant_slug=${tenantSlug}&include_workspace=true`;
 
       const settingsPromise = !isAllProjects
         ? apiFetch(`/api/v1/projects/${projectSlug}/settings`)
@@ -1372,17 +1667,56 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
 
       // 3. Process Work Items
       if (itemsRes.ok) {
+        markTenantSessionAuthorized(tenantSlug);
         const iData = await itemsRes.json();
-        setItems(iData.items || []);
-        setItemsLoadedKey(activeKey);
-        if (iData.latest_at) {
-          lastSyncedAtRef.current = iData.latest_at;
+        const nextItems = dedupeItemsById(iData.items || []);
+        const preserveColdFromRace = !requestedCold && hasLoadedColdArchiveRef.current;
+        if (preserveColdFromRace) {
+          setItems((prev) => mergeColdArchive(prev, nextItems));
+        } else {
+          setItems(nextItems);
         }
-        if (projectSlug && projectSlug !== 'all') {
+        itemsLoadedKeyRef.current = activeKey;
+        setItemsLoadedKey(activeKey);
+        const nextCursor = iData.cursor || iData.latest_at;
+        if (nextCursor) {
+          lastSyncedAtRef.current = nextCursor;
+        }
+        if (tenantSlug && isWorkItemStoreAvailable() && !preserveColdFromRace) {
+          const scope = resolveSyncScope({
+            projectId: isAllProjects ? undefined : targetProjectId,
+            projectSlug: isAllProjects ? undefined : projectSlug,
+            isAllProjects,
+          });
+          void replaceScopeWorkItems(
+            tenantSlug,
+            scope,
+            nextItems,
+            {
+              latest_at: nextCursor || new Date().toISOString(),
+              project_id: isAllProjects ? undefined : targetProjectId || iData.project?.id,
+              project_slug: isAllProjects ? undefined : projectSlug || iData.project?.slug,
+              include_cold_archive: requestedCold,
+              cold_count: typeof iData.cold_count === 'number' ? iData.cold_count : undefined,
+              cold_backlog_count:
+                typeof iData.cold_backlog_count === 'number' ? iData.cold_backlog_count : undefined,
+              has_hydrated_full: true,
+            },
+            isAllProjects ? undefined : targetProjectId || iData.project?.id
+          );
+        }
+        if (isAllProjects && !preserveColdFromRace) {
+          hydratePortfolioProjectCaches(
+            nextItems,
+            iData.latest_at || new Date().toISOString(),
+            tenantSlug,
+            !requestedCold
+          );
+        } else if (projectSlug && projectSlug !== 'all' && !preserveColdFromRace) {
           setProjectCache(
             projectSlug,
             {
-              items: iData.items || [],
+              items: nextItems,
               settings: projectSettingsRef.current || DEFAULT_PROJECT_SETTINGS,
               latestAt: iData.latest_at || new Date().toISOString(),
               tenantSlug,
@@ -1393,11 +1727,33 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
             tenantSlug
           );
         }
-        if (typeof iData.cold_count === 'number') {
-          setColdCount(iData.cold_count);
+        if (preserveColdFromRace) {
+          setColdCount(0);
+          setColdBacklogCount(0);
+        } else {
+          if (typeof iData.cold_count === 'number') {
+            setColdCount(iData.cold_count);
+          }
+          if (typeof iData.cold_backlog_count === 'number') {
+            setColdBacklogCount(iData.cold_backlog_count);
+          }
         }
-      } else if (itemsRes.status === 401) {
-        setFetchError('Session expired. Please sign in again.');
+      } else if (itemsRes.status === 401 || itemsRes.status === 403) {
+        revokeTenantSessionAuthorized(tenantSlug);
+        clearProjectCache();
+        if (tenantSlug && isWorkItemStoreAvailable()) {
+          void clearTenantStore(tenantSlug);
+        }
+        _setItems([]);
+        itemsRef.current = [];
+        itemsLoadedKeyRef.current = null;
+        setItemsLoadedKey(null);
+        setSchemaLoadedKey(null);
+        setFetchError(
+          itemsRes.status === 401
+            ? 'Session expired. Please sign in again.'
+            : 'Unauthorized: You no longer have access to this workspace.'
+        );
       } else {
         const err = await itemsRes.json().catch(() => ({}));
         setFetchError(err.error || `Failed to load items (${itemsRes.status})`);
@@ -1437,6 +1793,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   const loadColdArchive = useCallback(async () => {
     if (isLoadingColdArchive) return;
     setIsLoadingColdArchive(true);
+    autoColdArchiveAttemptKeyRef.current = `${tenantSlug}:${projectSlug}`;
     try {
       const url = isAllProjects
         ? `/api/v1/items?all_projects=true&tenant_slug=${tenantSlug}&include_cold_archive=true&include_archived=true`
@@ -1445,14 +1802,44 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.items)) {
-          setItems((prev) => mergeColdArchive(prev, data.items));
+          setItems((prev) => {
+            const merged = mergeColdArchive(prev, data.items);
+            if (tenantSlug && isWorkItemStoreAvailable()) {
+              const targetId = currentProjectId || allProjectsRef.current.find((p) => p.slug === projectSlug)?.id;
+              const scope = resolveSyncScope({
+                projectId: isAllProjects ? undefined : targetId,
+                projectSlug: isAllProjects ? undefined : projectSlug,
+                isAllProjects,
+              });
+              void replaceScopeWorkItems(
+                tenantSlug,
+                scope,
+                merged,
+                {
+                  latest_at: data.cursor || data.latest_at || lastSyncedAtRef.current || new Date().toISOString(),
+                  project_id: isAllProjects ? undefined : targetId || data.project?.id,
+                  project_slug: isAllProjects ? undefined : projectSlug || data.project?.slug,
+                  include_cold_archive: true,
+                  cold_count: 0,
+                  cold_backlog_count: 0,
+                  has_hydrated_full: true,
+                },
+                isAllProjects ? undefined : targetId || data.project?.id
+              );
+            }
+            return merged;
+          });
           setColdCount(0);
+          setColdBacklogCount(0);
           hasLoadedColdArchiveRef.current = true;
         }
-        if (data.latest_at) {
-          lastSyncedAtRef.current = data.latest_at;
+        if (data.cursor || data.latest_at) {
+          lastSyncedAtRef.current = data.cursor || data.latest_at;
         }
       }
+    } catch (err) {
+      // Preserve coldCount so the manual load button remains available for retry.
+      console.error('Failed to load cold archive:', err);
     } finally {
       setIsLoadingColdArchive(false);
     }
@@ -1461,22 +1848,19 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   const handleLazyLoadSprint = useCallback(
     async (sprintIdentifier: string) => {
       try {
-        let targetProjectSlug = projectSlug;
+        let sprintTarget = sprintIdentifier;
         if (isAllProjects) {
           const targetDef = availableSprintDefs.find(
             (s) => s.id === sprintIdentifier || s.name === sprintIdentifier
           );
-          if (targetDef?.project_id) {
-            const matchedProj = allProjects.find((p) => p.id === targetDef.project_id);
-            if (matchedProj?.slug) {
-              targetProjectSlug = matchedProj.slug;
-            }
+          if (targetDef?.name) {
+            sprintTarget = targetDef.name;
           }
         }
 
-        const url = isAllProjects && targetProjectSlug === projectSlug
-          ? `/api/v1/items?all_projects=true&tenant_slug=${tenantSlug}&sprint_id=${encodeURIComponent(sprintIdentifier)}&include_cold_archive=true`
-          : `/api/v1/items?project_slug=${targetProjectSlug}&tenant_slug=${tenantSlug}&sprint_id=${encodeURIComponent(sprintIdentifier)}&include_cold_archive=true`;
+        const url = isAllProjects
+          ? `/api/v1/items?all_projects=true&tenant_slug=${tenantSlug}&sprint_id=${encodeURIComponent(sprintTarget)}&include_cold_archive=true&include_archived=true`
+          : `/api/v1/items?project_slug=${projectSlug}&tenant_slug=${tenantSlug}&sprint_id=${encodeURIComponent(sprintTarget)}&include_cold_archive=true&include_archived=true`;
         const res = await apiFetch(url);
         if (res.ok) {
           const data = await res.json();
@@ -1488,8 +1872,33 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         console.error('Failed to lazy load sprint items:', err);
       }
     },
-    [apiFetch, isAllProjects, projectSlug, tenantSlug, availableSprintDefs, allProjects]
+    [apiFetch, isAllProjects, projectSlug, tenantSlug, availableSprintDefs]
   );
+
+  // Automatically hydrate cold-archived historical items when viewing completed sprints in Sprint Planning
+  useEffect(() => {
+    const activeKey = `${tenantSlug}:${projectSlug}`;
+    if (
+      activeTab === 'sprint' &&
+      !hideCompletedSprints &&
+      coldCount > 0 &&
+      !hasLoadedColdArchiveRef.current &&
+      autoColdArchiveAttemptKeyRef.current !== activeKey &&
+      !isLoadingColdArchive &&
+      itemsLoadedKey === activeKey
+    ) {
+      loadColdArchive();
+    }
+  }, [
+    activeTab,
+    hideCompletedSprints,
+    coldCount,
+    isLoadingColdArchive,
+    itemsLoadedKey,
+    tenantSlug,
+    projectSlug,
+    loadColdArchive,
+  ]);
 
   const pollDelta = useCallback(async () => {
     if (!lastSyncedAtRef.current || isPollingDeltaRef.current) return;
@@ -1498,11 +1907,12 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     try {
       const syncedAt = lastSyncedAtRef.current;
       const targetId = currentProjectId || allProjectsRef.current.find((p) => p.slug === projectSlug)?.id;
+      const coldQuery = hasLoadedColdArchiveRef.current ? '&include_cold_archive=true&include_archived=true' : '';
       const url = isAllProjects
-        ? `/api/v1/items?all_projects=true&tenant_slug=${tenantSlug}&updated_since=${encodeURIComponent(syncedAt)}`
+        ? `/api/v1/items?all_projects=true&tenant_slug=${tenantSlug}&updated_since=${encodeURIComponent(syncedAt)}${coldQuery}`
         : targetId
-        ? `/api/v1/items?project_id=${targetId}&tenant_slug=${tenantSlug}&updated_since=${encodeURIComponent(syncedAt)}`
-        : `/api/v1/items?project_slug=${projectSlug}&tenant_slug=${tenantSlug}&updated_since=${encodeURIComponent(syncedAt)}`;
+        ? `/api/v1/items?project_id=${targetId}&tenant_slug=${tenantSlug}&updated_since=${encodeURIComponent(syncedAt)}${coldQuery}`
+        : `/api/v1/items?project_slug=${projectSlug}&tenant_slug=${tenantSlug}&updated_since=${encodeURIComponent(syncedAt)}${coldQuery}`;
 
       const res = await fetch(url, {
         credentials: 'include',
@@ -1519,9 +1929,35 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       if (res.ok) {
         const data = await res.json();
         if (data.is_delta) {
-          setItems((prev) => reconcileDelta(prev, data.items || [], data.deleted_ids || []));
-          if (data.latest_at) {
-            lastSyncedAtRef.current = data.latest_at;
+          const deltaItems = data.items || [];
+          const deletedIds = Array.from(
+            new Set([
+              ...(data.deleted_ids || []),
+              ...(data.tombstone_ids || []),
+              ...(data.evicted_ids || []),
+            ])
+          );
+          const nextCursor = data.cursor || data.latest_at;
+          if (tenantSlug && isWorkItemStoreAvailable()) {
+            const scope = resolveSyncScope({
+              projectId: isAllProjects ? undefined : targetId,
+              projectSlug: isAllProjects ? undefined : projectSlug,
+              isAllProjects,
+            });
+            void applyDeltaToStore(tenantSlug, scope, {
+              items: deltaItems,
+              deleted_ids: deletedIds,
+              tombstone_ids: Array.isArray(data.tombstone_ids) ? data.tombstone_ids : undefined,
+              evicted_ids: Array.isArray(data.evicted_ids) ? data.evicted_ids : undefined,
+              latest_at: nextCursor || syncedAt,
+              project_id: isAllProjects ? undefined : targetId || data.project?.id,
+              project_slug: isAllProjects ? undefined : projectSlug || data.project?.slug,
+              include_cold_archive: hasLoadedColdArchiveRef.current,
+            });
+          }
+          setItems((prev) => reconcileDelta(prev, deltaItems, deletedIds));
+          if (nextCursor) {
+            lastSyncedAtRef.current = nextCursor;
           }
         }
       }
@@ -1602,8 +2038,11 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   }, [fetchData]);
 
   useEffect(() => {
+    // In portfolio overview mode, fetchData() already loads all_projects=true items
+    // and hydrates per-project caches, so skip firing a duplicate concurrent preload.
+    if (isOverviewSlug) return;
     preloadPortfolioItems(tenantSlug);
-  }, [tenantSlug]);
+  }, [tenantSlug, isOverviewSlug]);
 
   const isCompleteStatus = useCallback((statusId: string) => {
     const norm = (statusId || '').toLowerCase().trim();
@@ -1684,113 +2123,66 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       itemId: string,
       newStatus: string,
       prevOrder?: number,
-      nextOrder?: number
-    ) => {
-      const item = items.find((i) => i.id === itemId);
-      if (!item) return;
-
-      const effectiveSettings = getItemProjectSettings(item);
-      const guardResult = validateTransitionGuards(item, newStatus, effectiveSettings);
-      if (!guardResult.allowed) {
-        triggerGuardRejection(
-          itemId,
-          newStatus,
-          guardResult.errors,
-          effectiveSettings?.statuses || projectSettings.statuses
-        );
-        return;
+      nextOrder?: number,
+      options?: {
+        override_guard?: boolean;
+        override_capacity?: boolean;
+        onSuccess?: () => Promise<void> | void;
       }
+    ): Promise<boolean> =>
+      executeWorkspaceStatusChange({
+        itemId,
+        newStatus,
+        prevOrder,
+        nextOrder,
+        options,
+        items,
+        itemsRef,
+        setItems,
+        apiFetch,
+        isWorkspaceAdmin,
+        getItemProjectSettings,
+        defaultStatuses: projectSettings.statuses,
+        triggerGuardRejection,
+        setMutationErrorToast,
+        setPendingCapacityRetry,
+        setMutationWarningToast,
+        invalidateCapacityRetryForItem,
+        setGuardRejectedItemIds,
+        onItemCompletedWithParent: (completedItem, statusValue, currentItems) => {
+          if (isCompleteStatus(statusValue) && completedItem.parent_id) {
+            const parentItem = currentItems.find((p) => p.id === completedItem.parent_id);
+            if (parentItem && !isCompleteStatus(parentItem.status)) {
+              const siblingChildren = currentItems.filter(
+                (c) => c.parent_id === parentItem.id && c.id !== completedItem.id
+              );
+              const allSiblingsComplete =
+                siblingChildren.length === 0 ||
+                siblingChildren.every((c) => isCompleteStatus(c.status));
 
-      let newOrder = item.order_index;
-      if (prevOrder !== undefined || nextOrder !== undefined) {
-        newOrder = calculateOrderIndex(prevOrder, nextOrder);
-      }
-
-      setItems((prev) =>
-        prev
-          .map((it) =>
-            it.id === itemId ? { ...it, status: newStatus, order_index: newOrder } : it
-          )
-          .sort((a, b) => a.order_index - b.order_index)
-      );
-
-      try {
-        const res = await apiFetch('/api/v1/items', {
-          method: 'PATCH',
-          body: JSON.stringify({
-            id: itemId,
-            status: newStatus,
-            prev_order: prevOrder,
-            next_order: nextOrder,
-          }),
-        });
-        if (!res.ok) {
-          const errData = await res.json().catch(() => ({}));
-          // Smoothly revert the card's column placement without a full page refresh
-          setItems((prev) =>
-            prev
-              .map((it) =>
-                it.id === itemId
-                  ? { ...it, status: item.status, order_index: item.order_index }
-                  : it
-              )
-              .sort((a, b) => a.order_index - b.order_index)
-          );
-
-          if (errData.code === 'GUARD_REJECTED') {
-            triggerGuardRejection(
-              itemId,
-              newStatus,
-              errData.errors || errData.error,
-              effectiveSettings?.statuses || projectSettings.statuses
-            );
-          } else {
-            fetchData();
-          }
-          return;
-        }
-
-        if (isCompleteStatus(newStatus) && item.parent_id) {
-          const parentItem = items.find((p) => p.id === item.parent_id);
-          if (parentItem && !isCompleteStatus(parentItem.status)) {
-            const siblingChildren = items.filter(
-              (c) => c.parent_id === parentItem.id && c.id !== item.id
-            );
-            const allSiblingsComplete =
-              siblingChildren.length === 0 ||
-              siblingChildren.every((c) => isCompleteStatus(c.status));
-
-            if (allSiblingsComplete) {
-              setCascadePromptState({
-                type: 'advance_parent_to_complete',
-                targetItem: parentItem,
-                relatedItems: [item, ...siblingChildren],
-                targetStatus: newStatus,
-              });
+              if (allSiblingsComplete) {
+                setCascadePromptState({
+                  type: 'advance_parent_to_complete',
+                  targetItem: parentItem,
+                  relatedItems: [completedItem, ...siblingChildren],
+                  targetStatus: statusValue,
+                });
+              }
             }
           }
-        }
-      } catch {
-        setItems((prev) =>
-          prev
-            .map((it) =>
-              it.id === itemId
-                ? { ...it, status: item.status, order_index: item.order_index }
-                : it
-            )
-            .sort((a, b) => a.order_index - b.order_index)
-        );
-        fetchData();
-      }
-    },
+        },
+      }),
     [
       items,
       apiFetch,
-      fetchData,
       isCompleteStatus,
       getItemProjectSettings,
       projectSettings.statuses,
       triggerGuardRejection,
+      isWorkspaceAdmin,
+      invalidateCapacityRetryForItem,
+      setMutationErrorToast,
+      setPendingCapacityRetry,
     ]
   );
 
@@ -1859,6 +2251,9 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     sprintName: string;
     requiredEjectionPoints: number;
     availableUnstartedItems: WorkItem[];
+    allSprintItems?: WorkItem[];
+    committedPoints?: number;
+    enteringItems?: WorkItem[];
   } | null>(null);
 
   const handleConfirmGuardrailSwap = async (ejectedItemIds: string[]) => {
@@ -1909,12 +2304,24 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     const targetSprintName = isMovingToBacklog ? null : newSprint;
 
     if (targetSprintName) {
+      const targetProjectIdsForMove = new Set(mutableItems.map((it) => it.project_id).filter(Boolean));
+      const singleProjectIdForMove =
+        targetProjectIdsForMove.size === 1 ? Array.from(targetProjectIdsForMove)[0] : null;
+      const isLegacySameProject =
+        Boolean(singleProjectIdForMove) &&
+        !isConfiguredWorkspaceSprint(targetSprintName) &&
+        isExistingLegacySprintInProject(targetSprintName, singleProjectIdForMove);
       const validation = validateSprintMoveIntake({
         itemsToMove: mutableItems,
         allItems: items,
         targetSprintName,
         resolveTargetSprint: resolveTargetSprintCallback,
         getProjectSettings: getItemProjectSettings,
+        requireTargetSprint:
+          (isAllProjects && !isLegacySameProject) ||
+          targetProjectIdsForMove.size > 1 ||
+          isConfiguredWorkspaceSprint(targetSprintName),
+        getProjectName: getProjectDisplayName,
       });
 
       if (!validation.ok) {
@@ -2061,6 +2468,9 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       }
     }
 
+    const previousType = item.item_type;
+    const previousParentId = item.parent_id;
+
     setItems((prev) =>
       prev.map((it) =>
         it.id === itemId ? { ...it, item_type: newType, parent_id: newParentId } : it
@@ -2071,35 +2481,52 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         method: 'PATCH',
         body: JSON.stringify({ id: itemId, item_type: newType, parent_id: newParentId }),
       });
-      if (!res.ok) fetchData();
-    } catch {
-      fetchData();
+      if (!res.ok) {
+        const parsedErr = await parseItemMutationError(res, 'Failed to update item type');
+        setItems((prev) =>
+          prev.map((it) =>
+            it.id === itemId ? { ...it, item_type: previousType, parent_id: previousParentId } : it
+          )
+        );
+        setMutationErrorToast(parsedErr);
+      } else {
+        invalidateCapacityRetryForItem(itemId);
+      }
+    } catch (err) {
+      setItems((prev) =>
+        prev.map((it) =>
+          it.id === itemId ? { ...it, item_type: previousType, parent_id: previousParentId } : it
+        )
+      );
+      setMutationErrorToast(toItemMutationError(err, 'Network error updating item type'));
     }
   };
 
-  const handleTreeUpdateAssignee = async (itemId: string, newAssignee: string | null) => {
-    const item = items.find((it) => it.id === itemId);
-    if (!item) return;
-
-    if (isItemImmutableDueToCompletedSprint(item, getItemProjectSettings(item), availableSprintDefs)) {
-      setBulkToast('Completed items in closed sprints are immutable.');
-      setTimeout(() => setBulkToast(null), 3000);
-      return;
-    }
-
-    setItems((prev) =>
-      prev.map((it) => (it.id === itemId ? { ...it, assignee: newAssignee } : it))
-    );
-
-    try {
-      const res = await apiFetch('/api/v1/items', {
-        method: 'PATCH',
-        body: JSON.stringify({ id: itemId, assignee: newAssignee }),
-      });
-      if (!res.ok) fetchData();
-    } catch {
-      fetchData();
-    }
+  const handleTreeUpdateAssignee = async (
+    itemId: string,
+    newAssignee: string | null,
+    options?: { override_guard?: boolean; override_capacity?: boolean }
+  ) => {
+    await executeWorkspaceAssigneeMutation({
+      itemId,
+      newAssignee,
+      options,
+      items: itemsRef.current,
+      setItems,
+      apiFetch,
+      isWorkspaceAdmin,
+      isImmutableItem: (it) =>
+        isItemImmutableDueToCompletedSprint(it, getItemProjectSettings(it), availableSprintDefs),
+      onImmutable: () => {
+        setBulkToast('Completed items in closed sprints are immutable.');
+        setTimeout(() => setBulkToast(null), 3000);
+      },
+      setMutationErrorToast,
+      setPendingCapacityRetry,
+      onWarnings: (warnings) => setMutationWarningToast(warnings),
+      tenantSlug,
+      currentProjectId,
+    });
   };
 
   const handleTreeCreateChild = async (parentId: string, title: string, itemType: string) => {
@@ -2188,8 +2615,13 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
             prev_order: prevRoot?.order_index,
           }),
         });
-        if (!res.ok) fetchData();
-      } catch {
+        if (!res.ok) {
+          const parsedErr = await parseItemMutationError(res, 'Failed to move item');
+          setMutationErrorToast(parsedErr);
+          fetchData();
+        }
+      } catch (err) {
+        setMutationErrorToast(toItemMutationError(err, 'Network error moving item'));
         fetchData();
       }
       return;
@@ -2250,8 +2682,13 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
             prev_order: prevChild?.order_index,
           }),
         });
-        if (!res.ok) fetchData();
-      } catch {
+        if (!res.ok) {
+          const parsedErr = await parseItemMutationError(res, 'Failed to reparent item');
+          setMutationErrorToast(parsedErr);
+          fetchData();
+        }
+      } catch (err) {
+        setMutationErrorToast(toItemMutationError(err, 'Network error reparenting item'));
         fetchData();
       }
     } else {
@@ -2311,15 +2748,23 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
             next_order: nextOrder,
           }),
         });
-        if (!res.ok) fetchData();
-      } catch {
+        if (!res.ok) {
+          const parsedErr = await parseItemMutationError(res, 'Failed to reorder item');
+          setMutationErrorToast(parsedErr);
+          fetchData();
+        }
+      } catch (err) {
+        setMutationErrorToast(toItemMutationError(err, 'Network error reordering item'));
         fetchData();
       }
     }
   };
 
-  const handleSaveModalItem = async (itemId: string, updates: Partial<WorkItem>) => {
-    return saveModalItem({
+  const handleSaveModalItem = async (
+    itemId: string,
+    updates: Partial<WorkItem> & { override_guard?: boolean; override_capacity?: boolean }
+  ) => {
+    await saveModalItem({
       itemId,
       updates,
       items,
@@ -2331,9 +2776,11 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       setItems,
       setEditingItem,
       setBulkToast,
+      onWarnings: (warnings) => setMutationWarningToast(warnings),
       fetchData,
       apiFetch,
     });
+    invalidateCapacityRetryForItem(itemId);
   };
 
   const handleDeleteItem = async (itemId: string): Promise<boolean> => {
@@ -2350,26 +2797,51 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         body: JSON.stringify({ id: itemId }),
       });
       if (!res.ok) {
+        const parsedErr = await parseItemMutationError(res, 'Failed to delete item');
+        setMutationErrorToast(parsedErr);
         fetchData();
         broadcastItemMutation({ type: 'ITEMS_REFRESH', tenantSlug, projectId: currentProjectId, projectSlug });
         return false;
       }
+      invalidateCapacityRetryForItem(itemId);
       broadcastItemMutation({ type: 'ITEM_DELETED', itemId, tenantSlug, projectId: currentProjectId });
       return true;
-    } catch {
+    } catch (err) {
+      setMutationErrorToast(toItemMutationError(err, 'Network error deleting item'));
       fetchData();
       broadcastItemMutation({ type: 'ITEMS_REFRESH', tenantSlug, projectId: currentProjectId, projectSlug });
       return false;
     }
   };
 
-  const handleSaveSprints = async (sprints: SprintDefinition[]) => {
+  const handleSaveSprints = async (
+    sprints: SprintDefinition[],
+    options?: { alreadySyncedSprintIds?: Set<string> }
+  ) => {
     if (isReadOnly) return;
+    const currentProj = allProjects.find((p) => p.slug === projectSlug);
+    const scopedProjectId = !isAllProjects ? (currentProj?.id ?? currentProjectId) : undefined;
+
+    // Strip out-of-scope relational IDs (e.g. workspace-wide templates) so project writes never mutate shared sprints
+    const sanitizedSprints = sprints.map((s) => {
+      const outOfScopeMatch = s.id
+        ? dbSprints.find((dbS) => dbS.id === s.id && !isDbSprintInProjectScope(dbS, scopedProjectId))
+        : undefined;
+      if (outOfScopeMatch) {
+        return {
+          ...s,
+          id: s.name,
+          project_id: scopedProjectId,
+        };
+      }
+      return s;
+    });
+
     const newSettings: ProjectSettings = normalizeProjectSettings({
       ...projectSettings,
       sprint_settings: {
         ...projectSettings.sprint_settings,
-        sprints,
+        sprints: sanitizedSprints,
       },
     });
     setProjectSettings(newSettings);
@@ -2383,15 +2855,13 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         const errJson = await res.json().catch(() => ({}));
         throw new Error(errJson.error || `Failed to save sprint settings (${res.status})`);
       } else {
-        // Synchronize with tracker.sprints table
-        const currentProj = allProjects.find((p) => p.slug === projectSlug);
-        const scopedProjectId = currentProj?.id;
-
-        // 1. Delete sprints removed from the sprint list
+        // Synchronize with tracker.sprints table strictly within target project scope
+        const alreadySynced = options?.alreadySyncedSprintIds;
         const toDelete = dbSprints.filter(
           (dbS) =>
-            (scopedProjectId ? dbS.project_id === scopedProjectId : !dbS.project_id) &&
-            !sprints.some((s) => s.id === dbS.id || s.name === dbS.name)
+            isDbSprintInProjectScope(dbS, scopedProjectId) &&
+            !alreadySynced?.has(dbS.id) &&
+            !sanitizedSprints.some((s) => s.id === dbS.id || s.name === dbS.name)
         );
         for (const sDel of toDelete) {
           const delRes = await deleteSprintAction(tenantSlug, sDel.id);
@@ -2401,23 +2871,17 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         }
 
         // 2. Synchronize active and modified sprints
-        for (const s of sprints) {
+        for (const s of sanitizedSprints) {
+          if (s.id && alreadySynced?.has(s.id)) {
+            continue;
+          }
           const resolvedStartedAt =
             s.start_date !== undefined ? (s.start_date || null) : (s.started_at || null);
           const resolvedEndsAt =
             s.end_date !== undefined ? (s.end_date || null) : (s.ends_at || null);
 
-          const targetProjectId = scopedProjectId || s.project_id;
-          const existingInDb = dbSprints.find((dbS) => {
-            if (s.id && dbS.id === s.id) return true;
-            if (dbS.name === s.name) {
-              if (targetProjectId) {
-                return dbS.project_id === targetProjectId;
-              }
-              return !dbS.project_id;
-            }
-            return false;
-          });
+          const targetProjectId = scopedProjectId ?? s.project_id;
+          const existingInDb = findProjectScopedDbSprint(dbSprints, s, targetProjectId);
           if (existingInDb) {
             const updateRes = await updateSprintAction(tenantSlug, existingInDb.id, {
               name: s.name,
@@ -2435,7 +2899,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
             const createRes = await createSprintAction(tenantSlug, {
               name: s.name,
               goal: s.goal || null,
-              project_id: currentProj?.id,
+              project_id: scopedProjectId,
               status: s.status,
               is_active: s.status === 'active',
               started_at: resolvedStartedAt,
@@ -2461,119 +2925,84 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
 
   const handleUpdateField = async (
     id: string,
-    updates: Partial<WorkItem> & { metadata?: Record<string, any> }
-  ) => {
-    const originalItem = items.find((it) => it.id === id);
-    if (!originalItem) return;
-
-    if (updates.status && updates.status !== originalItem.status) {
-      const effectiveSettings = getItemProjectSettings(originalItem);
-      const hypotheticalItem = {
-        ...originalItem,
-        ...updates,
-        metadata: {
-          ...(originalItem.metadata || {}),
-          ...(updates.metadata || {}),
-        },
-      };
-      const guardResult = validateTransitionGuards(
-        hypotheticalItem,
-        updates.status,
-        effectiveSettings
-      );
-      if (!guardResult.allowed) {
-        triggerGuardRejection(
-          id,
-          updates.status,
-          guardResult.errors,
-          effectiveSettings?.statuses || projectSettings.statuses
-        );
-        return;
+    updates: Partial<WorkItem> & {
+      metadata?: Record<string, any>;
+      override_guard?: boolean;
+      override_capacity?: boolean;
+    }
+  ): Promise<WorkItem | void> => {
+    const fallbackItem =
+      inspectorItemsRef.current.get(id) ||
+      (selectedDrawerItem?.id === id ? selectedDrawerItem : undefined);
+    const updatedItem = await executeWorkspaceFieldMutation({
+      id,
+      updates,
+      items: itemsRef.current,
+      fallbackItem,
+      setItems,
+      apiFetch,
+      getItemProjectSettings,
+      defaultStatuses: projectSettings.statuses,
+      triggerGuardRejection,
+      invalidateCapacityRetryForItem,
+      onWarnings: (warnings) => setMutationWarningToast(warnings),
+      fetchData,
+      tenantSlug,
+      currentProjectId,
+    });
+    if (updatedItem) {
+      inspectorItemsRef.current.set(id, updatedItem);
+      if (selectedDrawerItem?.id === id && !itemsRef.current.some((it) => it.id === id)) {
+        selectDrawerItem(updatedItem);
       }
     }
-
-    setItems((prev) =>
-      prev.map((it) => (it.id === id ? { ...it, ...updates } : it))
-    );
-
-    const rollbackItemUpdates = (it: WorkItem): WorkItem => {
-      if (!originalItem || it.id !== id) return it;
-      const rolledBack = { ...it };
-      for (const key of Object.keys(updates) as (keyof WorkItem)[]) {
-        if (key === 'metadata') {
-          rolledBack.metadata = originalItem.metadata;
-        } else {
-          (rolledBack as any)[key] = originalItem[key];
-        }
-      }
-      return rolledBack;
-    };
-
-    try {
-      const res = await apiFetch('/api/v1/items', {
-        method: 'PATCH',
-        body: JSON.stringify({ id, ...updates }),
-      });
-      if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        if (originalItem) {
-          setItems((prev) => prev.map(rollbackItemUpdates));
-        }
-        if (errJson.code === 'GUARD_REJECTED') {
-          const effectiveSettings = getItemProjectSettings(originalItem);
-          const targetStatus = updates.status || originalItem.status;
-          triggerGuardRejection(
-            id,
-            targetStatus,
-            errJson.errors || errJson.error,
-            effectiveSettings?.statuses || projectSettings.statuses
-          );
-          return;
-        }
-        fetchData();
-        throw new Error(errJson.error || `Failed to update item (${res.status})`);
-      }
-      broadcastItemMutation({
-        type: 'ITEM_UPDATED',
-        itemId: id,
-        updates,
-        tenantSlug,
-        projectId: currentProjectId,
-      });
-    } catch (err: any) {
-      if (originalItem) {
-        setItems((prev) => prev.map(rollbackItemUpdates));
-      }
-      fetchData();
-      throw err;
-    }
+    return updatedItem;
   };
 
   const handleSaveSprintLifecycle = async (sprintData: Partial<SprintDefinition>) => {
     try {
       if (!sprintData.name) return;
       const currentProj = allProjects.find((p) => p.slug === projectSlug);
+      const scopedProjectId = !isAllProjects ? (currentProj?.id ?? currentProjectId) : undefined;
       const isNew = !sprintData.id || sprintData.id === 'new';
 
-      let resolvedSprintId = sprintData.id;
+      if (!isNew && scopedProjectId) {
+        const matchedDb = dbSprints.find((dbS) => dbS.id === sprintData.id);
+        if (
+          (matchedDb && !isDbSprintInProjectScope(matchedDb, scopedProjectId)) ||
+          sprintData.project_id === null
+        ) {
+          throw new Error(
+            'Workspace-wide sprint templates cannot be edited from a single project.'
+          );
+        }
+      }
 
-      if (isNew) {
-        const createRes = await createSprintAction(tenantSlug, {
+      let resolvedSprintId = sprintData.id;
+      const existingScopedDb = !isNew
+        ? findProjectScopedDbSprint(
+            dbSprints,
+            { id: sprintData.id || '', name: sprintData.name },
+            scopedProjectId
+          )
+        : undefined;
+
+      if (existingScopedDb) {
+        const updateRes = await updateSprintAction(tenantSlug, existingScopedDb.id, {
           name: sprintData.name,
           goal: sprintData.goal,
-          project_id: currentProj?.id,
           status: sprintData.status,
           is_active: sprintData.is_active,
           started_at: sprintData.started_at,
           ends_at: sprintData.ends_at,
           committed_points: sprintData.committed_points,
         });
-        if (!createRes.success || !createRes.data) {
-          throw new Error(createRes.error || 'Failed to create sprint');
+        if (!updateRes.success) {
+          throw new Error(updateRes.error || 'Failed to update sprint');
         }
-        resolvedSprintId = createRes.data.id;
-      } else {
-        const updateRes = await updateSprintAction(tenantSlug, sprintData.id as string, {
+        resolvedSprintId = existingScopedDb.id;
+      } else if (!isNew && sprintData.id && UUID_REGEX.test(sprintData.id)) {
+        const updateRes = await updateSprintAction(tenantSlug, sprintData.id, {
           name: sprintData.name,
           goal: sprintData.goal,
           status: sprintData.status,
@@ -2589,7 +3018,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
             const createRes = await createSprintAction(tenantSlug, {
               name: sprintData.name,
               goal: sprintData.goal,
-              project_id: currentProj?.id,
+              project_id: scopedProjectId,
               status: sprintData.status,
               is_active: sprintData.is_active,
               started_at: sprintData.started_at,
@@ -2605,6 +3034,22 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
             throw new Error(updateRes.error || 'Failed to update sprint');
           }
         }
+      } else {
+        // New sprint or confirmed settings-only sprint with non-UUID identifier: create directly
+        const createRes = await createSprintAction(tenantSlug, {
+          name: sprintData.name,
+          goal: sprintData.goal,
+          project_id: scopedProjectId,
+          status: sprintData.status,
+          is_active: sprintData.is_active,
+          started_at: sprintData.started_at,
+          ends_at: sprintData.ends_at,
+          committed_points: sprintData.committed_points,
+        });
+        if (!createRes.success || !createRes.data) {
+          throw new Error(createRes.error || 'Failed to create sprint in relational storage');
+        }
+        resolvedSprintId = createRes.data.id;
       }
 
       const existing = [...(projectSettings.sprint_settings?.sprints || [])];
@@ -2636,7 +3081,11 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         existing.push(updatedSprintDef);
       }
 
-      await handleSaveSprints(existing);
+      const syncedIds =
+        resolvedSprintId && resolvedSprintId !== 'new'
+          ? new Set([resolvedSprintId])
+          : undefined;
+      await handleSaveSprints(existing, syncedIds ? { alreadySyncedSprintIds: syncedIds } : undefined);
       await fetchData();
     } catch (err: any) {
       console.error('Failed to save sprint:', err);
@@ -2646,6 +3095,17 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
 
   const handleDeleteSprintLifecycle = async (sprintId: string) => {
     try {
+      const currentProj = allProjects.find((p) => p.slug === projectSlug);
+      const scopedProjectId = !isAllProjects ? (currentProj?.id ?? currentProjectId) : undefined;
+      if (scopedProjectId) {
+        const matchedDb = dbSprints.find((dbS) => dbS.id === sprintId || dbS.name === sprintId);
+        if (matchedDb && !isDbSprintInProjectScope(matchedDb, scopedProjectId)) {
+          throw new Error(
+            'Workspace-wide sprint templates cannot be deleted from a single project.'
+          );
+        }
+      }
+
       const targetSprint =
         (projectSettings.sprint_settings?.sprints || []).find(
           (s) => s.id === sprintId || s.name === sprintId
@@ -2800,14 +3260,26 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
 
     const isMovingToBacklog = !targetSprint || targetSprint === '__none__';
     const targetSprintName = isMovingToBacklog ? null : targetSprint;
+    const targetProjectIds = new Set(mutableItems.map((it) => it.project_id).filter(Boolean));
 
     if (targetSprintName) {
+      const singleProjectIdForMove =
+        targetProjectIds.size === 1 ? Array.from(targetProjectIds)[0] : null;
+      const isLegacySameProject =
+        Boolean(singleProjectIdForMove) &&
+        !isConfiguredWorkspaceSprint(targetSprintName) &&
+        isExistingLegacySprintInProject(targetSprintName, singleProjectIdForMove);
       const validation = validateSprintMoveIntake({
         itemsToMove: mutableItems,
         allItems: items,
         targetSprintName,
         resolveTargetSprint: resolveTargetSprintCallback,
         getProjectSettings: getItemProjectSettings,
+        requireTargetSprint:
+          (isAllProjects && !isLegacySameProject) ||
+          targetProjectIds.size > 1 ||
+          isConfiguredWorkspaceSprint(targetSprintName),
+        getProjectName: getProjectDisplayName,
       });
       if (!validation.ok) {
         if (validation.overflow) {
@@ -2822,7 +3294,6 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       }
     }
 
-    const targetProjectIds = new Set(mutableItems.map((it) => it.project_id).filter(Boolean));
     const isSingleProject = targetProjectIds.size === 1;
     const singleProjectId = isSingleProject ? Array.from(targetProjectIds)[0] : null;
 
@@ -2926,6 +3397,11 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       }
 
       const data = await res.json().catch(() => ({}));
+      if (data?.success === false || (typeof data?.updated_count === 'number' && data.updated_count === 0)) {
+        setBulkToast(`Failed to move sprint: ${data?.error || 'No items were updated.'}`);
+        setTimeout(() => setBulkToast(null), 4000);
+        return;
+      }
       const returnedItems: WorkItem[] = Array.isArray(data?.items) ? data.items : [];
       const returnedItemMap = new Map<string, WorkItem>(returnedItems.map((it: WorkItem) => [it.id, it]));
 
@@ -3058,8 +3534,11 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     }
   };
 
-  const handleBulkSetStatus = async (targetStatus: string) => {
-    const selectedList = items.filter((it) => selectedItemIds.has(it.id));
+  const handleBulkSetStatus = async (
+    targetStatus: string,
+    options?: { override_guard?: boolean }
+  ) => {
+    const selectedList = itemsRef.current.filter((it) => selectedItemIds.has(it.id));
     const mutableItems = selectedList.filter(
       (it) => !isItemImmutableDueToCompletedSprint(it, projectSettings, availableSprintDefs)
     );
@@ -3073,7 +3552,14 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
 
     const mutableIds = mutableItems.map((it) => it.id);
     const idSet = new Set(mutableIds);
+    const previousStatuses = new Map(mutableItems.map((it) => [it.id, it.status]));
+    const expectedSnapshots = Object.fromEntries(
+      mutableItems.map((it) => [it.id, captureCapacityRetrySnapshot(it)])
+    );
 
+    setMutationErrorToast(null);
+    setPendingCapacityRetry(null);
+    setMutationWarningToast(null);
     setItems((prev) =>
       prev.map((it) => (idSet.has(it.id) ? { ...it, status: targetStatus } : it))
     );
@@ -3085,45 +3571,75 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         body: JSON.stringify({
           ids: mutableIds,
           updates: { status: targetStatus },
+          ...(options?.override_guard ? { override_guard: true } : {}),
         }),
       });
       if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        if (err.code === 'GUARD_REJECTED') {
+        const parsedErr = await parseItemMutationError(res, 'Failed to update status');
+        setItems((prev) =>
+          prev.map((it) =>
+            previousStatuses.has(it.id) ? { ...it, status: previousStatuses.get(it.id)! } : it
+          )
+        );
+        if (parsedErr.code === 'GUARD_REJECTED' && !(parsedErr.overridable === true && isWorkspaceAdmin)) {
           const msg = formatGuardRejectionMessage(
             targetStatus,
-            err.errors || err.error,
+            parsedErr.errors || parsedErr.error,
             projectSettings.statuses
           );
           setGuardToast({
             message: msg,
-            errors: Array.isArray(err.errors) ? err.errors : undefined,
+            errors: Array.isArray(parsedErr.errors) ? parsedErr.errors : undefined,
           });
           setGuardRejectedItemIds(new Set(mutableIds));
           setTimeout(() => {
             setGuardRejectedItemIds(new Set());
           }, 3000);
         } else {
-          setBulkToast(`Failed to update status: ${err.error || 'Server rejected update'}`);
-          setTimeout(() => setBulkToast(null), 4000);
+          setMutationErrorToast(parsedErr);
+          if (parsedErr.overridable === true && isWorkspaceAdmin) {
+            setPendingCapacityRetry({
+              itemId: mutableIds[0],
+              itemIds: mutableIds,
+              kind: 'bulk_status',
+              expectedSnapshot: expectedSnapshots[mutableIds[0]],
+              expectedSnapshots,
+              retry: () => handleBulkSetStatus(targetStatus, { override_guard: true }),
+            });
+          }
         }
-        fetchData();
       } else {
+        const data = await res.json().catch(() => null);
+        if (Array.isArray(data?.items)) {
+          const byId = new Map(data.items.map((it: WorkItem) => [it.id, it]));
+          setItems((prev) => prev.map((it) => (byId.has(it.id) ? { ...it, ...byId.get(it.id)! } : it)));
+        }
+        const warnings = parseMutationWarnings(data);
+        if (warnings.length > 0) {
+          setMutationWarningToast(warnings);
+        }
+        mutableIds.forEach(invalidateCapacityRetryForItem);
         setBulkToast(`Updated status for ${mutableIds.length} items.`);
         setTimeout(() => setBulkToast(null), 3000);
         setSelectedItemIds(new Set());
       }
     } catch (err: any) {
-      setBulkToast(`Network error: ${err?.message || 'Failed to communicate with server'}`);
-      setTimeout(() => setBulkToast(null), 4000);
-      fetchData();
+      setItems((prev) =>
+        prev.map((it) =>
+          previousStatuses.has(it.id) ? { ...it, status: previousStatuses.get(it.id)! } : it
+        )
+      );
+      setMutationErrorToast(toItemMutationError(err, 'Network error updating status'));
     } finally {
       setIsBulkApplying(false);
     }
   };
 
-  const handleBulkAssign = async (assignee: string | null) => {
-    const selectedList = items.filter((it) => selectedItemIds.has(it.id));
+  const handleBulkAssign = async (
+    assignee: string | null,
+    options?: { override_guard?: boolean }
+  ) => {
+    const selectedList = itemsRef.current.filter((it) => selectedItemIds.has(it.id));
     const mutableItems = selectedList.filter(
       (it) => !isItemImmutableDueToCompletedSprint(it, projectSettings, availableSprintDefs)
     );
@@ -3137,7 +3653,14 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
 
     const mutableIds = mutableItems.map((it) => it.id);
     const idSet = new Set(mutableIds);
+    const previousAssignees = new Map(mutableItems.map((it) => [it.id, it.assignee ?? null]));
+    const expectedSnapshots = Object.fromEntries(
+      mutableItems.map((it) => [it.id, captureCapacityRetrySnapshot(it)])
+    );
 
+    setMutationErrorToast(null);
+    setPendingCapacityRetry(null);
+    setMutationWarningToast(null);
     setItems((prev) =>
       prev.map((it) => (idSet.has(it.id) ? { ...it, assignee: assignee || null } : it))
     );
@@ -3149,22 +3672,49 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         body: JSON.stringify({
           ids: mutableIds,
           updates: { assignee: assignee || null },
+          ...(options?.override_guard ? { override_guard: true } : {}),
         }),
       });
       if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        setBulkToast(`Failed to assign: ${err.error || 'Server rejected update'}`);
-        setTimeout(() => setBulkToast(null), 4000);
-        fetchData();
+        const parsedErr = await parseItemMutationError(res, 'Failed to assign items');
+        setItems((prev) =>
+          prev.map((it) =>
+            previousAssignees.has(it.id) ? { ...it, assignee: previousAssignees.get(it.id)! } : it
+          )
+        );
+        setMutationErrorToast(parsedErr);
+        if (parsedErr.overridable === true && isWorkspaceAdmin) {
+          setPendingCapacityRetry({
+            itemId: mutableIds[0],
+            itemIds: mutableIds,
+            kind: 'bulk_assign',
+            expectedSnapshot: expectedSnapshots[mutableIds[0]],
+            expectedSnapshots,
+            retry: () => handleBulkAssign(assignee, { override_guard: true }),
+          });
+        }
       } else {
+        const data = await res.json().catch(() => null);
+        if (Array.isArray(data?.items)) {
+          const byId = new Map(data.items.map((it: WorkItem) => [it.id, it]));
+          setItems((prev) => prev.map((it) => (byId.has(it.id) ? { ...it, ...byId.get(it.id)! } : it)));
+        }
+        const warnings = parseMutationWarnings(data);
+        if (warnings.length > 0) {
+          setMutationWarningToast(warnings);
+        }
+        mutableIds.forEach(invalidateCapacityRetryForItem);
         setBulkToast(`Assigned ${mutableIds.length} items to ${assignee || 'Unassigned'}.`);
         setTimeout(() => setBulkToast(null), 3000);
         setSelectedItemIds(new Set());
       }
     } catch (err: any) {
-      setBulkToast(`Network error: ${err?.message || 'Failed to communicate with server'}`);
-      setTimeout(() => setBulkToast(null), 4000);
-      fetchData();
+      setItems((prev) =>
+        prev.map((it) =>
+          previousAssignees.has(it.id) ? { ...it, assignee: previousAssignees.get(it.id)! } : it
+        )
+      );
+      setMutationErrorToast(toItemMutationError(err, 'Network error assigning items'));
     } finally {
       setIsBulkApplying(false);
     }
@@ -3416,21 +3966,27 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
 
   // Filter Options and Lookups
   const statusFilterOptions = useMemo(() => {
-    return projectSettings.statuses.map((s) => ({
-      id: s.id,
-      label: s.label,
-      color: s.color,
-      count: items.filter((it) => it.status === s.id).length,
-    }));
+    return projectSettings.statuses.map((s) => {
+      const normalizedId = (s.id || '').toLowerCase().trim();
+      return {
+        id: s.id,
+        label: s.label,
+        color: s.color,
+        count: items.filter((it) => (it.status || '').toLowerCase().trim() === normalizedId).length,
+      };
+    });
   }, [projectSettings.statuses, items]);
 
   const levelFilterOptions = useMemo(() => {
-    return projectSettings.hierarchy.map((h) => ({
-      id: h.type,
-      label: h.label,
-      color: getHierarchyLevelColor(h.type, projectSettings.hierarchy).hex,
-      count: items.filter((it) => it.item_type === h.type).length,
-    }));
+    return projectSettings.hierarchy.map((h) => {
+      const normalizedType = (h.type || '').toLowerCase().trim();
+      return {
+        id: h.type,
+        label: h.label,
+        color: getHierarchyLevelColor(h.type, projectSettings.hierarchy).hex,
+        count: items.filter((it) => (it.item_type || '').toLowerCase().trim() === normalizedType).length,
+      };
+    });
   }, [projectSettings.hierarchy, items]);
 
   const assigneeFilterOptions = useMemo(() => {
@@ -3583,6 +4139,73 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     return () => window.removeEventListener('keydown', handleSearchKeyDown);
   }, []);
 
+  // Global Keyboard Shortcuts for Primary Screen Switcher ('1'..'4')
+  useEffect(() => {
+    const handleViewShortcutKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+      const targetTab = getPrimaryViewShortcut(e.key);
+      if (!targetTab) return;
+
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (activeEl) {
+        const tag = activeEl.tagName?.toUpperCase();
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || activeEl.isContentEditable) {
+          return;
+        }
+      }
+
+      if (
+        isQuickAddOpen ||
+        isSearchOpen ||
+        editingItem ||
+        isManageSprintsOpen ||
+        isReconciliationModalOpen ||
+        isArchiveModalOpen ||
+        !!deleteConfirmItem ||
+        !!cascadePromptState ||
+        !!cascadeCompletionState ||
+        isBulkDeleteModalOpen ||
+        isDiffModalOpen ||
+        !!guardrailBarrierData
+      ) {
+        return;
+      }
+
+      if (
+        typeof document !== 'undefined' &&
+        (document.querySelector('[role="dialog"][aria-modal="true"], [aria-modal="true"]') ||
+          activeEl?.closest('[role="dialog"], [aria-modal="true"]'))
+      ) {
+        return;
+      }
+
+      e.preventDefault();
+      if (isKioskMode && targetTab !== 'live') {
+        exitKioskMode();
+      }
+      handleTabChange(targetTab);
+    };
+
+    window.addEventListener('keydown', handleViewShortcutKeyDown);
+    return () => window.removeEventListener('keydown', handleViewShortcutKeyDown);
+  }, [
+    handleTabChange,
+    isKioskMode,
+    exitKioskMode,
+    isQuickAddOpen,
+    isSearchOpen,
+    editingItem,
+    isManageSprintsOpen,
+    isReconciliationModalOpen,
+    isArchiveModalOpen,
+    deleteConfirmItem,
+    cascadePromptState,
+    cascadeCompletionState,
+    isBulkDeleteModalOpen,
+    isDiffModalOpen,
+    guardrailBarrierData,
+  ]);
+
   const handleRunSparkIngest = async (preParsedPayload?: any) => {
     if (isReadOnly) return;
     setIsIngesting(true);
@@ -3694,36 +4317,40 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   };
 
   // Cascade handlers
+  const executeCascadeChildStatusUpdate = (
+    unfinishedChildren: WorkItem[],
+    targetStatus: string,
+    options?: { override_guard?: boolean; parentCompleted?: boolean }
+  ) =>
+    executeWorkspaceCascadeChildStatusUpdate({
+      unfinishedChildren,
+      targetStatus,
+      options,
+      setItems,
+      apiFetch,
+      isWorkspaceAdmin,
+      getItemProjectSettings,
+      defaultStatuses: projectSettings.statuses,
+      setGuardToast,
+      setGuardRejectedItemIds,
+      setMutationErrorToast,
+      setPendingCapacityRetry,
+      setMutationWarningToast,
+      invalidateCapacityRetryForItem,
+      setBulkToast,
+    }).then(() => undefined);
+
   const handleExecuteCascadeCompletion = async () => {
     if (!cascadeCompletionState) return;
     const { parentItem, unfinishedChildren, targetStatus, prevOrder, nextOrder } = cascadeCompletionState;
 
     setCascadeCompletionState(null);
-    executeStatusChange(parentItem.id, targetStatus, prevOrder, nextOrder);
-
-    const childIds = unfinishedChildren.map((c) => c.id);
-    const childIdSet = new Set(childIds);
-
-    setItems((prev) =>
-      prev.map((it) => (childIdSet.has(it.id) ? { ...it, status: targetStatus } : it))
-    );
-
-    try {
-      const res = await apiFetch('/api/v1/items/bulk', {
-        method: 'PATCH',
-        body: JSON.stringify({
-          ids: childIds,
-          updates: { status: targetStatus },
+    await executeStatusChange(parentItem.id, targetStatus, prevOrder, nextOrder, {
+      onSuccess: () =>
+        executeCascadeChildStatusUpdate(unfinishedChildren, targetStatus, {
+          parentCompleted: true,
         }),
-      });
-      if (!res.ok) {
-        throw new Error('Bulk cascade update rejected');
-      }
-      setBulkToast(`Completed parent and cascaded to ${childIds.length} subtask${childIds.length === 1 ? '' : 's'}.`);
-      setTimeout(() => setBulkToast(null), 3000);
-    } catch {
-      fetchData();
-    }
+    });
   };
 
   const handleExecuteKeepParentOnly = async () => {
@@ -3921,6 +4548,12 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   }
 
   const draggedItem = draggedItemId ? items.find((i) => i.id === draggedItemId) || null : null;
+  const isBulkSelectionBarActive = !isReadOnly && activeTab === 'sprint' && selectedItemIds.size > 0;
+  const bulkBarBottomOffsetPx = isDesktopOrTablet ? 24 : 72;
+  const bulkBarEffectiveHeightPx = Math.max(bulkToolbarHeight, isDesktopOrTablet ? 64 : 112);
+  const selectionBarClearancePx = isBulkSelectionBarActive
+    ? bulkBarEffectiveHeightPx + bulkBarBottomOffsetPx + 24
+    : 0;
 
   return (
     <div className="h-full w-full flex flex-col overflow-hidden bg-[#090d16] text-slate-100">
@@ -3973,7 +4606,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
           <LeftHandNavTree
             items={items}
             projects={allProjects}
-            sprints={availableSprintDefs}
+            sprints={rawSprintDefsForCollapse}
             tenantSlug={tenantSlug}
             allWorkspaces={allWorkspaces}
             currentProjectSlug={projectSlug}
@@ -3989,6 +4622,8 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
             onPivotModeChange={setLhnPivotMode}
             activeScope={lhnActiveScope}
             onActiveScopeChange={setLhnActiveScope}
+            hideCompletedSprints={hideCompletedSprints}
+            onToggleHideCompletedSprints={handleToggleHideCompletedSprints}
             onScopeFilter={(scope) => {
               setIsMobileNavOpen(false);
               if (scope.sprintName !== undefined) {
@@ -4132,7 +4767,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
                   setSelectedLevels={setSelectedLevels}
                   selectedSprint={selectedSprint}
                   setSelectedSprint={setSelectedSprint}
-                  availableSprints={availableSprints}
+                  availableSprints={filterDropdownSprints}
                   availableSprintDefs={availableSprintDefs}
                   items={effectiveBoardItems}
                   timelineSnapshots={timelineSnapshots}
@@ -4200,7 +4835,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
                   handleCollapseAllTreeNodes={handleCollapseAllTreeNodes}
                   selectedSprint={selectedSprint}
                   setSelectedSprint={setSelectedSprint}
-                  availableSprints={availableSprints}
+                  availableSprints={filterDropdownSprints}
                   availableSprintDefs={availableSprintDefs}
                   statusFilterOptions={statusFilterOptions}
                   effectiveTreeStatuses={effectiveTreeStatuses}
@@ -4285,6 +4920,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
                   visibleSprints={visibleSprints}
                   availableSprints={availableSprints}
                   availableSprintDefs={availableSprintDefs}
+                  allSprintDefs={rawSprintDefsForCollapse}
                   filterSprintItems={filterSprintItems}
                   sprintComparator={sprintComparator}
                   selectedItemIds={selectedItemIds}
@@ -4305,6 +4941,10 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
                   handleUpdateItemSprint={handleUpdateItemSprint}
                   members={workspaceMembers.map((m) => ({ id: m.user_id, name: m.full_name }))}
                   onLazyLoadSprint={handleLazyLoadSprint}
+                  coldCount={coldCount}
+                  coldBacklogCount={coldBacklogCount}
+                  isLoadingColdArchive={isLoadingColdArchive}
+                  onLoadColdArchive={loadColdArchive}
                   tenantSlug={tenantSlug}
                   projectSlug={projectSlug}
                 />
@@ -4369,6 +5009,14 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
                 />
               )}
               </ProjectViewErrorBoundary>
+              {isBulkSelectionBarActive && (
+                <div
+                  data-testid="selection-bar-scroll-clearance"
+                  aria-hidden="true"
+                  className="shrink-0 w-full pointer-events-none transition-[height] duration-150"
+                  style={{ height: `${selectionBarClearancePx}px` }}
+                />
+              )}
             </div>
           </div>
         }
@@ -4383,14 +5031,21 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
                 closeDrawer();
                 setEditingItem(item);
               }}
-              availableStatuses={projectSettings.statuses || []}
-              availableSprints={availableSprints}
+              availableStatuses={getItemProjectSettings(selectedDrawerItem)?.statuses || projectSettings.statuses || []}
+              availableSprints={drawerSelectableSprints}
               availableAssignees={workspaceMembers.map((m) => m.full_name || m.user_id)}
               allItems={items}
               isReadOnly={isReadOnly}
+              isWorkspaceAdmin={isWorkspaceAdmin}
               tenantSlug={tenantSlug}
               projectSlug={projectSlug}
               projectSettings={getItemProjectSettings(selectedDrawerItem)}
+              onMintRetried={handleMintRetried}
+              onSelectItem={(target) => selectDrawerItem(target)}
+              onCreateChildTask={async (payload) => await handleCreateItem(payload)}
+              onRefresh={fetchData}
+              onHydratedAssociatedItems={handleHydratedAssociatedItems}
+              currentUser={currentUser}
             />
           ) : selectedSprintForEdit ? (
             <SprintInspectorDrawer
@@ -4417,20 +5072,28 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
             closeDrawer();
             setEditingItem(item);
           }}
-          availableStatuses={projectSettings.statuses || []}
-          availableSprints={availableSprints}
+          availableStatuses={getItemProjectSettings(selectedDrawerItem)?.statuses || projectSettings.statuses || []}
+          availableSprints={drawerSelectableSprints}
           availableAssignees={workspaceMembers.map((m) => m.full_name || m.user_id)}
           allItems={items}
           isReadOnly={isReadOnly}
+          isWorkspaceAdmin={isWorkspaceAdmin}
           tenantSlug={tenantSlug}
           projectSlug={projectSlug}
           projectSettings={getItemProjectSettings(selectedDrawerItem)}
+          onMintRetried={handleMintRetried}
+          onSelectItem={(target) => selectDrawerItem(target)}
+          onCreateChildTask={async (payload) => await handleCreateItem(payload)}
+          onRefresh={fetchData}
+          onHydratedAssociatedItems={handleHydratedAssociatedItems}
+          currentUser={currentUser}
         />
       )}
 
       {/* Project Modals Orchestrator */}
       <ProjectModals
         isReadOnly={isReadOnly}
+        isWorkspaceAdmin={isWorkspaceAdmin}
         isHydrated={isHydrated}
         tenantSlug={tenantSlug}
         projectSlug={projectSlug}
@@ -4512,8 +5175,12 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         setIsManageSprintsOpen={setIsManageSprintsOpen}
         handleSaveSprints={handleSaveSprints}
         availableSprintDefs={availableSprintDefs}
+        editableSprintDefs={editableSprintDefs}
+        hideCompletedSprints={hideCompletedSprints}
+        onToggleHideCompletedSprints={handleToggleHideCompletedSprints}
         isSearchOpen={isSearchOpen}
         setIsSearchOpen={setIsSearchOpen}
+        onMintRetried={handleMintRetried}
       />
 
       {guardrailBarrierData && (
@@ -4525,6 +5192,9 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
           sprintName={guardrailBarrierData.sprintName}
           requiredEjectionPoints={guardrailBarrierData.requiredEjectionPoints}
           availableUnstartedItems={guardrailBarrierData.availableUnstartedItems}
+          allSprintItems={guardrailBarrierData.allSprintItems}
+          committedPoints={guardrailBarrierData.committedPoints}
+          enteringItems={guardrailBarrierData.enteringItems}
           metricKey={getWorkMetricConfig(projectSettings).field_key}
           unit={getWorkMetricConfig(projectSettings).unit_label || 'pts'}
         />
@@ -4559,10 +5229,10 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       )}
 
       {/* Floating Multi-Item Bulk Actions Toolbar */}
-      {!isReadOnly && activeTab === 'sprint' && selectedItemIds.size > 0 && (
+      {isBulkSelectionBarActive && (
         <BulkActionsToolbar
           selectedCount={selectedItemIds.size}
-          availableSprints={availableSprints}
+          availableSprints={visibleSprints}
           statuses={projectSettings.statuses || []}
           projects={allProjects}
           currentProjectId={allProjects.find((p) => p.slug === projectSlug)?.id}
@@ -4574,6 +5244,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
           onDeleteSelected={handleBulkDelete}
           onClearSelection={handleDeselectAll}
           isApplying={isBulkApplying}
+          onHeightChange={setBulkToolbarHeight}
         />
       )}
 
@@ -4582,6 +5253,11 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         <div
           role="status"
           aria-live="polite"
+          style={
+            isBulkSelectionBarActive
+              ? { bottom: `${bulkBarEffectiveHeightPx + bulkBarBottomOffsetPx + 12}px` }
+              : undefined
+          }
           className="fixed bottom-20 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-lg bg-slate-900 text-slate-100 border border-slate-700 shadow-xl text-xs flex items-center space-x-2 animate-in fade-in slide-in-from-bottom-2 duration-200"
         >
           <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
@@ -4595,6 +5271,27 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
           message={guardToast.message}
           errors={guardToast.errors}
           onDismiss={() => setGuardToast(null)}
+        />
+      )}
+
+      {/* Persistent Error Toast for Item Mutations & Service Refusals */}
+      {mutationErrorToast && (
+        <MutationErrorToast
+          error={mutationErrorToast}
+          onDismiss={clearMutationError}
+          canOverrideGuard={isWorkspaceAdmin && Boolean(pendingCapacityRetry)}
+          isOverridingGuard={isRetryingMutation}
+          onOverrideGuard={executeCapacityRetry}
+        />
+      )}
+
+      {/* Non-Blocking Amber Warning Toast for Economic/Minting Side Effects */}
+      {mutationWarningToast && mutationWarningToast.length > 0 && (
+        <MutationWarningToast
+          warnings={mutationWarningToast}
+          onDismiss={() => setMutationWarningToast(null)}
+          onRetryMint={isReadOnly ? undefined : handleRetryMint}
+          isRetryingMint={isRetryingMint}
         />
       )}
 

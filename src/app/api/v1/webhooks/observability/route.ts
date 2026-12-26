@@ -3,6 +3,7 @@ import { supabaseAdmin } from '@/lib/db';
 import { verifyHmacSignature } from '@/lib/webhooks/verify-hmac';
 import { triggerAutomationEvent } from '@/lib/automation-engine';
 import { extractObservabilityAlert, buildIncidentDescription } from '@/lib/webhooks/observability';
+import { attributeIncidentToCommit } from '@/lib/observability/incidentAttribution';
 
 /**
  * POST /api/v1/webhooks/observability
@@ -160,6 +161,67 @@ export async function POST(req: NextRequest) {
   }
 
   const projectId = project?.id || '00000000-0000-0000-0000-000000000001';
+
+  // 4b. Attempt commit-SHA / deployment-ID regression attribution before generic triage
+  if (alertInfo.releaseSha || alertInfo.deploymentId) {
+    const attribution = await attributeIncidentToCommit({
+      tenantId,
+      projectId,
+      projectSettings: project?.settings || null,
+      alert: alertInfo,
+    });
+
+    if (attribution.attributed && attribution.createdDefects.length > 0) {
+      const primaryDefect = attribution.createdDefects[0];
+      const attributedRefs = attribution.matchedItems
+        .map((it) => it.external_ref_id)
+        .filter(Boolean);
+
+      // Dispatch configured project automation rules while suppressing only the built-in triage fallback.
+      await triggerAutomationEvent({
+        tenantId,
+        projectId,
+        settings: project?.settings || null,
+        event: 'observability_alert',
+        matchedItems: attribution.matchedItems,
+        skipDefaultObservabilityTriage: true,
+        payload: {
+          source: alertInfo.source,
+          service: alertInfo.service,
+          service_name: alertInfo.service,
+          error_signature: alertInfo.errorSignature,
+          title: alertInfo.title,
+          description: buildIncidentDescription(alertInfo),
+          priority: 'P0',
+          severity: 'Critical',
+          external_ref_id: primaryDefect.external_ref_id,
+          release_sha: attribution.releaseSha,
+          deployment_id: attribution.deploymentId,
+          attributed_refs: attributedRefs,
+          reported_at: alertInfo.timestamp || new Date().toISOString(),
+        },
+        actorName: `Observability Webhook: ${alertInfo.source}`,
+      }).catch((autoErr) => {
+        console.error('[observability-webhook] Failed to dispatch rules for attributed alert:', autoErr);
+      });
+
+      return NextResponse.json({
+        success: true,
+        event: 'observability_alert',
+        action: 'attributed_regression',
+        item: {
+          id: primaryDefect.id,
+          external_ref_id: primaryDefect.external_ref_id,
+          status: primaryDefect.status,
+        },
+        external_ref_id: primaryDefect.external_ref_id,
+        attributed_count: attribution.matchedItems.length,
+        attributed_refs: attributedRefs,
+        flagged_sprint_count: attribution.flaggedSprintIds.length,
+        release_sha: attribution.releaseSha,
+      });
+    }
+  }
 
   // 5. Synthesize Ref ID & Incident Payload
   const rawId = alertInfo.incidentId || alertInfo.errorSignature || 'alert';

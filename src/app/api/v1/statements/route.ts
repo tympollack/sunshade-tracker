@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { authenticate } from '@/lib/auth-guard';
-import { getTenantEfficiencyMetrics } from '@/lib/services/valueLedgerServer';
+import { getTenantEfficiencyMetricsWithCache } from '@/lib/services/valueLedgerServer';
 import { formatEfficiencyStatementCSV } from '@/lib/services/valueLedgerService';
 
 /**
@@ -107,30 +107,39 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    let startDate = startDateParam || undefined;
-    let endDate = endDateParam || undefined;
+    let startDate = startDateParam?.trim() || undefined;
+    let endDate = endDateParam?.trim() || undefined;
+
+    if (startDate && /^\d{4}-\d{2}-\d{2}$/.test(startDate)) {
+      startDate = `${startDate}T00:00:00.000Z`;
+    }
+    if (endDate && /^\d{4}-\d{2}-\d{2}$/.test(endDate)) {
+      endDate = `${endDate}T23:59:59.999Z`;
+    }
 
     const now = new Date();
 
     // Derive date range if period preset is provided and explicit dates are missing
     if (!startDate || !endDate) {
       if (periodParam === 'year') {
-        startDate = new Date(now.getFullYear(), 0, 1).toISOString();
-        endDate = new Date(now.getFullYear(), 11, 31, 23, 59, 59, 999).toISOString();
+        startDate = new Date(Date.UTC(now.getUTCFullYear(), 0, 1)).toISOString();
+        endDate = new Date(Date.UTC(now.getUTCFullYear(), 11, 31, 23, 59, 59, 999)).toISOString();
       } else if (periodParam === 'quarter') {
-        const currentQuarter = Math.floor(now.getMonth() / 3);
-        startDate = new Date(now.getFullYear(), currentQuarter * 3, 1).toISOString();
-        endDate = new Date(now.getFullYear(), currentQuarter * 3 + 3, 0, 23, 59, 59, 999).toISOString();
+        const currentQuarter = Math.floor(now.getUTCMonth() / 3);
+        startDate = new Date(Date.UTC(now.getUTCFullYear(), currentQuarter * 3, 1)).toISOString();
+        endDate = new Date(Date.UTC(now.getUTCFullYear(), currentQuarter * 3 + 3, 0, 23, 59, 59, 999)).toISOString();
       } else if (periodParam === 'month') {
-        startDate = new Date(now.getFullYear(), now.getMonth(), 1).toISOString();
-        endDate = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999).toISOString();
+        startDate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
+        endDate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0, 23, 59, 59, 999)).toISOString();
       } else if (periodParam === 'week') {
-        const d = new Date(now);
-        const day = d.getDay();
-        const diffToMonday = day === 0 ? -6 : 1 - day;
-        d.setDate(d.getDate() + diffToMonday);
-        startDate = new Date(d.getFullYear(), d.getMonth(), d.getDate()).toISOString();
-        endDate = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 6, 23, 59, 59, 999).toISOString();
+        const utcDay = now.getUTCDay();
+        const diffToMonday = utcDay === 0 ? -6 : 1 - utcDay;
+        startDate = new Date(
+          Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + diffToMonday)
+        ).toISOString();
+        endDate = new Date(
+          Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + diffToMonday + 6, 23, 59, 59, 999)
+        ).toISOString();
       }
     }
 
@@ -159,7 +168,11 @@ export async function GET(req: NextRequest) {
         ? 'weekly'
         : 'custom';
 
-    const payload = await getTenantEfficiencyMetrics(targetSlug, {
+    const forceRefresh = searchParams.get('force_refresh') === 'true';
+    const format = searchParams.get('format');
+    const ifNoneMatch = format === 'csv' ? null : req.headers.get('if-none-match');
+
+    const result = await getTenantEfficiencyMetricsWithCache(targetSlug, {
       startDate,
       endDate,
       period,
@@ -173,35 +186,63 @@ export async function GET(req: NextRequest) {
           : periodParam === 'week'
           ? 0.25
           : undefined,
+      forceRefresh,
+      ifNoneMatch,
     });
 
-    // Custom period label decoration
-    if (periodParam === 'quarter') {
-      const dStart = new Date(startDate!);
-      const q = Math.floor(dStart.getMonth() / 3) + 1;
-      payload.dateRange.periodLabel = `Q${q} ${dStart.getFullYear()} Statement`;
-    } else if (periodParam === 'year') {
-      const dStart = new Date(startDate!);
-      payload.dateRange.periodLabel = `${dStart.getFullYear()} Annual Statement`;
-    } else if (periodParam === 'week' && startDate && endDate) {
+    const baseHeaders: Record<string, string> = {
+      ETag: result.etag,
+      'Cache-Control': forceRefresh ? 'no-store' : result.cacheControl,
+      Vary: 'Cookie, Authorization, x-tenant-slug',
+      'X-Efficiency-Cache': result.cacheSource,
+    };
+
+    if (result.notModified) {
+      return new NextResponse(null, {
+        status: 304,
+        headers: baseHeaders,
+      });
+    }
+
+    const payload = result.payload!;
+
+    // Custom period label decoration (using UTC getters to avoid negative-offset day/month shifts)
+    if (periodParam === 'quarter' && startDate) {
+      const dStart = new Date(startDate);
+      const q = Math.floor(dStart.getUTCMonth() / 3) + 1;
+      payload.dateRange.periodLabel = `Q${q} ${dStart.getUTCFullYear()} Statement`;
+    } else if (periodParam === 'year' && startDate) {
+      const dStart = new Date(startDate);
+      payload.dateRange.periodLabel = `${dStart.getUTCFullYear()} Annual Statement`;
+    } else if ((periodParam === 'month' || periodParam === 'monthly') && startDate) {
+      const dStart = new Date(startDate);
+      const monthLabel = new Intl.DateTimeFormat('en-US', {
+        month: 'short',
+        year: 'numeric',
+        timeZone: 'UTC',
+      }).format(dStart);
+      payload.dateRange.periodLabel = `${monthLabel} Statement`;
+    } else if ((periodParam === 'week' || periodParam === 'weekly') && startDate && endDate) {
       payload.dateRange.periodLabel = `Weekly Statement (${startDate.slice(0, 10)} to ${endDate.slice(0, 10)})`;
-    } else if (periodParam === 'custom' && startDate && endDate) {
+    } else if (periodParam === 'all-time') {
+      payload.dateRange.periodLabel = 'All-Time Statement';
+    } else if (startDate && endDate) {
       payload.dateRange.periodLabel = `Custom Statement (${startDate.slice(0, 10)} to ${endDate.slice(0, 10)})`;
     }
 
-    const format = searchParams.get('format');
     if (format === 'csv') {
       const csv = formatEfficiencyStatementCSV(payload);
       return new NextResponse(csv, {
         status: 200,
         headers: {
+          ...baseHeaders,
           'Content-Type': 'text/csv; charset=utf-8',
           'Content-Disposition': `attachment; filename="statement-${targetSlug}-${periodParam}.csv"`,
         },
       });
     }
 
-    return NextResponse.json(payload, { status: 200 });
+    return NextResponse.json(payload, { status: 200, headers: baseHeaders });
   } catch (err: any) {
     console.error('Error generating statement:', err);
     return NextResponse.json(

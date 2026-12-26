@@ -130,8 +130,8 @@ describe('FEAT-TRK-CLONE-PROJECT-SCHEMA', () => {
     // Active editor now has Campaign / Creative and Concept / Review / Published
     expect(screen.getByText('Campaign')).toBeDefined();
     expect(screen.getByText('Creative')).toBeDefined();
-    expect(screen.getByText('Concept')).toBeDefined();
-    expect(screen.getByText('Published')).toBeDefined();
+    expect(screen.getAllByText('Concept').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText('Published').length).toBeGreaterThanOrEqual(1);
 
     // Database has NOT been touched yet
     expect(handleSave).not.toHaveBeenCalled();

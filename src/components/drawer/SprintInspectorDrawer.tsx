@@ -13,6 +13,7 @@ import {
   CheckCircle2,
 } from 'lucide-react';
 import { SprintDefinition } from '@/types/tracker';
+import { getSprintStatusBadge } from '@/lib/sprint-utils';
 
 export interface SprintInspectorDrawerProps {
   sprint: Partial<SprintDefinition> | null;
@@ -124,16 +125,21 @@ export function SprintInspectorDrawer({
     >
       {/* ── Header ── */}
       <div className="flex items-center justify-between p-3.5 bg-slate-950/60 shrink-0">
-        <div className="flex items-center gap-2">
-          <Calendar className="w-4 h-4 text-amber-400" />
-          <span className="text-xs font-semibold uppercase tracking-wider text-slate-200">
+        <div className="flex items-center gap-2 min-w-0">
+          <Calendar className="w-4 h-4 text-amber-400 shrink-0" />
+          <span className="text-xs font-semibold uppercase tracking-wider text-slate-200 whitespace-nowrap">
             {isNew ? 'New Sprint' : 'Sprint Settings'}
           </span>
-          {status === 'active' && (
-            <span className="text-[9px] px-1.5 py-0.2 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 uppercase font-semibold">
-              Active
-            </span>
-          )}
+          {(() => {
+            const badge = getSprintStatusBadge(status);
+            return (
+              <span
+                className={`text-[10px] px-2 py-0.5 rounded-full font-medium border whitespace-nowrap shrink-0 ${badge.bg} ${badge.text} ${badge.border}`}
+              >
+                {badge.label}
+              </span>
+            );
+          })()}
         </div>
 
         <button
@@ -205,9 +211,10 @@ export function SprintInspectorDrawer({
               aria-label="Sprint Status"
               className="w-full bg-slate-800 border border-slate-700 text-slate-200 rounded px-2 py-1 text-xs focus:outline-hidden focus:border-amber-400"
             >
-              <option value="planned">Planned</option>
-              <option value="active">Active</option>
               <option value="completed">Completed</option>
+              <option value="active">Active</option>
+              <option value="planned">Planned</option>
+              <option value="unplanned">Unplanned</option>
             </select>
           </div>
 

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Calendar,
   CheckCircle2,
@@ -27,6 +27,7 @@ export interface BulkActionsToolbarProps {
   onDeleteSelected: () => void;
   onClearSelection: () => void;
   isApplying?: boolean;
+  onHeightChange?: (height: number) => void;
 }
 
 export const BulkActionsToolbar: React.FC<BulkActionsToolbarProps> = ({
@@ -44,9 +45,43 @@ export const BulkActionsToolbar: React.FC<BulkActionsToolbarProps> = ({
   onDeleteSelected,
   onClearSelection,
   isApplying = false,
+  onHeightChange,
 }) => {
   const [isPointsOpen, setIsPointsOpen] = useState(false);
   const [pointsInput, setPointsInput] = useState<string>('');
+  const toolbarRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!onHeightChange) return;
+    if (selectedCount === 0) {
+      onHeightChange(0);
+      return;
+    }
+
+    const el = toolbarRef.current;
+    if (!el) return;
+
+    const reportHeight = () => {
+      const rectHeight = el.getBoundingClientRect?.().height ?? 0;
+      const offsetHeight = el.offsetHeight ?? 0;
+      onHeightChange(Math.ceil(Math.max(rectHeight, offsetHeight)));
+    };
+
+    reportHeight();
+
+    if (typeof ResizeObserver !== 'undefined') {
+      const observer = new ResizeObserver(reportHeight);
+      observer.observe(el);
+      return () => {
+        observer.disconnect();
+        onHeightChange(0);
+      };
+    }
+
+    return () => {
+      onHeightChange(0);
+    };
+  }, [selectedCount, isPointsOpen, members.length, projects.length, onHeightChange]);
 
   if (selectedCount === 0) return null;
 
@@ -61,9 +96,11 @@ export const BulkActionsToolbar: React.FC<BulkActionsToolbarProps> = ({
 
   return (
     <div
+      ref={toolbarRef}
       role="region"
       aria-label="Bulk actions toolbar"
-      className="fixed bottom-6 left-1/2 -translate-x-1/2 z-40 bg-slate-900/95 border border-slate-700/90 shadow-2xl shadow-black/80 rounded-2xl px-5 py-3 flex flex-wrap items-center gap-3 backdrop-blur-md animate-fade-in max-w-[95vw]"
+      data-testid="bulk-actions-toolbar"
+      className="fixed bottom-[calc(4.5rem+env(safe-area-inset-bottom,0px))] md:bottom-6 left-1/2 -translate-x-1/2 z-40 bg-slate-900/95 border border-slate-700/90 shadow-2xl shadow-black/80 rounded-2xl px-3.5 py-2.5 sm:px-5 sm:py-3 flex flex-wrap items-center justify-center gap-2 sm:gap-3 backdrop-blur-md animate-fade-in w-max max-w-[calc(100vw-16px)] sm:max-w-[95vw]"
     >
       {/* Selection Counter */}
       <div className="flex items-center space-x-2 shrink-0">
@@ -83,7 +120,7 @@ export const BulkActionsToolbar: React.FC<BulkActionsToolbarProps> = ({
           }}
           disabled={isApplying}
           data-testid="bulk-move-sprint-select"
-          className="bg-slate-950 hover:bg-slate-800 text-xs font-medium text-emerald-400 border border-slate-700 rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-emerald-500 cursor-pointer disabled:opacity-50 transition-colors"
+          className="min-h-[32px] bg-slate-950 hover:bg-slate-800 text-xs font-medium text-emerald-400 border border-slate-700 rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-emerald-500 cursor-pointer disabled:opacity-50 transition-colors"
           title="Move selected items to a sprint or backlog"
         >
           <option value="" disabled>
@@ -106,7 +143,7 @@ export const BulkActionsToolbar: React.FC<BulkActionsToolbarProps> = ({
             if (e.target.value) onSetStatus(e.target.value);
           }}
           disabled={isApplying}
-          className="bg-slate-950 hover:bg-slate-800 text-xs font-medium text-slate-200 border border-slate-700 rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-emerald-500 cursor-pointer disabled:opacity-50 transition-colors"
+          className="min-h-[32px] bg-slate-950 hover:bg-slate-800 text-xs font-medium text-slate-200 border border-slate-700 rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-emerald-500 cursor-pointer disabled:opacity-50 transition-colors"
           title="Set status for selected items"
         >
           <option value="" disabled>
@@ -131,7 +168,7 @@ export const BulkActionsToolbar: React.FC<BulkActionsToolbarProps> = ({
               }
             }}
             disabled={isApplying}
-            className="bg-slate-950 hover:bg-slate-800 text-xs font-medium text-slate-200 border border-slate-700 rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-emerald-500 cursor-pointer disabled:opacity-50 transition-colors"
+            className="min-h-[32px] bg-slate-950 hover:bg-slate-800 text-xs font-medium text-slate-200 border border-slate-700 rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-emerald-500 cursor-pointer disabled:opacity-50 transition-colors"
             title="Assign member to selected items"
           >
             <option value="" disabled>
@@ -156,7 +193,7 @@ export const BulkActionsToolbar: React.FC<BulkActionsToolbarProps> = ({
               if (e.target.value) onChangeProject(e.target.value);
             }}
             disabled={isApplying}
-            className="bg-slate-950 hover:bg-slate-800 text-xs font-medium text-amber-400 border border-slate-700 rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-amber-500 cursor-pointer disabled:opacity-50 transition-colors"
+            className="min-h-[32px] bg-slate-950 hover:bg-slate-800 text-xs font-medium text-amber-400 border border-slate-700 rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-amber-500 cursor-pointer disabled:opacity-50 transition-colors"
             title="Move selected items to another project"
             aria-label="Change project"
             data-testid="bulk-change-project-select"
@@ -182,7 +219,7 @@ export const BulkActionsToolbar: React.FC<BulkActionsToolbarProps> = ({
             type="button"
             onClick={() => setIsPointsOpen(true)}
             disabled={isApplying}
-            className="bg-slate-950 hover:bg-slate-800 text-xs font-medium text-slate-200 border border-slate-700 rounded-lg px-2.5 py-1.5 flex items-center space-x-1.5 transition-colors disabled:opacity-50"
+            className="min-h-[32px] bg-slate-950 hover:bg-slate-800 text-xs font-medium text-slate-200 border border-slate-700 rounded-lg px-2.5 py-1.5 flex items-center space-x-1.5 transition-colors disabled:opacity-50"
             title="Set story points for selected items"
           >
             <Hash className="w-3.5 h-3.5 text-slate-400" />
@@ -227,7 +264,7 @@ export const BulkActionsToolbar: React.FC<BulkActionsToolbarProps> = ({
         type="button"
         onClick={onDeleteSelected}
         disabled={isApplying}
-        className="bg-rose-500/10 hover:bg-rose-500/20 text-xs font-medium text-rose-300 border border-rose-500/30 rounded-lg px-2.5 py-1.5 flex items-center space-x-1.5 transition-colors disabled:opacity-50"
+        className="min-h-[32px] bg-rose-500/10 hover:bg-rose-500/20 text-xs font-medium text-rose-300 border border-rose-500/30 rounded-lg px-2.5 py-1.5 flex items-center space-x-1.5 transition-colors disabled:opacity-50"
         title="Soft delete selected items"
       >
         <Trash2 className="w-3.5 h-3.5 text-rose-400" />
@@ -242,7 +279,7 @@ export const BulkActionsToolbar: React.FC<BulkActionsToolbarProps> = ({
         onClick={onClearSelection}
         aria-label="Dismiss bulk selection"
         data-testid="bulk-actions-dismiss"
-        className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
+        className="min-w-[32px] min-h-[32px] inline-flex items-center justify-center p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
         title="Deselect all items"
       >
         <X className="w-4 h-4" />

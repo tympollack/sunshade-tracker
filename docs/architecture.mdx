@@ -74,6 +74,7 @@ The service client is created with `db: { schema: 'tracker' }`.
 | `sprint_events` | Sprint analytics and scope event history. |
 | `sprint_snapshots` | Burndown and sprint snapshot data. |
 | `ai_usage_logs` | AI compute cost rows read during efficiency statement minting. |
+| `mint_attestation_outbox` | Durable retry outbox for work-item Bounty Engine attestation payloads (`pending`, `attested`, `failed`). |
 
 ### `public` schema integration surface
 
@@ -91,9 +92,10 @@ Tracker uses them only through the existing efficiency and patronage services.
 
 Tracker also calls these `public` RPC functions:
 
-- `attest_and_mint_efficiency_yield`
 - `mint_attributed_efficiency_upkeep`
 - `apply_directed_patron_boost`
+
+Work-item completion minting is decoupled from direct RPC calls and routes through the Bounty Engine attestation gateway (`POST /api/v1/bounties/attest`).
 
 ### Schema authority rules
 
@@ -233,6 +235,7 @@ Webhook and cron endpoints use their own signatures or bearer secrets instead of
 | GET, POST, PATCH, DELETE | `/api/v1/items` | Lists, creates, updates, reorders, moves, and soft-deletes work items. GET supports flat, tree, board, portfolio, delta, and archive-aware reads. |
 | GET, PATCH | `/api/v1/items/[id]` | Reads or updates one item by UUID or external reference ID. |
 | GET | `/api/v1/items/[id]/context` | Builds agent execution context in JSON or Markdown format. |
+| POST | `/api/v1/items/[id]/retry-mint` | Manually replays Bounty Engine attestation for a completed work item using the durable outbox. |
 | POST | `/api/v1/items/ingest` | Batch upserts headless agent work items by external reference ID. |
 | GET, POST, PATCH, DELETE | `/api/v1/items/bulk` | Reads, creates, updates, and deletes multiple items. POST also supports action-based update and delete payloads. |
 | POST, PATCH, PUT | `/api/v1/items/bulk-update` | Applies multi-item updates with admin-gated sprint governance bypass handling. |
@@ -311,6 +314,7 @@ Multi-project requests can pass `batches` (up to 25 project batches and 500 tota
 | Methods | Path | Purpose |
 | --- | --- | --- |
 | POST | `/api/cron/burndown-rollup` | Uses `CRON_SECRET` to write sprint burndown rollups. |
+| POST | `/api/cron/mint-outbox-retry` | Uses `CRON_SECRET` to replay due failed rows in `tracker.mint_attestation_outbox`. |
 | POST | `/api/v1/bounties/verify` | Verifies GitHub pull request events for active bounty items. |
 | POST | `/api/v1/webhooks/ci-runner` | Accepts signed or bearer-authenticated CI failure events. |
 | POST | `/api/v1/webhooks/deployments` | Accepts signed deployment events and updates matching work items. |

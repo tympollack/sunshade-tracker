@@ -12,69 +12,173 @@ import {
   isMissingSprintIdColumnError,
   isUuid,
 } from '@/lib/bulk-items';
-import { recordAuditLog, computeChangedFields } from '@/lib/audit-log';
+import { recordAuditLog, recordBulkAuditLogs, computeChangedFields } from '@/lib/audit-log';
 import { dispatchItemNotifications, resolveRecipient } from '@/lib/notifications';
 import { deriveProjectPrefix, generateNextSequentialRef } from '@/lib/ref-generator';
 import {
   isItemImmutableDueToCompletedSprint,
   getCompletedStatusSet,
   isItemCompleted,
+  isItemCompletedInSettings,
+  getEffectiveSprintStatus,
 } from '@/lib/sprint-utils';
 import { getDescendantIds } from '@/lib/tree';
-import { evaluateTransitionGuards, validateTransitionGuards } from '@/lib/automation/guardEvaluator';
+import { evaluateTransitionGuardsWithPrerequisites } from '@/lib/automation/crossProjectGuard';
+import {
+  buildServiceRefusal,
+  evaluateArtifactRequirementOnCompletion,
+  evaluateReassignmentGuards,
+  resolveGuardOverrideParams,
+  validateProtectedPolicyMetadataEdits,
+  validateProtectedPolicyMetadataOnCreate,
+} from '@/lib/service-refusal';
+import {
+  executeNonBlockingCompletionSideEffects,
+  hasVerifiedDbArtifactProvenance,
+} from '@/lib/service-refusal-server';
+import {
+  collectAffectedEfficiencyDates,
+  needsAuditCompletionDateLookup,
+  scheduleEfficiencyCacheInvalidation,
+  shouldInvalidateEfficiencyCache,
+} from '@/lib/services/efficiencyCacheInvalidation';
+import { fetchAllRows, fetchDeltaRows } from '@/lib/services/postgrest-pagination';
 
 /**
- * Automatically pages through Supabase PostgREST queries in 1000-row chunks
- * to bypass the default 1000-row ceiling. Falls back to direct awaiting if .range()
- * is not supported (e.g. in unit test mock environments).
+ * Applies a deterministic `(order_index ASC, id ASC)` sort order for stable
+ * offset pagination across ties. Safely tolerates unit test mocks whose `.order()`
+ * returns a terminal promise instead of a chainable builder.
  */
-async function fetchAllRows<T = any>(queryBuilder: any): Promise<{ data: T[]; error: any }> {
-  if (!queryBuilder) {
-    return { data: [], error: null };
+function applyDeterministicItemOrder(queryBuilder: any): any {
+  if (!queryBuilder || typeof queryBuilder.order !== 'function') {
+    return queryBuilder;
+  }
+  const ordered = queryBuilder.order('order_index', { ascending: true });
+  if (ordered && typeof ordered.order === 'function') {
+    return ordered.order('id', { ascending: true });
+  }
+  return ordered;
+}
+
+function parseCsvFilterSet(raw: string | null): Set<string> | null {
+  if (!raw) return null;
+  const values = raw
+    .split(',')
+    .map((v) => v.trim())
+    .filter(Boolean);
+  return values.length > 0 ? new Set(values) : null;
+}
+
+/**
+ * Picks the latest valid ISO timestamp while preserving the raw string
+ * representation (avoiding JS Date.toISOString() microsecond truncation that
+ * can cause Postgres `.gt('updated_at', cursor)` loops).
+ */
+function pickMaxRawTimestamp(
+  candidates: Array<string | null | undefined>
+): { raw: string | null; ms: number } {
+  let maxRaw: string | null = null;
+  let maxMs = 0;
+  for (const raw of candidates) {
+    if (!raw || typeof raw !== 'string') continue;
+    const ms = new Date(raw).getTime();
+    if (Number.isNaN(ms)) continue;
+    if (ms > maxMs || (ms === maxMs && maxRaw === null)) {
+      maxMs = ms;
+      maxRaw = raw;
+    }
+  }
+  return { raw: maxRaw, ms: maxMs };
+}
+
+/**
+ * Classifies delta sync rows into surviving items, soft-delete tombstones, and
+ * non-deleted filter/archive/project-move evictions.
+ *
+ * `deleted_ids` always contains the deduplicated union of `tombstone_ids` and
+ * `evicted_ids` so existing clients keep evicting removed rows cleanly.
+ */
+function classifyDeltaRows(
+  allRows: WorkItem[],
+  options: {
+    includeColdArchive: boolean;
+    isCold: (item: WorkItem) => boolean;
+    statusFilterSet: Set<string> | null;
+    typeFilterSet: Set<string> | null;
+    movedOutIds?: string[];
+  }
+): {
+  items: WorkItem[];
+  deleted_ids: string[];
+  tombstone_ids: string[];
+  evicted_ids: string[];
+} {
+  const items: WorkItem[] = [];
+  const activeIds = new Set<string>();
+  const tombstoneSet = new Set<string>();
+  const evictedSet = new Set<string>();
+
+  for (const row of allRows) {
+    if (!row?.id) continue;
+    if (row.deleted_at) {
+      tombstoneSet.add(row.id);
+      continue;
+    }
+    if (options.statusFilterSet && !options.statusFilterSet.has(row.status)) {
+      evictedSet.add(row.id);
+      continue;
+    }
+    if (options.typeFilterSet && !options.typeFilterSet.has(row.item_type)) {
+      evictedSet.add(row.id);
+      continue;
+    }
+    if (!options.includeColdArchive && options.isCold(row)) {
+      evictedSet.add(row.id);
+      continue;
+    }
+    items.push(row);
+    activeIds.add(row.id);
   }
 
-  if (typeof queryBuilder.range !== 'function') {
-    const res = await queryBuilder;
-    if (res?.error) return { data: [], error: res.error };
-    return { data: (res?.data || []) as T[], error: null };
-  }
-
-  const CHUNK_SIZE = 1000;
-  let allData: T[] = [];
-  let from = 0;
-  let hasMore = true;
-
-  while (hasMore) {
-    const chunkQuery = queryBuilder.range(from, from + CHUNK_SIZE - 1);
-    const { data, error } = await chunkQuery;
-    if (error) {
-      return { data: allData, error };
-    }
-    if (!data || data.length === 0) {
-      break;
-    }
-    allData.push(...data);
-    if (data.length < CHUNK_SIZE) {
-      hasMore = false;
-    } else {
-      from += CHUNK_SIZE;
+  for (const movedId of options.movedOutIds || []) {
+    if (movedId && !activeIds.has(movedId) && !tombstoneSet.has(movedId)) {
+      evictedSet.add(movedId);
     }
   }
 
-  return { data: allData, error: null };
+  const tombstone_ids = Array.from(tombstoneSet);
+  const evicted_ids = Array.from(evictedSet);
+  const deletedSet = new Set<string>([...tombstone_ids, ...evicted_ids]);
+  const deleted_ids = Array.from(deletedSet);
+
+  return { items, deleted_ids, tombstone_ids, evicted_ids };
 }
 
 /**
  * Resolves a sprint target string (either UUID or name) to a Set of matching
  * identifiers across relational tracker.sprints and project settings.
+ * In portfolio mode (`!projectId`), expands resolved sprint names across all
+ * sibling projects so shared sprint names (e.g. "Sprint 2026-Q3") load all projects' items.
  */
 async function resolveSprintIdentifiers(
   tenantId: string,
   targetSprint: string,
   projectId?: string,
-  projectSettings?: any
+  projectSettingsOrList?: any
 ): Promise<Set<string>> {
   const ids = new Set<string>([targetSprint]);
+  const resolvedNames = new Set<string>();
+  const settingsList: any[] = Array.isArray(projectSettingsOrList)
+    ? projectSettingsOrList
+    : projectSettingsOrList
+    ? [projectSettingsOrList]
+    : [];
+
+  const isTargetUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(targetSprint);
+  if (!isTargetUuid) {
+    resolvedNames.add(targetSprint);
+  }
+
   try {
     const sprintTable = supabaseAdmin.from('sprints');
     if (sprintTable && typeof sprintTable.select === 'function') {
@@ -82,37 +186,73 @@ async function resolveSprintIdentifiers(
       if (projectId && typeof query.eq === 'function') {
         query = query.eq('project_id', projectId);
       }
-      if (typeof query.or === 'function') {
-        const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(targetSprint);
-        if (isUuid) {
-          query = query.or(`id.eq.${targetSprint},name.eq."${targetSprint.replace(/"/g, '\\"')}"`);
-        } else {
-          // Double-quote PostgREST string literal to allow punctuated names (e.g. "Sprint (Q4)") while escaping internal quotes
-          const escaped = targetSprint.replace(/"/g, '\\"');
-          query = query.or(`id.eq."${escaped}",name.eq."${escaped}"`);
-        }
+      if (isTargetUuid && typeof query.or === 'function') {
+        const escaped = targetSprint.replace(/"/g, '\\"');
+        query = query.or(`id.eq.${targetSprint},name.eq."${escaped}"`);
+      } else if (!isTargetUuid && typeof query.eq === 'function') {
+        query = query.eq('name', targetSprint);
       }
       const res = await query;
       if (Array.isArray(res?.data)) {
         res.data.forEach((r: any) => {
           if (r.id) ids.add(String(r.id));
-          if (r.name) ids.add(String(r.name));
+          if (r.name) {
+            ids.add(String(r.name));
+            resolvedNames.add(String(r.name));
+          }
         });
+      }
+
+      // In portfolio mode, if the target was a single project's sprint UUID, resolve sibling projects' sprints sharing the same name
+      if (!projectId && isTargetUuid && resolvedNames.size > 0) {
+        for (const sName of Array.from(resolvedNames)) {
+          let siblingQuery: any = sprintTable.select('id, name').eq('tenant_id', tenantId);
+          if (typeof siblingQuery.eq === 'function') {
+            siblingQuery = siblingQuery.eq('name', sName);
+            const siblingRes = await siblingQuery;
+            if (Array.isArray(siblingRes?.data)) {
+              siblingRes.data.forEach((r: any) => {
+                if (r.id) ids.add(String(r.id));
+                if (r.name) ids.add(String(r.name));
+              });
+            }
+          }
+        }
       }
     }
   } catch {
     // Non-fatal, check project settings sprints
   }
 
-  // Check project settings sprint definitions
-  const settingsSprints = projectSettings?.sprint_settings?.sprints;
-  if (Array.isArray(settingsSprints)) {
+  // Check project settings sprint definitions (first pass to discover matching names, second pass to expand across portfolio)
+  for (const settings of settingsList) {
+    const settingsSprints = settings?.sprint_settings?.sprints;
+    if (!Array.isArray(settingsSprints)) continue;
     settingsSprints.forEach((s: any) => {
       if (s.id === targetSprint || s.name === targetSprint) {
         if (s.id) ids.add(String(s.id));
-        if (s.name) ids.add(String(s.name));
+        if (s.name) {
+          ids.add(String(s.name));
+          resolvedNames.add(String(s.name));
+        }
       }
     });
+  }
+
+  if (resolvedNames.size > 0) {
+    for (const settings of settingsList) {
+      const settingsSprints = settings?.sprint_settings?.sprints;
+      if (!Array.isArray(settingsSprints)) continue;
+      settingsSprints.forEach((s: any) => {
+        if (
+          (s.name && resolvedNames.has(String(s.name))) ||
+          (s.id && ids.has(String(s.id)))
+        ) {
+          if (s.id) ids.add(String(s.id));
+          if (s.name) ids.add(String(s.name));
+        }
+      });
+    }
   }
 
   return ids;
@@ -120,11 +260,152 @@ async function resolveSprintIdentifiers(
 
 function isItemInTargetSprint(it: WorkItem, targetSet: Set<string>): boolean {
   const sprintName = it.metadata?.sprint;
-  const sprintId = it.metadata?.sprint_id;
+  const metaSprintId = it.metadata?.sprint_id;
+  const topSprintId = it.sprint_id;
   return Boolean(
-    (sprintName && targetSet.has(sprintName)) ||
-    (sprintId && targetSet.has(sprintId))
+    (sprintName && targetSet.has(String(sprintName))) ||
+    (metaSprintId && targetSet.has(String(metaSprintId))) ||
+    (topSprintId && targetSet.has(String(topSprintId)))
   );
+}
+
+const isBacklogWorkItem = (it: WorkItem): boolean =>
+  !it.sprint_id &&
+  (!it.metadata?.sprint ||
+    String(it.metadata.sprint).trim().toLowerCase() === 'unplanned' ||
+    String(it.metadata.sprint).trim() === '');
+
+interface SprintRetentionScope {
+  projectRelationalById: Map<string, string>;
+  projectRelationalByName: Map<string, string>;
+  workspaceRelationalById: Map<string, string>;
+  workspaceRelationalByName: Map<string, string>;
+  settingsById: Map<string, string>;
+  settingsByName: Map<string, string>;
+  hasActiveSprint: boolean;
+  earliestActiveStartMs: number | null;
+}
+
+function buildSprintRetentionScope(
+  projectId: string | undefined,
+  relationalRows: any[],
+  settingsSprints: any[]
+): SprintRetentionScope {
+  const projectRelationalById = new Map<string, string>();
+  const projectRelationalByName = new Map<string, string>();
+  const workspaceRelationalById = new Map<string, string>();
+  const workspaceRelationalByName = new Map<string, string>();
+  const settingsById = new Map<string, string>();
+  const settingsByName = new Map<string, string>();
+  let hasActiveSprint = false;
+  let earliestActiveStartMs: number | null = null;
+
+  const trackActive = (s: any) => {
+    hasActiveSprint = true;
+    const rawDate = s.started_at || s.start_date || s.created_at;
+    if (rawDate) {
+      const sTime = new Date(rawDate).getTime();
+      if (!isNaN(sTime) && (earliestActiveStartMs === null || sTime < earliestActiveStartMs)) {
+        earliestActiveStartMs = sTime;
+      }
+    }
+  };
+
+  for (const s of relationalRows) {
+    if (!s) continue;
+    const effectiveStatus = getEffectiveSprintStatus(s);
+    const idStr = s.id ? String(s.id) : '';
+    const nameStr = s.name ? String(s.name) : '';
+    const isWorkspace = !s.project_id;
+    const matchesProject = Boolean(projectId && s.project_id === projectId);
+    if (!isWorkspace && !matchesProject) continue;
+
+    if (matchesProject) {
+      if (idStr) projectRelationalById.set(idStr, effectiveStatus);
+      if (nameStr) projectRelationalByName.set(nameStr, effectiveStatus);
+    } else if (isWorkspace) {
+      if (idStr) workspaceRelationalById.set(idStr, effectiveStatus);
+      if (nameStr) workspaceRelationalByName.set(nameStr, effectiveStatus);
+    }
+    if (effectiveStatus === 'active') {
+      trackActive(s);
+    }
+  }
+
+  for (const s of settingsSprints) {
+    if (!s) continue;
+    const idStr = s.id ? String(s.id) : '';
+    const nameStr = s.name ? String(s.name) : '';
+    // Relational sprint rows are authoritative over potentially stale settings copies
+    if (idStr && (projectRelationalById.has(idStr) || workspaceRelationalById.has(idStr))) {
+      continue;
+    }
+    const effectiveStatus = getEffectiveSprintStatus(s);
+    if (idStr) settingsById.set(idStr, effectiveStatus);
+    if (nameStr) settingsByName.set(nameStr, effectiveStatus);
+    if (
+      effectiveStatus === 'active' &&
+      !(nameStr && projectRelationalByName.get(nameStr) === 'completed')
+    ) {
+      trackActive(s);
+    }
+  }
+
+  return {
+    projectRelationalById,
+    projectRelationalByName,
+    workspaceRelationalById,
+    workspaceRelationalByName,
+    settingsById,
+    settingsByName,
+    hasActiveSprint,
+    earliestActiveStartMs,
+  };
+}
+
+function isSprintRetainedInScope(
+  scope: SprintRetentionScope | undefined,
+  sprintId?: string | null,
+  sprintName?: string | null
+): boolean {
+  if (!scope) return false;
+  // 1. Resolve by sprint ID first (project relational -> workspace relational -> settings fallback)
+  if (sprintId) {
+    const idStr = String(sprintId);
+    if (scope.projectRelationalById.has(idStr)) {
+      return scope.projectRelationalById.get(idStr) !== 'completed';
+    }
+    if (scope.workspaceRelationalById.has(idStr)) {
+      return scope.workspaceRelationalById.get(idStr) !== 'completed';
+    }
+    if (scope.settingsById.has(idStr)) {
+      return scope.settingsById.get(idStr) !== 'completed';
+    }
+  }
+  // 2. Fallback to legacy metadata.sprint selector (may store either a sprint ID or a name).
+  // Precedence: project relational -> project settings -> workspace relational (ID before name per scope).
+  if (sprintName) {
+    const sel = String(sprintName);
+    if (scope.projectRelationalById.has(sel)) {
+      return scope.projectRelationalById.get(sel) !== 'completed';
+    }
+    if (scope.projectRelationalByName.has(sel)) {
+      return scope.projectRelationalByName.get(sel) !== 'completed';
+    }
+    if (scope.settingsById.has(sel)) {
+      return scope.settingsById.get(sel) !== 'completed';
+    }
+    if (scope.settingsByName.has(sel)) {
+      return scope.settingsByName.get(sel) !== 'completed';
+    }
+    if (scope.workspaceRelationalById.has(sel)) {
+      return scope.workspaceRelationalById.get(sel) !== 'completed';
+    }
+    if (scope.workspaceRelationalByName.has(sel)) {
+      return scope.workspaceRelationalByName.get(sel) !== 'completed';
+    }
+  }
+  return false;
 }
 
 export async function GET(req: NextRequest) {
@@ -141,7 +422,13 @@ export async function GET(req: NextRequest) {
   const format = searchParams.get('format') || 'flat'; // 'flat' | 'tree' | 'board'
   const statusFilter = searchParams.get('status');
   const typeFilter = searchParams.get('item_type');
-  const updatedSince = searchParams.get('updated_since');
+  const statusFilterSet = parseCsvFilterSet(statusFilter);
+  const typeFilterSet = parseCsvFilterSet(typeFilter);
+  const rawUpdatedSince = searchParams.get('updated_since');
+  const updatedSince = rawUpdatedSince && rawUpdatedSince.trim() ? rawUpdatedSince.trim() : null;
+  if (updatedSince && Number.isNaN(new Date(updatedSince).getTime())) {
+    return NextResponse.json({ error: 'Invalid "updated_since" timestamp' }, { status: 400 });
+  }
   const includeColdArchive =
     searchParams.get('include_cold_archive') === 'true' ||
     searchParams.get('include_archived') === 'true';
@@ -239,46 +526,73 @@ export async function GET(req: NextRequest) {
       touchQuery = touchQuery.limit(1);
     }
 
-    let touchData: any = null;
-    if (typeof touchQuery.maybeSingle === 'function') {
-      const res = await touchQuery.maybeSingle();
-      touchData = res?.data;
-    } else if (typeof touchQuery.single === 'function') {
-      const res = await touchQuery.single().catch(() => ({ data: null }));
-      touchData = res?.data;
-    } else if (typeof touchQuery.then === 'function') {
-      const res = await touchQuery.catch(() => ({ data: null }));
-      touchData = Array.isArray(res?.data) ? res.data[0] : res?.data;
-    }
+    const execTouchQuery = async (q: any): Promise<any> => {
+      if (typeof q.maybeSingle === 'function') {
+        const res = await q.maybeSingle();
+        // Compatibility fallback: tolerate touch query errors by falling through to the main query.
+        if (res?.error) return null;
+        return res?.data ?? null;
+      }
+      if (typeof q.single === 'function') {
+        const res = await q.single().catch(() => ({ data: null }));
+        if (res?.error) return null;
+        return res?.data ?? null;
+      }
+      if (typeof q.then === 'function') {
+        const res = await q.catch(() => ({ data: null }));
+        if (res?.error) return null;
+        return Array.isArray(res?.data) ? res.data[0] : res?.data ?? null;
+      }
+      return null;
+    };
 
-    // Check projects updated_at as well for schema/status changes
+    // Check projects updated_at as well for schema/status changes (in parallel with work_items touch query)
     let projTouchQuery: any = supabaseAdmin
       .from('projects')
       .select('updated_at')
       .eq('tenant_id', authCtx.tenant.id);
     if (typeof projTouchQuery.order === 'function') projTouchQuery = projTouchQuery.order('updated_at', { ascending: false });
     if (typeof projTouchQuery.limit === 'function') projTouchQuery = projTouchQuery.limit(1);
-    const { data: projTouchData } = typeof projTouchQuery.maybeSingle === 'function'
-      ? await projTouchQuery.maybeSingle()
-      : typeof projTouchQuery.single === 'function'
-      ? await projTouchQuery.single().catch(() => ({ data: null }))
-      : { data: null };
 
-    const projMs = projTouchData?.updated_at ? new Date(projTouchData.updated_at).getTime() : 0;
-    const itemMs = touchData?.updated_at ? new Date(touchData.updated_at).getTime() : 0;
+    const [touchData, projTouchData] = await Promise.all([
+      execTouchQuery(touchQuery),
+      execTouchQuery(projTouchQuery),
+    ]);
+
+    const projRawUpdatedAt = typeof projTouchData?.updated_at === 'string' ? projTouchData.updated_at : null;
+    const itemRawUpdatedAt = typeof touchData?.updated_at === 'string' ? touchData.updated_at : null;
+    const projMs = projRawUpdatedAt ? new Date(projRawUpdatedAt).getTime() : 0;
+    const itemMs = itemRawUpdatedAt ? new Date(itemRawUpdatedAt).getTime() : 0;
     const maxPortfolioTouchMs = Math.max(projMs, itemMs);
     const latestTouch = maxPortfolioTouchMs > 0 ? new Date(maxPortfolioTouchMs) : new Date();
-    const latestPortfolioItemAt = itemMs > 0 ? new Date(itemMs).toISOString() : new Date().toISOString();
+    const latestPortfolioItemAt = itemRawUpdatedAt || new Date().toISOString();
 
     const responseHeaders: Record<string, string> = {
       'Last-Modified': latestTouch.toUTCString(),
       'Cache-Control': 'private, no-cache',
     };
 
-    // Build project completion sets for workspace projects to support custom completion statuses
+    // Short-circuit HTTP 304 before querying full project settings, sprints, or work items
+    const clientTimestamp = updatedSince || ifModifiedSince;
+    if (clientTimestamp) {
+      const clientTime = new Date(clientTimestamp).getTime();
+      const compareTime = maxPortfolioTouchMs;
+      if (!isNaN(clientTime) && compareTime <= clientTime && compareTime > 0) {
+        return new Response(null, {
+          status: 304,
+          headers: responseHeaders,
+        });
+      }
+    }
+
+    // Build project completion sets and authoritative sprint retention scopes.
+    // Relational sprint rows (including completed and workspace-wide rows) take precedence
+    // over potentially stale project settings copies.
     const projectCompletionMap = new Map<string, Set<string>>();
-    const activeSprintsByProject = new Map<string, Set<string>>();
-    let earliestActiveSprintStartMs: number | null = null;
+    const settingsSprintsByProject = new Map<string, any[]>();
+    const tenantProjectIds: string[] = [];
+    const tenantProjectSettingsList: any[] = [];
+    let relationalSprintRows: any[] = [];
 
     try {
       const projTable = supabaseAdmin.from('projects');
@@ -290,17 +604,12 @@ export async function GET(req: NextRequest) {
         const { data: tenantProjects } = await projsQuery;
         if (Array.isArray(tenantProjects)) {
           tenantProjects.forEach((p: any) => {
+            if (p.id) tenantProjectIds.push(p.id);
+            if (p.settings) tenantProjectSettingsList.push(p.settings);
             projectCompletionMap.set(p.id, getCompletedStatusSet(p.settings?.statuses));
             const settingsSprints = p.settings?.sprint_settings?.sprints;
             if (Array.isArray(settingsSprints)) {
-              const projSet = activeSprintsByProject.get(p.id) || new Set<string>();
-              settingsSprints.forEach((s: any) => {
-                if (s.status === 'active' || s.is_active || s.is_current) {
-                  if (s.id) projSet.add(String(s.id));
-                  if (s.name) projSet.add(String(s.name));
-                }
-              });
-              activeSprintsByProject.set(p.id, projSet);
+              settingsSprintsByProject.set(p.id, settingsSprints);
             }
           });
         }
@@ -317,40 +626,46 @@ export async function GET(req: NextRequest) {
           .eq('tenant_id', authCtx.tenant.id);
 
         if (typeof sprintQuery.or === 'function') {
-          sprintQuery = sprintQuery.or('status.eq.active,is_active.eq.true');
+          sprintQuery = sprintQuery.or(
+            'status.eq.active,status.eq.planned,status.eq.unplanned,status.eq.completed,status.is.null,is_active.eq.true'
+          );
         }
 
-        const { data: activeSprintRows } = await sprintQuery;
-        if (activeSprintRows && Array.isArray(activeSprintRows)) {
-          activeSprintRows.forEach((s: any) => {
-            if (s.project_id) {
-              const projSet = activeSprintsByProject.get(s.project_id) || new Set<string>();
-              if (s.id) projSet.add(String(s.id));
-              if (s.name) projSet.add(String(s.name));
-              activeSprintsByProject.set(s.project_id, projSet);
-            }
-            const sTime = s.started_at ? new Date(s.started_at).getTime() : new Date(s.created_at).getTime();
-            if (!isNaN(sTime)) {
-              if (earliestActiveSprintStartMs === null || sTime < earliestActiveSprintStartMs) {
-                earliestActiveSprintStartMs = sTime;
-              }
-            }
-          });
+        const { data: allSprintRows } = await sprintQuery;
+        if (allSprintRows && Array.isArray(allSprintRows)) {
+          relationalSprintRows = allSprintRows;
         }
       }
     } catch {
       // Non-fatal, fallback to default cadence
     }
 
+    const retentionScopesByProject = new Map<string, SprintRetentionScope>();
+    const workspaceOnlyScope = buildSprintRetentionScope(undefined, relationalSprintRows, []);
+    let hasActivePortfolioSprint = workspaceOnlyScope.hasActiveSprint;
+    let earliestActiveSprintStartMs: number | null = workspaceOnlyScope.earliestActiveStartMs;
+
+    for (const pid of tenantProjectIds) {
+      const scope = buildSprintRetentionScope(
+        pid,
+        relationalSprintRows,
+        settingsSprintsByProject.get(pid) || []
+      );
+      retentionScopesByProject.set(pid, scope);
+      if (scope.hasActiveSprint) hasActivePortfolioSprint = true;
+      if (
+        scope.earliestActiveStartMs !== null &&
+        (earliestActiveSprintStartMs === null || scope.earliestActiveStartMs < earliestActiveSprintStartMs)
+      ) {
+        earliestActiveSprintStartMs = scope.earliestActiveStartMs;
+      }
+    }
+
     const defaultNonSprintPortfolioCutoffMs = Date.now() - 14 * 24 * 60 * 60 * 1000;
     const DEFAULT_PORTFOLIO_CADENCE_MS = 90 * 24 * 60 * 60 * 1000;
-    let totalActiveSprintsCount = 0;
-    activeSprintsByProject.forEach((set) => {
-      totalActiveSprintsCount += set.size;
-    });
     const portfolioCadenceCutoffMs = earliestActiveSprintStartMs !== null
       ? earliestActiveSprintStartMs
-      : totalActiveSprintsCount > 0
+      : hasActivePortfolioSprint
       ? Date.now() - DEFAULT_PORTFOLIO_CADENCE_MS
       : defaultNonSprintPortfolioCutoffMs;
 
@@ -359,82 +674,55 @@ export async function GET(req: NextRequest) {
       if (!isItemCompleted(it.status, completionSet)) return false;
 
       const sprintName = it.metadata?.sprint;
-      const sprintId = it.metadata?.sprint_id;
+      const sprintId = it.sprint_id || it.metadata?.sprint_id;
       if (sprintName || sprintId) {
-        const activeSet = it.project_id ? activeSprintsByProject.get(it.project_id) : undefined;
-        const isActive = Boolean(
-          activeSet && (
-            (sprintName && activeSet.has(sprintName)) ||
-            (sprintId && activeSet.has(sprintId))
-          )
-        );
-        return !isActive;
+        const scope =
+          (it.project_id && retentionScopesByProject.get(it.project_id)) || workspaceOnlyScope;
+        return !isSprintRetainedInScope(scope, sprintId, sprintName);
       }
 
       const updatedMs = new Date(it.updated_at).getTime();
       return isNaN(updatedMs) || updatedMs < portfolioCadenceCutoffMs;
     };
 
-    const clientTimestamp = updatedSince || ifModifiedSince;
-    if (clientTimestamp) {
-      const clientTime = new Date(clientTimestamp).getTime();
-      const compareTime = updatedSince ? itemMs : maxPortfolioTouchMs;
-      if (!isNaN(clientTime) && compareTime <= clientTime && compareTime > 0) {
-        return new Response(null, {
-          status: 304,
-          headers: responseHeaders,
-        });
-      }
-    }
-
     if (updatedSince) {
-      let deltaQuery: any = supabaseAdmin
-        .from('work_items')
-        .select(cardProjection)
-        .eq('tenant_id', authCtx.tenant.id);
+      const updatedSinceMs = new Date(updatedSince).getTime();
+      const upperWatermark =
+        itemRawUpdatedAt && itemMs >= updatedSinceMs ? itemRawUpdatedAt : null;
 
-      if (typeof deltaQuery.gt === 'function') {
-        deltaQuery = deltaQuery.gt('updated_at', updatedSince);
-      }
-      if (statusFilter && typeof deltaQuery.eq === 'function') {
-        deltaQuery = deltaQuery.eq('status', statusFilter);
-      }
-      if (typeFilter && typeof deltaQuery.eq === 'function') {
-        deltaQuery = deltaQuery.eq('item_type', typeFilter);
-      }
-      if (typeof deltaQuery.order === 'function') {
-        deltaQuery = deltaQuery.order('order_index', { ascending: true });
-      }
-
-      const { data: rawDeltaRows, error: deltaErr } = await fetchAllRows<WorkItem>(deltaQuery);
+      // Do NOT filter deltaQuery by status or item_type in SQL: items transitioning
+      // out of a filtered status/type must be returned so the client evicts them.
+      // Page with keyset `(updated_at ASC, id ASC)` and a fixed upper watermark so
+      // concurrent edits never cause offset pagination to skip unread rows.
+      const {
+        data: rawDeltaRows,
+        error: deltaErr,
+        completedCursor,
+      } = await fetchDeltaRows<WorkItem>(
+        () =>
+          supabaseAdmin
+            .from('work_items')
+            .select(cardProjection)
+            .eq('tenant_id', authCtx.tenant.id),
+        { updatedSince, upperWatermark }
+      );
       if (deltaErr) {
         return NextResponse.json({ error: deltaErr.message }, { status: 500 });
       }
 
       const allRows = ((rawDeltaRows || []) as any[]).map(mapThinCard);
-      const deleted_ids = allRows.filter((r) => r.deleted_at).map((r) => r.id);
-      let items: WorkItem[] = [];
+      const { items, deleted_ids, tombstone_ids, evicted_ids } = classifyDeltaRows(allRows, {
+        includeColdArchive,
+        isCold: isPortfolioItemCold,
+        statusFilterSet,
+        typeFilterSet,
+      });
 
-      if (!includeColdArchive) {
-        allRows.forEach((r) => {
-          if (r.deleted_at) return;
-          if (isPortfolioItemCold(r)) {
-            deleted_ids.push(r.id);
-          } else {
-            items.push(r);
-          }
-        });
-      } else {
-        items = allRows.filter((r) => !r.deleted_at);
-      }
-
-      const latestDeltaMs = Math.max(
-        itemMs,
-        allRows.length > 0
-          ? Math.max(...allRows.map((r) => new Date(r.updated_at).getTime()).filter((t) => !isNaN(t)))
-          : 0
-      );
-      const deltaCursor = latestDeltaMs > 0 ? new Date(latestDeltaMs).toISOString() : updatedSince || latestPortfolioItemAt;
+      const maxCursor = pickMaxRawTimestamp([
+        completedCursor,
+        ...allRows.map((r) => r.updated_at),
+      ]);
+      const deltaCursor = maxCursor.raw || updatedSince || latestPortfolioItemAt;
 
       return NextResponse.json(
         {
@@ -442,7 +730,10 @@ export async function GET(req: NextRequest) {
           all_projects: true,
           items,
           deleted_ids,
+          tombstone_ids,
+          evicted_ids,
           latest_at: deltaCursor,
+          cursor: deltaCursor,
           is_delta: true,
           count: items.length,
         },
@@ -458,9 +749,9 @@ export async function GET(req: NextRequest) {
     if (typeof itemsQuery.is === 'function') {
       itemsQuery = itemsQuery.is('deleted_at', null);
     }
-    itemsQuery = itemsQuery.order('order_index', { ascending: true });
     if (statusFilter) itemsQuery = itemsQuery.eq('status', statusFilter);
     if (typeFilter) itemsQuery = itemsQuery.eq('item_type', typeFilter);
+    itemsQuery = applyDeterministicItemOrder(itemsQuery);
 
     const { data: rawItems, error: itemsErr } = await fetchAllRows<WorkItem>(itemsQuery);
     if (itemsErr) {
@@ -473,15 +764,31 @@ export async function GET(req: NextRequest) {
     const isTargetingSprint = Boolean(targetSprint);
     let targetSprintSet = new Set<string>();
     if (isTargetingSprint) {
-      targetSprintSet = await resolveSprintIdentifiers(authCtx.tenant.id, targetSprint!);
+      targetSprintSet = await resolveSprintIdentifiers(
+        authCtx.tenant.id,
+        targetSprint!,
+        undefined,
+        tenantProjectSettingsList
+      );
       allPortfolioItems = allPortfolioItems.filter((it) => isItemInTargetSprint(it, targetSprintSet));
     }
 
     let items = allPortfolioItems;
     let coldCount = 0;
+    let coldBacklogCount = 0;
     if (!includeColdArchive && !isTargetingSprint) {
-      items = allPortfolioItems.filter((it) => !isPortfolioItemCold(it));
-      coldCount = allPortfolioItems.length - items.length;
+      const hotItems: WorkItem[] = [];
+      for (const it of allPortfolioItems) {
+        if (isPortfolioItemCold(it)) {
+          coldCount += 1;
+          if (isBacklogWorkItem(it)) {
+            coldBacklogCount += 1;
+          }
+        } else {
+          hotItems.push(it);
+        }
+      }
+      items = hotItems;
     }
 
     if (format === 'tree') {
@@ -512,6 +819,7 @@ export async function GET(req: NextRequest) {
           latest_at: latestPortfolioItemAt,
           is_delta: false,
           cold_count: coldCount,
+          cold_backlog_count: coldBacklogCount,
         },
         { headers: responseHeaders }
       );
@@ -548,6 +856,7 @@ export async function GET(req: NextRequest) {
           latest_at: latestPortfolioItemAt,
           is_delta: false,
           cold_count: coldCount,
+          cold_backlog_count: coldBacklogCount,
         },
         { headers: responseHeaders }
       );
@@ -564,6 +873,7 @@ export async function GET(req: NextRequest) {
         latest_at: latestPortfolioItemAt,
         is_delta: false,
         cold_count: coldCount,
+        cold_backlog_count: coldBacklogCount,
       },
       { headers: responseHeaders }
     );
@@ -615,107 +925,29 @@ export async function GET(req: NextRequest) {
   let touchData: any = null;
   if (typeof touchQuery.maybeSingle === 'function') {
     const res = await touchQuery.maybeSingle();
-    touchData = res?.data;
+    // Compatibility fallback: tolerate touch query errors by falling through to the main query.
+    if (!res?.error) touchData = res?.data;
   } else if (typeof touchQuery.single === 'function') {
     const res = await touchQuery.single().catch(() => ({ data: null }));
-    touchData = res?.data;
+    if (!res?.error) touchData = res?.data;
   } else if (typeof touchQuery.then === 'function') {
     const res = await touchQuery.catch(() => ({ data: null }));
-    touchData = Array.isArray(res?.data) ? res.data[0] : res?.data;
+    if (!res?.error) touchData = Array.isArray(res?.data) ? res.data[0] : res?.data;
   }
 
   const projectUpdatedAt = project.updated_at ? new Date(project.updated_at).getTime() : 0;
-  const itemUpdatedAt = touchData?.updated_at ? new Date(touchData.updated_at).getTime() : 0;
+  const itemRawUpdatedAt = typeof touchData?.updated_at === 'string' ? touchData.updated_at : null;
+  const itemUpdatedAt = itemRawUpdatedAt ? new Date(itemRawUpdatedAt).getTime() : 0;
   const maxTouchMs = Math.max(projectUpdatedAt, itemUpdatedAt);
   const latestTouch = maxTouchMs > 0 ? new Date(maxTouchMs) : new Date();
-  const latestItemAt = itemUpdatedAt > 0 ? new Date(itemUpdatedAt).toISOString() : new Date().toISOString();
+  const latestItemAt = itemRawUpdatedAt || new Date().toISOString();
 
   const responseHeaders: Record<string, string> = {
     'Last-Modified': latestTouch.toUTCString(),
     'Cache-Control': 'private, no-cache',
   };
 
-  // Sprint lifecycle-aware cold partitioning:
-  // Active sprint tasks are never cold. Tasks completed within the active sprint lifecycle
-  // or project cadence are retained; older completed items from closed sprints are cold-partitioned.
-  const activeSprints = new Set<string>();
-  let earliestActiveSprintStartMs: number | null = null;
-
-  try {
-    const sprintTable = supabaseAdmin.from('sprints');
-    if (sprintTable && typeof sprintTable.select === 'function') {
-      let sprintQuery: any = sprintTable
-        .select('id, name, started_at, created_at, status, is_active')
-        .eq('tenant_id', authCtx.tenant.id)
-        .eq('project_id', project.id);
-
-      if (typeof sprintQuery.or === 'function') {
-        sprintQuery = sprintQuery.or('status.eq.active,is_active.eq.true');
-      }
-
-      const { data: relationalSprints } = await sprintQuery;
-      if (relationalSprints && Array.isArray(relationalSprints)) {
-        relationalSprints.forEach((s: any) => {
-          if (s.status === 'active' || s.is_active) {
-            if (s.id) activeSprints.add(s.id);
-            if (s.name) activeSprints.add(s.name);
-            const sTime = s.started_at ? new Date(s.started_at).getTime() : new Date(s.created_at).getTime();
-            if (!isNaN(sTime)) {
-              if (earliestActiveSprintStartMs === null || sTime < earliestActiveSprintStartMs) {
-                earliestActiveSprintStartMs = sTime;
-              }
-            }
-          }
-        });
-      }
-    }
-  } catch {
-    // Non-fatal, fallback to project settings
-  }
-
-  // Fallback to project settings sprint definitions
-  (project?.settings?.sprint_settings?.sprints || []).forEach((s: any) => {
-    if (s.status === 'active' || s.is_active || s.is_current) {
-      if (s.id) activeSprints.add(s.id);
-      if (s.name) activeSprints.add(s.name);
-      const sDate = s.started_at || s.start_date;
-      if (sDate) {
-        const sTime = new Date(sDate).getTime();
-        if (!isNaN(sTime)) {
-          if (earliestActiveSprintStartMs === null || sTime < earliestActiveSprintStartMs) {
-            earliestActiveSprintStartMs = sTime;
-          }
-        }
-      }
-    }
-  });
-
-  // Default cadence: 90 days (quarterly sprint lifecycle) or configured sprint cadence
-  const defaultNonSprintProjectCutoffMs = Date.now() - 14 * 24 * 60 * 60 * 1000;
-  const projectCadenceDays = Number(project?.settings?.sprint_settings?.cadence_days) || 90;
-  const projectCadenceCutoffMs = earliestActiveSprintStartMs !== null
-    ? earliestActiveSprintStartMs
-    : activeSprints.size > 0
-    ? Date.now() - projectCadenceDays * 24 * 60 * 60 * 1000
-    : defaultNonSprintProjectCutoffMs;
-
-  const projectCompletedStatuses = getCompletedStatusSet(project?.settings?.statuses);
-
-  const isProjectItemCold = (it: WorkItem): boolean => {
-    if (!isItemCompleted(it.status, projectCompletedStatuses)) return false;
-    const sprintName = it.metadata?.sprint;
-    const sprintId = it.metadata?.sprint_id;
-    if (sprintName || sprintId) {
-      const isActive = Boolean(
-        (sprintName && activeSprints.has(sprintName)) ||
-        (sprintId && activeSprints.has(sprintId))
-      );
-      return !isActive;
-    }
-    const updatedMs = new Date(it.updated_at).getTime();
-    return isNaN(updatedMs) || updatedMs < projectCadenceCutoffMs;
-  };
-
+  // Short-circuit HTTP 304 before querying sprints or full work items
   const clientTimestamp = updatedSince || ifModifiedSince;
   if (clientTimestamp) {
     const clientTime = new Date(clientTimestamp).getTime();
@@ -728,90 +960,153 @@ export async function GET(req: NextRequest) {
     }
   }
 
+  // Sprint lifecycle-aware cold partitioning:
+  // Active and future/planned/unplanned sprint tasks (including workspace-wide sprints) are never cold.
+  // Relational sprint rows (including completed rows) take precedence over stale settings copies.
+  let projectRelationalSprints: any[] = [];
+
+  try {
+    const sprintTable = supabaseAdmin.from('sprints');
+    if (sprintTable && typeof sprintTable.select === 'function') {
+      let sprintQuery: any = sprintTable
+        .select('id, name, project_id, started_at, created_at, status, is_active')
+        .eq('tenant_id', authCtx.tenant.id);
+
+      if (typeof sprintQuery.or === 'function') {
+        sprintQuery = sprintQuery.or(`project_id.eq.${project.id},project_id.is.null`);
+      } else if (typeof sprintQuery.eq === 'function') {
+        sprintQuery = sprintQuery.eq('project_id', project.id);
+      }
+
+      const { data: relationalSprints } = await sprintQuery;
+      if (relationalSprints && Array.isArray(relationalSprints)) {
+        projectRelationalSprints = relationalSprints;
+      }
+    }
+  } catch {
+    // Non-fatal, fallback to project settings
+  }
+
+  const projectRetentionScope = buildSprintRetentionScope(
+    project.id,
+    projectRelationalSprints,
+    project?.settings?.sprint_settings?.sprints || []
+  );
+
+  // Default cadence: 90 days (quarterly sprint lifecycle) or configured sprint cadence
+  const defaultNonSprintProjectCutoffMs = Date.now() - 14 * 24 * 60 * 60 * 1000;
+  const projectCadenceDays = Number(project?.settings?.sprint_settings?.cadence_days) || 90;
+  const projectCadenceCutoffMs = projectRetentionScope.earliestActiveStartMs !== null
+    ? projectRetentionScope.earliestActiveStartMs
+    : projectRetentionScope.hasActiveSprint
+    ? Date.now() - projectCadenceDays * 24 * 60 * 60 * 1000
+    : defaultNonSprintProjectCutoffMs;
+
+  const projectCompletedStatuses = getCompletedStatusSet(project?.settings?.statuses);
+
+  const isProjectItemCold = (it: WorkItem): boolean => {
+    if (!isItemCompleted(it.status, projectCompletedStatuses)) return false;
+    const sprintName = it.metadata?.sprint;
+    const sprintId = it.sprint_id || it.metadata?.sprint_id;
+    if (sprintName || sprintId) {
+      return !isSprintRetainedInScope(projectRetentionScope, sprintId, sprintName);
+    }
+    const updatedMs = new Date(it.updated_at).getTime();
+    return isNaN(updatedMs) || updatedMs < projectCadenceCutoffMs;
+  };
+
   // Incremental Delta Logic
   if (updatedSince) {
-    let deltaQuery: any = supabaseAdmin
-      .from('work_items')
-      .select(cardProjection)
-      .eq('tenant_id', authCtx.tenant.id)
-      .eq('project_id', project.id);
+    const updatedSinceMs = new Date(updatedSince).getTime();
+    const upperWatermark =
+      itemRawUpdatedAt && itemUpdatedAt >= updatedSinceMs ? itemRawUpdatedAt : null;
 
-    if (typeof deltaQuery.gt === 'function') {
-      deltaQuery = deltaQuery.gt('updated_at', updatedSince);
-    }
-    if (statusFilter && typeof deltaQuery.eq === 'function') {
-      deltaQuery = deltaQuery.eq('status', statusFilter);
-    }
-    if (typeFilter && typeof deltaQuery.eq === 'function') {
-      deltaQuery = deltaQuery.eq('item_type', typeFilter);
-    }
-    if (typeof deltaQuery.order === 'function') {
-      deltaQuery = deltaQuery.order('order_index', { ascending: true });
-    }
-
-    const { data: rawDeltaRows, error: deltaErr } = await fetchAllRows<WorkItem>(deltaQuery);
+    // Do NOT filter deltaQuery by status or item_type in SQL: items transitioning
+    // out of a filtered status/type must be returned so the client evicts them.
+    // Page with keyset `(updated_at ASC, id ASC)` and a fixed upper watermark so
+    // concurrent edits never cause offset pagination to skip unread rows.
+    const {
+      data: rawDeltaRows,
+      error: deltaErr,
+      completedCursor,
+    } = await fetchDeltaRows<WorkItem>(
+      () =>
+        supabaseAdmin
+          .from('work_items')
+          .select(cardProjection)
+          .eq('tenant_id', authCtx.tenant.id)
+          .eq('project_id', project.id),
+      { updatedSince, upperWatermark }
+    );
     if (deltaErr) {
       return NextResponse.json({ error: deltaErr.message }, { status: 500 });
     }
 
     const allRows = ((rawDeltaRows || []) as any[]).map(mapThinCard);
-    const deleted_ids = allRows.filter((r) => r.deleted_at).map((r) => r.id);
 
-    // If project metadata or item assignments were updated, discover items moved out of this project
-    const updatedSinceTime = new Date(updatedSince).getTime();
-    if (!isNaN(updatedSinceTime) && projectUpdatedAt > updatedSinceTime) {
-      try {
-        const auditTable = supabaseAdmin.from('audit_logs');
-        if (auditTable && typeof auditTable.select === 'function') {
-          let auditQuery: any = auditTable
-            .select('item_id, changes')
-            .eq('tenant_id', authCtx.tenant.id);
-          if (typeof auditQuery.gt === 'function') {
-            auditQuery = auditQuery.gt('created_at', updatedSince);
-          }
-          const { data: moveLogs } = await auditQuery;
-          if (Array.isArray(moveLogs)) {
-            for (const log of moveLogs) {
-              const beforeProj = log.changes?.project_id?.before;
-              if (beforeProj === project.id && log.item_id && !deleted_ids.includes(log.item_id)) {
-                deleted_ids.push(log.item_id);
-              }
-            }
+    // Discover items moved out of this project since `updatedSince`.
+    // Runs on every delta poll because single-item moves may not bump `projects.updated_at`.
+    // Filter to moves out of this project and paginate past PostgREST's 1,000-row cap
+    // so heavy audit activity never hides a moved card behind unrelated edits.
+    const movedOutIds: string[] = [];
+    const auditTable = supabaseAdmin.from('audit_logs');
+    if (auditTable && typeof auditTable.select === 'function') {
+      let auditQuery: any = auditTable
+        .select('id, item_id, changed_fields, created_at')
+        .eq('tenant_id', authCtx.tenant.id);
+      if (typeof auditQuery.gt === 'function') {
+        auditQuery = auditQuery.gt('created_at', updatedSince);
+      }
+      if (typeof auditQuery.eq === 'function') {
+        auditQuery = auditQuery.eq('changed_fields->project_id->>before', project.id);
+      }
+      if (typeof auditQuery.order === 'function') {
+        const ordered = auditQuery.order('created_at', { ascending: true });
+        auditQuery =
+          ordered && typeof ordered.order === 'function'
+            ? ordered.order('id', { ascending: true })
+            : ordered;
+      }
+      const auditRes = await fetchAllRows(auditQuery);
+      if (auditRes?.error) {
+        return NextResponse.json(
+          { error: auditRes.error.message || 'Failed to read move audit logs' },
+          { status: 500 }
+        );
+      }
+      if (Array.isArray(auditRes?.data)) {
+        for (const log of auditRes.data) {
+          const beforeProj = log.changed_fields?.project_id?.before;
+          if (beforeProj === project.id && log.item_id) {
+            movedOutIds.push(log.item_id);
           }
         }
-      } catch {
-        // Fallback: non-fatal
       }
     }
-    let items: WorkItem[] = [];
 
-    if (!includeColdArchive) {
-      allRows.forEach((r) => {
-        if (r.deleted_at) return;
-        if (isProjectItemCold(r)) {
-          deleted_ids.push(r.id);
-        } else {
-          items.push(r);
-        }
-      });
-    } else {
-      items = allRows.filter((r) => !r.deleted_at);
-    }
+    const { items, deleted_ids, tombstone_ids, evicted_ids } = classifyDeltaRows(allRows, {
+      includeColdArchive,
+      isCold: isProjectItemCold,
+      statusFilterSet,
+      typeFilterSet,
+      movedOutIds,
+    });
 
-    const latestDeltaMs = Math.max(
-      itemUpdatedAt,
-      allRows.length > 0
-        ? Math.max(...allRows.map((r) => new Date(r.updated_at).getTime()).filter((t) => !isNaN(t)))
-        : 0
-    );
-    const deltaCursor = latestDeltaMs > 0 ? new Date(latestDeltaMs).toISOString() : updatedSince || latestItemAt;
+    const maxCursor = pickMaxRawTimestamp([
+      completedCursor,
+      ...allRows.map((r) => r.updated_at),
+    ]);
+    const deltaCursor = maxCursor.raw || updatedSince || latestItemAt;
 
     return NextResponse.json(
       {
         project: { id: project.id, slug: project.slug, name: project.name },
         items,
         deleted_ids,
+        tombstone_ids,
+        evicted_ids,
         latest_at: deltaCursor,
+        cursor: deltaCursor,
         is_delta: true,
         count: items.length,
       },
@@ -830,10 +1125,9 @@ export async function GET(req: NextRequest) {
     itemsQuery = itemsQuery.is('deleted_at', null);
   }
 
-  itemsQuery = itemsQuery.order('order_index', { ascending: true });
-
   if (statusFilter) itemsQuery = itemsQuery.eq('status', statusFilter);
   if (typeFilter) itemsQuery = itemsQuery.eq('item_type', typeFilter);
+  itemsQuery = applyDeterministicItemOrder(itemsQuery);
 
   const { data: rawItems, error: itemsErr } = await fetchAllRows<WorkItem>(itemsQuery);
 
@@ -853,9 +1147,20 @@ export async function GET(req: NextRequest) {
 
   let items = allItems;
   let coldCount = 0;
+  let coldBacklogCount = 0;
   if (!includeColdArchive && !isTargetingSprint) {
-    items = allItems.filter((it) => !isProjectItemCold(it));
-    coldCount = allItems.length - items.length;
+    const hotItems: WorkItem[] = [];
+    for (const it of allItems) {
+      if (isProjectItemCold(it)) {
+        coldCount += 1;
+        if (isBacklogWorkItem(it)) {
+          coldBacklogCount += 1;
+        }
+      } else {
+        hotItems.push(it);
+      }
+    }
+    items = hotItems;
   }
 
   if (format === 'tree') {
@@ -886,6 +1191,7 @@ export async function GET(req: NextRequest) {
         latest_at: latestItemAt,
         is_delta: false,
         cold_count: coldCount,
+        cold_backlog_count: coldBacklogCount,
       },
       { headers: responseHeaders }
     );
@@ -907,6 +1213,7 @@ export async function GET(req: NextRequest) {
         latest_at: latestItemAt,
         is_delta: false,
         cold_count: coldCount,
+        cold_backlog_count: coldBacklogCount,
       },
       { headers: responseHeaders }
     );
@@ -922,6 +1229,7 @@ export async function GET(req: NextRequest) {
       latest_at: latestItemAt,
       is_delta: false,
       cold_count: coldCount,
+      cold_backlog_count: coldBacklogCount,
     },
     { headers: responseHeaders }
   );
@@ -935,6 +1243,11 @@ export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
 
+    const isCallerAdminForCreate =
+      authCtx.role === 'owner' ||
+      authCtx.role === 'admin' ||
+      (!authCtx.userId && authCtx.role === null);
+
     // Dual-compatibility: handle bulk create if array or payload with items array
     if (Array.isArray(body) || (Array.isArray(body.items) && body.items.length > 0)) {
       const payload = Array.isArray(body) ? { items: body } : body;
@@ -942,8 +1255,20 @@ export async function POST(req: NextRequest) {
         tenantSlug: authCtx.tenant.slug,
         actorId: authCtx.userId || null,
         actorName: authCtx.userName || (authCtx.userId ? 'User' : 'API'),
+        is_caller_admin: isCallerAdminForCreate,
       });
       if (!bulkRes.success) {
+        if (bulkRes.code) {
+          return NextResponse.json(
+            buildServiceRefusal({
+              code: bulkRes.code,
+              error: bulkRes.error || 'Bulk create rejected',
+              overridable: Boolean(bulkRes.overridable),
+              ...(bulkRes.details ? { details: bulkRes.details } : {}),
+            }),
+            { status: bulkRes.status || 400 }
+          );
+        }
         return NextResponse.json({ error: bulkRes.error }, { status: bulkRes.status || 400 });
       }
       return NextResponse.json(
@@ -956,6 +1281,21 @@ export async function POST(req: NextRequest) {
 
     if (!title) {
       return NextResponse.json({ error: '"title" is required' }, { status: 400 });
+    }
+
+    if (metadata !== undefined) {
+      if (typeof metadata !== 'object' || metadata === null || Array.isArray(metadata)) {
+        return NextResponse.json({ error: '"metadata" must be an object' }, { status: 400 });
+      }
+      const policyCreateRefusal = validateProtectedPolicyMetadataOnCreate({
+        incomingMetadata: metadata,
+        isCallerAdmin: isCallerAdminForCreate,
+      });
+      if (policyCreateRefusal) {
+        return NextResponse.json(policyCreateRefusal.payload, {
+          status: policyCreateRefusal.status,
+        });
+      }
     }
 
     // Resolve project
@@ -1113,6 +1453,21 @@ export async function POST(req: NextRequest) {
         .catch(() => {});
     }
 
+    // Non-blocking efficiency statement cache invalidation if created directly as completed
+    if (
+      shouldInvalidateEfficiencyCache({
+        priorItem: null,
+        nextItem: created,
+        nextSettings: resolvedProject?.settings,
+      })
+    ) {
+      scheduleEfficiencyCacheInvalidation({
+        supabaseClient: supabaseAdmin,
+        tenantId: authCtx.tenant.id,
+        dates: collectAffectedEfficiencyDates({ nextItem: created }),
+      });
+    }
+
     return NextResponse.json({ success: true, item: created }, { status: 201 });
   } catch (err: any) {
     return NextResponse.json({ error: err.message || 'Internal Server Error' }, { status: 500 });
@@ -1138,6 +1493,28 @@ export async function PATCH(req: NextRequest) {
         authCtx.role === 'admin' ||
         (!authCtx.userId && authCtx.role === null);
 
+      const overrideRes = resolveGuardOverrideParams(body, req.headers);
+      if (!overrideRes.valid) {
+        return NextResponse.json(
+          buildServiceRefusal({
+            code: 'INVALID_OVERRIDE_FLAG',
+            error: overrideRes.validationError || 'Invalid override flag',
+            overridable: false,
+          }),
+          { status: 400 }
+        );
+      }
+      if (overrideRes.requestedOverride && !isCallerAdmin) {
+        return NextResponse.json(
+          buildServiceRefusal({
+            code: 'FORBIDDEN_OVERRIDE',
+            error: 'Forbidden: Only workspace admins and owners can override guards',
+            overridable: false,
+          }),
+          { status: 403 }
+        );
+      }
+
       const hasItemGovernanceBypass =
         (Array.isArray(body.items) && body.items.some((it: any) => it?.governance_bypass || it?.metadata?.governance_bypass)) ||
         (Array.isArray(body) && body.some((it: any) => it?.governance_bypass || it?.metadata?.governance_bypass));
@@ -1152,7 +1529,11 @@ export async function PATCH(req: NextRequest) {
 
       if (requestedBulkGovernanceBypass && !isCallerAdmin) {
         return NextResponse.json(
-          { error: 'Forbidden: Sprint governance bypass requires admin role' },
+          buildServiceRefusal({
+            code: 'FORBIDDEN_OVERRIDE',
+            error: 'Forbidden: Sprint governance bypass requires admin role',
+            overridable: false,
+          }),
           { status: 403 }
         );
       }
@@ -1161,15 +1542,20 @@ export async function PATCH(req: NextRequest) {
         tenantSlug: authCtx.tenant.slug,
         actorId: authCtx.userId || null,
         actorName: authCtx.userName || (authCtx.userId ? 'User' : 'API'),
+        is_caller_admin: isCallerAdmin,
         governance_bypass: isCallerAdmin && requestedBulkGovernanceBypass,
+        override_guard: isCallerAdmin && overrideRes.requestedOverride,
+        override_param: overrideRes.overrideParamUsed,
       });
       if (!bulkRes.success) {
         return NextResponse.json(
-          {
-            error: bulkRes.error,
-            ...(bulkRes.code ? { code: bulkRes.code } : {}),
+          buildServiceRefusal({
+            code: bulkRes.code || 'BULK_UPDATE_REJECTED',
+            error: bulkRes.error || 'Bulk update rejected',
+            overridable: Boolean(bulkRes.overridable),
+            ...(bulkRes.details ? { details: bulkRes.details } : {}),
             ...(bulkRes.errors ? { errors: bulkRes.errors } : {}),
-          },
+          }),
           { status: bulkRes.status || 400 }
         );
       }
@@ -1177,6 +1563,7 @@ export async function PATCH(req: NextRequest) {
         success: true,
         updated_count: bulkRes.updated_count,
         items: bulkRes.items,
+        ...(bulkRes.warnings?.length ? { warnings: bulkRes.warnings } : {}),
       });
     }
 
@@ -1200,15 +1587,18 @@ export async function PATCH(req: NextRequest) {
       return NextResponse.json({ error: '"id" is required' }, { status: 400 });
     }
 
-    // Fetch existing item to check project and current state
-    const { data: existingItem, error: fetchErr } = await supabaseAdmin
+    // Fetch existing item to check project and current state (excluding soft-deleted items)
+    let existingQuery: any = supabaseAdmin
       .from('work_items')
       .select('*')
       .eq('id', id)
-      .eq('tenant_id', authCtx.tenant.id)
-      .single();
+      .eq('tenant_id', authCtx.tenant.id);
+    if (typeof existingQuery.is === 'function') {
+      existingQuery = existingQuery.is('deleted_at', null);
+    }
+    const { data: existingItem, error: fetchErr } = await existingQuery.single();
 
-    if (fetchErr || !existingItem) {
+    if (fetchErr || !existingItem || existingItem.deleted_at) {
       return NextResponse.json({ error: 'Work item not found' }, { status: 404 });
     }
 
@@ -1269,7 +1659,15 @@ export async function PATCH(req: NextRequest) {
 
     if (isItemImmutableDueToCompletedSprint(existingItem, projectSettings, resolvedAvailableSprints)) {
       return NextResponse.json(
-        { error: `Item "${existingItem.title || existingItem.id}" was completed in closed sprint "${existingItem.metadata?.sprint}" and is immutable.` },
+        buildServiceRefusal({
+          code: 'SPRINT_LOCKED',
+          error: `Item "${existingItem.title || existingItem.id}" was completed in closed sprint "${existingItem.metadata?.sprint}" and is immutable.`,
+          overridable: false,
+          details: {
+            item_id: existingItem.id,
+            sprint: existingItem.metadata?.sprint ?? null,
+          },
+        }),
         { status: 403 }
       );
     }
@@ -1307,9 +1705,29 @@ export async function PATCH(req: NextRequest) {
     if (description !== undefined) updateFields.description = description;
     if (assignee !== undefined) updateFields.assignee = assignee;
 
+    const overrideRes = resolveGuardOverrideParams(body, req.headers);
+    if (!overrideRes.valid) {
+      return NextResponse.json(
+        buildServiceRefusal({
+          code: 'INVALID_OVERRIDE_FLAG',
+          error: overrideRes.validationError || 'Invalid override flag',
+          overridable: false,
+        }),
+        { status: 400 }
+      );
+    }
+
+    const requestedGuardOverride = overrideRes.requestedOverride;
+
+    const hasNewMetadataGovernanceBypass = Boolean(
+      metadata &&
+      typeof metadata === 'object' &&
+      metadata.governance_bypass === true &&
+      existingItem.metadata?.governance_bypass !== true
+    );
     const requestedGovernanceBypass = Boolean(
-      body?.governance_bypass ||
-      (metadata && typeof metadata === 'object' && metadata?.governance_bypass) ||
+      body?.governance_bypass === true ||
+      hasNewMetadataGovernanceBypass ||
       req.headers.get('x-governance-bypass') === 'true'
     );
 
@@ -1320,17 +1738,66 @@ export async function PATCH(req: NextRequest) {
 
     if (requestedGovernanceBypass && !isCallerAdmin) {
       return NextResponse.json(
-        { error: 'Forbidden: Only workspace admins and owners can bypass sprint governance' },
+        buildServiceRefusal({
+          code: 'FORBIDDEN_OVERRIDE',
+          error: 'Forbidden: Only workspace admins and owners can bypass sprint governance',
+          overridable: false,
+        }),
+        { status: 403 }
+      );
+    }
+
+    if (requestedGuardOverride && !isCallerAdmin) {
+      return NextResponse.json(
+        buildServiceRefusal({
+          code: 'FORBIDDEN_OVERRIDE',
+          error: 'Forbidden: Only workspace admins and owners can override guards',
+          overridable: false,
+        }),
         { status: 403 }
       );
     }
 
     const isGovernanceBypassed = isCallerAdmin && requestedGovernanceBypass;
+    const isGuardOverridden = isCallerAdmin && requestedGuardOverride;
+    const overriddenGuards: Array<{ code: string; reason: string; details?: Record<string, unknown> }> = [];
+
+    if (assignee !== undefined && assignee !== existingItem.assignee) {
+      const reassignmentRefusal = evaluateReassignmentGuards(existingItem, assignee, {
+        actorId: authCtx.userId,
+        actorName: authCtx.userName,
+      });
+      if (reassignmentRefusal) {
+        if (isGuardOverridden && reassignmentRefusal.payload.overridable) {
+          overriddenGuards.push({
+            code: reassignmentRefusal.payload.code,
+            reason: reassignmentRefusal.payload.error,
+            details: reassignmentRefusal.payload.details,
+          });
+        } else {
+          return NextResponse.json(reassignmentRefusal.payload, {
+            status: reassignmentRefusal.status,
+          });
+        }
+      }
+    }
     let resolvedMetadata: any = undefined;
 
     if (effectiveMetadataInput !== undefined) {
       if (typeof effectiveMetadataInput !== 'object' || effectiveMetadataInput === null || Array.isArray(effectiveMetadataInput)) {
         return NextResponse.json({ error: '"metadata" must be an object' }, { status: 400 });
+      }
+
+      const policyEditRefusal = validateProtectedPolicyMetadataEdits({
+        existingMetadata: existingItem.metadata,
+        incomingMetadata: effectiveMetadataInput,
+        fullReplacement: metadata !== undefined,
+        isCallerAdmin,
+      });
+      if (policyEditRefusal) {
+        return NextResponse.json(policyEditRefusal.payload, {
+          status: policyEditRefusal.status,
+        });
       }
 
       if (isProjectReassignment) {
@@ -1354,10 +1821,27 @@ export async function PATCH(req: NextRequest) {
         }
       );
 
-      // If caller passed direct sprint_id that cannot be resolved to any sprint and is not null
+      // If caller passed direct sprint_id (or changed metadata.sprint_id UUID) that cannot be resolved to any sprint in target project/workspace
       if (body.sprint_id !== undefined && body.sprint_id !== null && !resolvedMetadata?.sprint) {
         return NextResponse.json(
           { error: `Sprint '${body.sprint_id}' not found in project or workspace` },
+          { status: 404 }
+        );
+      }
+      const explicitTargetSprintUuid =
+        isUuid(body.sprint_id)
+          ? body.sprint_id
+          : isUuid(effectiveMetadataInput?.sprint_id) &&
+              effectiveMetadataInput.sprint_id !== existingItem.metadata?.sprint_id &&
+              effectiveMetadataInput.sprint_id !== existingItem.sprint_id
+          ? effectiveMetadataInput.sprint_id
+          : null;
+      if (
+        explicitTargetSprintUuid &&
+        !availableSprints.some((s: any) => s && s.id === explicitTargetSprintUuid)
+      ) {
+        return NextResponse.json(
+          { error: `Sprint '${explicitTargetSprintUuid}' not found in project or workspace` },
           { status: 404 }
         );
       }
@@ -1411,17 +1895,27 @@ export async function PATCH(req: NextRequest) {
           );
           if (hasPoints && !isAddedMidSprint) {
             return NextResponse.json(
-              {
-                error: `Cannot assign item "${existingItem.title || existingItem.id}" with estimated points to active sprint "${activeSprint.name}". Active sprint scope is locked.`,
+              buildServiceRefusal({
                 code: 'ESTIMATE_LOCKED',
-              },
+                error: `Cannot assign item "${existingItem.title || existingItem.id}" with estimated points to active sprint "${activeSprint.name}". Active sprint scope is locked.`,
+                overridable: false,
+                details: {
+                  item_id: existingItem.id,
+                  sprint: activeSprint.name,
+                },
+              }),
               { status: 409 }
             );
           }
         }
       } catch (err: any) {
         return NextResponse.json(
-          { error: err.message, code: err.code || 'ESTIMATE_LOCKED' },
+          buildServiceRefusal({
+            code: err.code || 'ESTIMATE_LOCKED',
+            error: err.message || 'Sprint estimate guardrail rejected update',
+            overridable: false,
+            details: err.details,
+          }),
           { status: err.status || 409 }
         );
       }
@@ -1473,25 +1967,80 @@ export async function PATCH(req: NextRequest) {
               ? resolvedMetadata
               : (existingItem.metadata || {});
 
-          const guardResult = evaluateTransitionGuards(
-            existingItem,
-            status,
-            effectiveProjectSettings,
-            {
+          const guardResult = await evaluateTransitionGuardsWithPrerequisites({
+            tenantId: authCtx.tenant.id,
+            item: existingItem,
+            newStatus: status,
+            projectSettings: effectiveProjectSettings,
+            patchOrMetadata: {
               ...updateFields,
               metadata: candidateMetadata,
-            }
-          );
+            },
+          });
           if (!guardResult.allowed) {
-            return NextResponse.json(
-              {
-                error: 'GUARD_REJECTED',
+            if (isGuardOverridden) {
+              overriddenGuards.push({
                 code: 'GUARD_REJECTED',
-                violations: guardResult.violations,
-                errors: guardResult.violations,
-              },
-              { status: 422 }
+                reason: guardResult.violations.join('; ') || 'Transition guard rejected status change',
+                details: {
+                  target_status: status,
+                  violations: guardResult.violations,
+                },
+              });
+            } else {
+              return NextResponse.json(
+                buildServiceRefusal({
+                  code: 'GUARD_REJECTED',
+                  error:
+                    guardResult.violations.join('; ') ||
+                    `Transition to "${status}" blocked by transition guard`,
+                  overridable: true,
+                  details: {
+                    target_status: status,
+                    violations: guardResult.violations,
+                  },
+                  violations: guardResult.violations,
+                  errors: guardResult.violations,
+                }),
+                { status: 422 }
+              );
+            }
+          }
+
+          let artifactRefusal = evaluateArtifactRequirementOnCompletion(
+            existingItem,
+            { ...existingItem, ...updateFields, metadata: candidateMetadata },
+            status,
+            effectiveProjectSettings
+          );
+          if (artifactRefusal) {
+            const hasDbProvenance = await hasVerifiedDbArtifactProvenance(
+              supabaseAdmin,
+              authCtx.tenant.id,
+              id
             );
+            if (hasDbProvenance) {
+              artifactRefusal = evaluateArtifactRequirementOnCompletion(
+                existingItem,
+                { ...existingItem, ...updateFields, metadata: candidateMetadata },
+                status,
+                effectiveProjectSettings,
+                { hasVerifiedDbProvenance: true }
+              );
+            }
+          }
+          if (artifactRefusal) {
+            if (isGuardOverridden) {
+              overriddenGuards.push({
+                code: artifactRefusal.payload.code,
+                reason: artifactRefusal.payload.error,
+                details: artifactRefusal.payload.details,
+              });
+            } else {
+              return NextResponse.json(artifactRefusal.payload, {
+                status: artifactRefusal.status,
+              });
+            }
           }
         }
         updateFields.status = status;
@@ -1592,114 +2141,193 @@ export async function PATCH(req: NextRequest) {
       metadata.sprint !== ''
     ) {
       const targetSprint = metadata.sprint;
-      const { data: tenantItems } = await supabaseAdmin
-        .from('work_items')
-        .select('*')
-        .eq('tenant_id', authCtx.tenant.id);
-
-      const descendantIds = getDescendantIds(tenantItems || [], id);
-      const mutableDescendants = (tenantItems || []).filter(
-        (it: any) =>
-          descendantIds.includes(it.id) &&
-          !isItemImmutableDueToCompletedSprint(it, effectiveProjectSettings, resolvedAvailableSprints)
-      );
-      const allEnteringItems = [
-        { ...existingItem, metadata: { ...existingItem.metadata, ...metadata } },
-        ...mutableDescendants,
-      ];
-
       const { validateSprintIntake, SprintGuardrailError } = await import(
         '@/lib/services/sprintGuardrailServer'
       );
 
       try {
-        const { calculateSprintLeafPoints } = await import('@/lib/sprint-utils');
-        const enteringPoints = calculateSprintLeafPoints(allEnteringItems as any[]);
+        // Pass the root item's own submitted estimate; validateSprintIntake computes
+        // subtree leaf totals from the descendants that actually move.
         await validateSprintIntake(authCtx.tenant.slug, targetSprint, {
           ...existingItem,
           metadata: {
             ...existingItem.metadata,
             ...metadata,
-            story_points: enteringPoints,
           },
         });
       } catch (err: any) {
         if (err instanceof SprintGuardrailError) {
           return NextResponse.json(
             {
-              error: err.message,
-              code: err.code,
+              ...buildServiceRefusal({
+                code: err.code,
+                error: err.message,
+                overridable: false,
+                details: err.details,
+              }),
               required_ejection_points: err.required_ejection_points,
             },
             { status: err.status || 409 }
           );
         }
-        return NextResponse.json({ error: err.message || 'Sprint intake rejected' }, { status: 400 });
-      }
-    }
-
-    // Capacity Guardrail: Enforce 20-hr weekly sovereign capacity cap on task claims
-    const effectiveAssignee = updateFields.assignee !== undefined ? updateFields.assignee : existingItem.assignee;
-    const isClaimTransition =
-      effectiveAssignee &&
-      ((updateFields.status === 'in_progress' && existingItem.status !== 'in_progress') ||
-        (updateFields.assignee && updateFields.assignee !== existingItem.assignee));
-
-    if (isClaimTransition) {
-      const { assertRunnerWeeklyCapacity } = await import('@/lib/bounties/flexLedgerService');
-      const candidateItem = {
-        ...existingItem,
-        ...updateFields,
-        metadata: resolvedMetadata !== undefined ? resolvedMetadata : (existingItem.metadata || {}),
-      };
-
-      const adminOverride =
-        isCallerAdmin &&
-        Boolean(
-          body.capacity_override ||
-            body.admin_override ||
-            req.headers.get('x-capacity-override') === 'true'
-        );
-
-      const capacityResult = await assertRunnerWeeklyCapacity({
-        supabaseClient: supabaseAdmin,
-        tenantId: authCtx.tenant.id,
-        assignee: effectiveAssignee,
-        candidateItem,
-        projectSettings: effectiveProjectSettings,
-        adminOverride,
-      });
-
-      if (!capacityResult.allowed) {
         return NextResponse.json(
-          {
-            error: capacityResult.reason,
-            code: 'WEEKLY_CAPACITY_EXCEEDED',
-            details: capacityResult,
-          },
-          { status: 422 }
+          buildServiceRefusal({
+            code: 'SPRINT_INTAKE_REJECTED',
+            error: err.message || 'Sprint intake rejected',
+            overridable: false,
+          }),
+          { status: 400 }
         );
       }
     }
 
-    let { data: updated, error } = await supabaseAdmin
+    // Weekly assignment cap retired (STORY-TRK-SERVICE-REFUSAL-RESILIENCE):
+    // general item assignment and in_progress transitions are no longer blocked by WEEKLY_CAPACITY_EXCEEDED.
+    const guardOverrideAudit =
+      isGuardOverridden && (overriddenGuards.length > 0 || requestedGuardOverride)
+        ? {
+            overridden_by: authCtx.userName || authCtx.userId || 'API Client',
+            overridden_at: new Date().toISOString(),
+            override_parameter: overrideRes.overrideParamUsed || 'override_guard',
+            overridden_guards: overriddenGuards,
+          }
+        : null;
+
+    if (guardOverrideAudit && overriddenGuards.length > 0) {
+      const baseMetaForUpdate =
+        updateFields.metadata !== undefined
+          ? updateFields.metadata
+          : (existingItem.metadata || {});
+      const prevOverrides = Array.isArray(baseMetaForUpdate.guard_overrides)
+        ? baseMetaForUpdate.guard_overrides
+        : [];
+      updateFields.metadata = {
+        ...baseMetaForUpdate,
+        last_guard_override: {
+          overridden_by: guardOverrideAudit.overridden_by,
+          overridden_at: guardOverrideAudit.overridden_at,
+          override_parameter: guardOverrideAudit.override_parameter,
+          overridden_guards: overriddenGuards.map((g) => g.code),
+        },
+        guard_overrides: [...prevOverrides, guardOverrideAudit],
+      };
+    }
+
+    // Capture whether the caller explicitly requested a sprint change before destination sprint normalization
+    const prevSprintName = existingItem.metadata?.sprint || null;
+    const prevSprintId = existingItem.metadata?.sprint_id || null;
+    const submittedSprintName =
+      metadata !== undefined && metadata && typeof metadata === 'object'
+        ? metadata.sprint && metadata.sprint !== '__none__'
+          ? metadata.sprint
+          : null
+        : body.sprint_id !== undefined
+        ? null
+        : prevSprintName;
+    const submittedSprintId =
+      body.sprint_id !== undefined
+        ? body.sprint_id && body.sprint_id !== '__none__'
+          ? body.sprint_id
+          : null
+        : metadata !== undefined && metadata && typeof metadata === 'object'
+        ? metadata.sprint_id && metadata.sprint_id !== '__none__'
+          ? metadata.sprint_id
+          : null
+        : prevSprintId;
+    const callerRequestedSprintChange =
+      body.sprint_id !== undefined
+        ? submittedSprintId !== prevSprintId
+        : metadata !== undefined &&
+          (submittedSprintName !== prevSprintName || submittedSprintId !== prevSprintId);
+
+    // Preflight descendant project reassignment and reference collisions before writing root edits
+    let preflightDescendantIds: string[] = [];
+    const preflightSourceProjectById = new Map<string, string | null>();
+    if (isProjectReassignment && project_id) {
+      let tenantItemsQuery: any = supabaseAdmin
+        .from('work_items')
+        .select('id, project_id, parent_id, external_ref_id, deleted_at')
+        .eq('tenant_id', authCtx.tenant.id);
+      if (typeof tenantItemsQuery?.is === 'function') {
+        tenantItemsQuery = tenantItemsQuery.is('deleted_at', null);
+      }
+      const { data: tenantItems } = await tenantItemsQuery;
+      const activeTenantItems = (tenantItems || []).filter((it: any) => !it?.deleted_at);
+      preflightDescendantIds = getDescendantIds(activeTenantItems, id);
+      for (const it of activeTenantItems) {
+        if (it?.id) {
+          preflightSourceProjectById.set(it.id, it.project_id ?? null);
+        }
+      }
+
+      if (preflightDescendantIds.length > 0) {
+        const descendantIdSet = new Set(preflightDescendantIds);
+        const descendantRefs = Array.from(
+          new Set(
+            activeTenantItems
+              .filter(
+                (it: any) =>
+                  descendantIdSet.has(it.id) &&
+                  typeof it.external_ref_id === 'string' &&
+                  it.external_ref_id.trim() !== ''
+              )
+              .map((it: any) => it.external_ref_id.trim())
+          )
+        );
+        if (descendantRefs.length > 0) {
+          try {
+            let destConflictQuery: any = supabaseAdmin
+              .from('work_items')
+              .select('id, external_ref_id')
+              .eq('tenant_id', authCtx.tenant.id)
+              .eq('project_id', project_id);
+            if (typeof destConflictQuery?.in === 'function') {
+              destConflictQuery = destConflictQuery.in('external_ref_id', descendantRefs);
+              if (typeof destConflictQuery?.is === 'function') {
+                destConflictQuery = destConflictQuery.is('deleted_at', null);
+              }
+              const { data: destConflicts } = await destConflictQuery;
+              const externalConflict = (destConflicts || []).find(
+                (c: any) => c?.id && c.id !== id && !descendantIdSet.has(c.id)
+              );
+              if (externalConflict) {
+                return NextResponse.json(
+                  {
+                    error: `Child item external_ref_id '${externalConflict.external_ref_id}' already exists in the destination project`,
+                  },
+                  { status: 409 }
+                );
+              }
+            }
+          } catch {
+            // Best-effort preflight in minimal mocks; descendant update error path below handles rollback
+          }
+        }
+      }
+    }
+
+    let updateQuery: any = supabaseAdmin
       .from('work_items')
       .update(updateFields)
       .eq('id', id)
-      .eq('tenant_id', authCtx.tenant.id)
-      .select()
-      .single();
+      .eq('tenant_id', authCtx.tenant.id);
+    if (typeof updateQuery.is === 'function') {
+      updateQuery = updateQuery.is('deleted_at', null);
+    }
+    let { data: updated, error } = await updateQuery.select().single();
 
     if (error && 'sprint_id' in updateFields && isMissingSprintIdColumnError(error)) {
       const fallbackFields = { ...updateFields };
       delete fallbackFields.sprint_id;
-      const retryResult = await supabaseAdmin
+      let retryQuery: any = supabaseAdmin
         .from('work_items')
         .update(fallbackFields)
         .eq('id', id)
-        .eq('tenant_id', authCtx.tenant.id)
-        .select()
-        .single();
+        .eq('tenant_id', authCtx.tenant.id);
+      if (typeof retryQuery.is === 'function') {
+        retryQuery = retryQuery.is('deleted_at', null);
+      }
+      const retryResult = await retryQuery.select().single();
       updated = retryResult.data;
       error = retryResult.error;
     }
@@ -1707,16 +2335,16 @@ export async function PATCH(req: NextRequest) {
     if (error) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
+    if (!updated) {
+      return NextResponse.json({ error: 'Work item not found' }, { status: 404 });
+    }
 
-    // Cascade project migration to all descendants
+    // Cascade project migration to all descendants before running completion side effects
+    let movedAffectedCount: number | null = null;
     if (isProjectReassignment && project_id) {
-      const { data: tenantItems } = await supabaseAdmin
-        .from('work_items')
-        .select('id, parent_id')
-        .eq('tenant_id', authCtx.tenant.id);
-      const descendantIds = getDescendantIds(tenantItems || [], id);
+      const descendantIds = preflightDescendantIds;
       if (descendantIds.length > 0) {
-        const { error: descErr } = await supabaseAdmin
+        let descUpdateQuery: any = supabaseAdmin
           .from('work_items')
           .update({
             project_id: project_id,
@@ -1724,18 +2352,44 @@ export async function PATCH(req: NextRequest) {
           })
           .in('id', descendantIds)
           .eq('tenant_id', authCtx.tenant.id);
+        if (typeof descUpdateQuery.is === 'function') {
+          descUpdateQuery = descUpdateQuery.is('deleted_at', null);
+        }
+        const { error: descErr } = await descUpdateQuery;
 
         if (descErr) {
-          // Rollback the root item update to avoid partial migration
-          await supabaseAdmin
+          // Restore every root column touched by updateFields so a rejected move leaves no partial edits
+          const rollbackFields: Record<string, any> = {};
+          for (const key of Object.keys(updateFields)) {
+            rollbackFields[key] = existingItem[key] ?? null;
+          }
+          rollbackFields.updated_at = existingItem.updated_at || new Date().toISOString();
+
+          let { error: rollbackErr } = await supabaseAdmin
             .from('work_items')
-            .update({
-              project_id: existingItem.project_id,
-              parent_id: existingItem.parent_id,
-              updated_at: new Date().toISOString(),
-            })
+            .update(rollbackFields)
             .eq('id', id)
             .eq('tenant_id', authCtx.tenant.id);
+
+          if (rollbackErr && 'sprint_id' in rollbackFields && isMissingSprintIdColumnError(rollbackErr)) {
+            const fallbackRollback = { ...rollbackFields };
+            delete fallbackRollback.sprint_id;
+            const retryRollback = await supabaseAdmin
+              .from('work_items')
+              .update(fallbackRollback)
+              .eq('id', id)
+              .eq('tenant_id', authCtx.tenant.id);
+            rollbackErr = retryRollback.error;
+          }
+
+          if (rollbackErr) {
+            return NextResponse.json(
+              {
+                error: `Failed to cascade project reassignment to child items: ${descErr.message}. Rollback of root item also failed: ${rollbackErr.message}`,
+              },
+              { status: 500 }
+            );
+          }
 
           return NextResponse.json(
             {
@@ -1748,6 +2402,7 @@ export async function PATCH(req: NextRequest) {
 
       // Synchronize audit_logs project_id for migrated items
       const allAffectedIds = [id, ...(descendantIds || [])];
+      movedAffectedCount = allAffectedIds.length;
       await supabaseAdmin
         .from('audit_logs')
         .update({ project_id: project_id })
@@ -1762,13 +2417,45 @@ export async function PATCH(req: NextRequest) {
         .eq('tenant_id', authCtx.tenant.id);
     }
 
-    // Cascade sprint change to all mutable descendants (skipping items locked in completed sprints)
-    const prevSprintName = existingItem.metadata?.sprint || null;
-    const prevSprintId = existingItem.metadata?.sprint_id || null;
+    // Non-blocking downstream economic/minting attestation on completion:
+    // Operational completion stays persisted even if minting/attestation fails or refuses.
+    const completionSideEffects = await executeNonBlockingCompletionSideEffects({
+      supabaseClient: supabaseAdmin,
+      tenantId: authCtx.tenant.id,
+      priorItem: existingItem,
+      updatedItem: updated,
+      projectSettings: effectiveProjectSettings,
+      priorProjectSettings: projectSettings,
+    });
+    updated = completionSideEffects.item;
+    const warnings = completionSideEffects.warnings;
+
+    // Non-blocking efficiency statement cache invalidation on completion, reopen,
+    // story_points, completed_at, artifact proof, or cross-project move (skips drag-and-drop)
+    if (
+      shouldInvalidateEfficiencyCache({
+        priorItem: existingItem,
+        nextItem: updated,
+        priorSettings: projectSettings,
+        nextSettings: effectiveProjectSettings,
+      })
+    ) {
+      scheduleEfficiencyCacheInvalidation({
+        supabaseClient: supabaseAdmin,
+        tenantId: authCtx.tenant.id,
+        dates: collectAffectedEfficiencyDates({ priorItem: existingItem, nextItem: updated }),
+        auditLookupItems:
+          existingItem?.id && needsAuditCompletionDateLookup(existingItem, updated)
+            ? [{ itemId: existingItem.id, settings: projectSettings || effectiveProjectSettings }]
+            : undefined,
+      });
+    }
+
+    // Cascade sprint change to all mutable descendants only when the caller intentionally changed sprint
     const nextSprintName = updated.metadata?.sprint || null;
     const nextSprintId = updated.metadata?.sprint_id || null;
     const sprintChanged =
-      metadata !== undefined &&
+      callerRequestedSprintChange &&
       (prevSprintName !== nextSprintName || prevSprintId !== nextSprintId);
 
     const cascadedItems: any[] = [];
@@ -1828,7 +2515,10 @@ export async function PATCH(req: NextRequest) {
               }
             }
           }
-          if (!isItemImmutableDueToCompletedSprint(it as any, descSettings, resolvedAvailableSprints)) {
+          if (
+            !isItemCompletedInSettings(it.status, descSettings) &&
+            !isItemImmutableDueToCompletedSprint(it as any, descSettings, resolvedAvailableSprints)
+          ) {
             descendantsToUpdate.push({ item: it, settings: descSettings });
           }
         }
@@ -1918,6 +2608,21 @@ export async function PATCH(req: NextRequest) {
 
     // Record audit diff if fields changed
     const diff = computeChangedFields(existingItem, updated);
+    if (guardOverrideAudit) {
+      diff.guard_override = {
+        before: null,
+        after: guardOverrideAudit,
+      };
+    }
+    if (warnings.length > 0) {
+      diff.mint_side_effect = {
+        before: null,
+        after: {
+          mint_status: updated?.metadata?.mint_status,
+          mint_error: updated?.metadata?.mint_error,
+        },
+      };
+    }
     if (Object.keys(diff).length > 0) {
       await recordAuditLog({
         tenant_id: authCtx.tenant.id,
@@ -1928,6 +2633,24 @@ export async function PATCH(req: NextRequest) {
         action: 'update',
         changed_fields: diff,
       }).catch(() => {});
+
+      if (isProjectReassignment && project_id && preflightDescendantIds.length > 0) {
+        const descEntries = preflightDescendantIds.map((descId) => ({
+          tenant_id: authCtx.tenant.id,
+          project_id,
+          item_id: descId,
+          actor_id: authCtx.userId || null,
+          actor_name: authCtx.userName || (authCtx.userId ? 'User' : 'API Client'),
+          action: 'update' as const,
+          changed_fields: {
+            project_id: {
+              before: preflightSourceProjectById.get(descId) ?? existingItem.project_id ?? null,
+              after: project_id,
+            },
+          },
+        }));
+        await recordBulkAuditLogs(descEntries).catch(() => {});
+      }
 
       const targetAssignee = updated.assignee || existingItem.assignee;
       if (targetAssignee) {
@@ -1991,11 +2714,17 @@ export async function PATCH(req: NextRequest) {
     return NextResponse.json({
       success: true,
       item: updated,
+      ...(movedAffectedCount !== null ? { updated_count: movedAffectedCount } : {}),
       ...(sprintChanged ? { cascaded_items: cascadedItems } : {}),
+      ...(warnings.length > 0 ? { warnings } : {}),
     });
   } catch (err: any) {
     return NextResponse.json({ error: err.message || 'Internal Server Error' }, { status: 500 });
   }
+}
+
+export async function PUT(req: NextRequest) {
+  return PATCH(req);
 }
 
 export async function DELETE(req: NextRequest) {
@@ -2029,17 +2758,19 @@ export async function DELETE(req: NextRequest) {
     // Check immutability if item was completed in a closed sprint
     const { data: existingItem } = await supabaseAdmin
       .from('work_items')
-      .select('id, project_id, title, status, metadata')
+      .select('id, project_id, title, status, metadata, created_at')
       .eq('id', id)
       .eq('tenant_id', authCtx.tenant.id)
       .single();
 
+    let existingProjectSettings: any = null;
     if (existingItem) {
       const { data: proj } = await supabaseAdmin
         .from('projects')
         .select('id, settings')
         .eq('id', existingItem.project_id)
         .single();
+      existingProjectSettings = proj?.settings || null;
       if (isItemImmutableDueToCompletedSprint(existingItem as any, proj?.settings)) {
         return NextResponse.json(
           { error: `Item "${existingItem.title || existingItem.id}" was completed in closed sprint "${existingItem.metadata?.sprint}" and is immutable.` },
@@ -2089,6 +2820,30 @@ export async function DELETE(req: NextRequest) {
         deleted_at: { before: null, after: softDeleted.deleted_at },
       },
     }).catch(() => {});
+
+    // Non-blocking efficiency cache invalidation on soft-delete
+    if (
+      shouldInvalidateEfficiencyCache({
+        priorItem: existingItem,
+        nextItem: { ...(existingItem || {}), deleted_at: softDeleted.deleted_at },
+        priorSettings: existingProjectSettings,
+        nextSettings: existingProjectSettings,
+        isDelete: true,
+      })
+    ) {
+      scheduleEfficiencyCacheInvalidation({
+        supabaseClient: supabaseAdmin,
+        tenantId: authCtx.tenant.id,
+        dates: collectAffectedEfficiencyDates({
+          priorItem: existingItem,
+          nextItem: softDeleted,
+        }),
+        auditLookupItems:
+          id && needsAuditCompletionDateLookup(existingItem, null)
+            ? [{ itemId: id, settings: existingProjectSettings }]
+            : undefined,
+      });
+    }
 
     return NextResponse.json({
       success: true,

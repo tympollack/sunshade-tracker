@@ -16,6 +16,7 @@ import { useModalScrollLock } from '@/hooks/useModalScrollLock';
 
 export interface ProjectModalsProps {
   isReadOnly: boolean;
+  isWorkspaceAdmin?: boolean;
   isHydrated?: boolean;
   tenantSlug: string;
   projectSlug: string;
@@ -28,7 +29,10 @@ export interface ProjectModalsProps {
   // Editing item
   editingItem: WorkItem | null;
   setEditingItem: (item: WorkItem | null) => void;
-  handleSaveModalItem: (id: string, updates: Partial<WorkItem>) => Promise<void>;
+  handleSaveModalItem: (
+    id: string,
+    updates: Partial<WorkItem> & { override_guard?: boolean; override_capacity?: boolean }
+  ) => Promise<void>;
   handleDeleteItem: (id: string) => Promise<boolean | void>;
   handleModalCreateChildItem: (payload: QuickAddPayload) => Promise<WorkItem | void>;
   fetchData: () => Promise<void>;
@@ -84,6 +88,9 @@ export interface ProjectModalsProps {
   setIsManageSprintsOpen: (open: boolean) => void;
   handleSaveSprints: (sprints: SprintDefinition[]) => Promise<void>;
   availableSprintDefs?: SprintDefinition[];
+  editableSprintDefs?: SprintDefinition[];
+  hideCompletedSprints?: boolean;
+  onToggleHideCompletedSprints?: () => void;
   // Global Search
   isSearchOpen: boolean;
   setIsSearchOpen: (open: boolean) => void;
@@ -93,11 +100,13 @@ export interface ProjectModalsProps {
   getStatusesForProject?: (projectSlug: string) => StatusDefinition[];
   // Archive in-flight state
   isArchiving?: boolean;
+  onMintRetried?: (updatedItem: WorkItem) => void;
 }
 
 export function ProjectModals(props: ProjectModalsProps) {
   const {
     isReadOnly,
+    isWorkspaceAdmin = false,
     isHydrated = true,
     tenantSlug,
     projectSlug,
@@ -159,12 +168,16 @@ export function ProjectModals(props: ProjectModalsProps) {
     setIsManageSprintsOpen,
     handleSaveSprints,
     availableSprintDefs,
+    editableSprintDefs,
+    hideCompletedSprints,
+    onToggleHideCompletedSprints,
     isSearchOpen,
     setIsSearchOpen,
     myDisplayName,
     getHierarchyForProject,
     getStatusesForProject,
     isArchiving = false,
+    onMintRetried,
   } = props;
 
   const isAnyModalOpen = Boolean(
@@ -196,6 +209,7 @@ export function ProjectModals(props: ProjectModalsProps) {
         workspaceMembers={workspaceMembers}
         tenantSlug={tenantSlug}
         isReadOnly={isReadOnly}
+        isWorkspaceAdmin={isWorkspaceAdmin}
         isHydrated={isHydrated}
         isAllProjects={isAllProjects}
         projects={allProjects}
@@ -203,6 +217,9 @@ export function ProjectModals(props: ProjectModalsProps) {
         onCreateChildItem={handleModalCreateChildItem}
         onRefresh={fetchData}
         availableSprintDefs={availableSprintDefs}
+        hideCompletedSprints={hideCompletedSprints}
+        onToggleHideCompletedSprints={onToggleHideCompletedSprints}
+        onMintRetried={onMintRetried}
       />
 
       {!isReadOnly && (
@@ -309,13 +326,61 @@ export function ProjectModals(props: ProjectModalsProps) {
       />
 
       {/* Standalone Sprint Definitions Modal */}
-      <ManageSprintsModal
-        isOpen={!isReadOnly && isManageSprintsOpen}
-        onClose={() => setIsManageSprintsOpen(false)}
-        sprints={availableSprintDefs || projectSettings.sprint_settings?.sprints || []}
-        onSaveSprints={handleSaveSprints}
-        items={items}
-      />
+      {/* Standalone Sprint Definitions Modal */}
+      {(() => {
+        const currentProjObj = !isAllProjects
+          ? allProjects.find((p) => p.slug === projectSlug)
+          : undefined;
+        const currentProjId = currentProjObj?.id || null;
+        const destinationSprintNames =
+          !isAllProjects && currentProjId
+            ? Array.from(
+                new Set(
+                  [
+                    ...(projectSettings.sprint_settings?.sprints || [])
+                      .filter((s: any) => s && (s.project_id === undefined || s.project_id === currentProjId))
+                      .map((s: any) => s?.name),
+                    ...(currentProjObj?.settings?.sprint_settings?.sprints || [])
+                      .filter((s: any) => s && (s.project_id === undefined || s.project_id === currentProjId))
+                      .map((s: any) => s?.name),
+                    ...(availableSprintDefs || [])
+                      .filter(
+                        (s: any) =>
+                          s?.project_id === currentProjId &&
+                          !String(s?.id || '').startsWith('legacy')
+                      )
+                      .map((s: any) => s?.name),
+                  ]
+                    .filter((n): n is string => typeof n === 'string' && n.trim().length > 0)
+                    .map((n) => n.trim())
+                )
+              )
+            : undefined;
+
+        return (
+          <ManageSprintsModal
+            isOpen={!isReadOnly && isManageSprintsOpen}
+            onClose={() => setIsManageSprintsOpen(false)}
+            sprints={editableSprintDefs || availableSprintDefs || projectSettings.sprint_settings?.sprints || []}
+            onSaveSprints={handleSaveSprints}
+            items={items}
+            hideCompletedSprints={hideCompletedSprints}
+            onToggleHideCompletedSprints={onToggleHideCompletedSprints}
+            tenantSlug={tenantSlug}
+            projectId={currentProjId}
+            isAllProjects={isAllProjects}
+            destinationSprintNames={destinationSprintNames}
+            onSprintsInherited={async () => {
+              await fetchData();
+            }}
+            defaultSprintCadence={
+              projectSettings.default_sprint_cadence ||
+              projectSettings.sprint_settings?.default_sprint_cadence ||
+              null
+            }
+          />
+        );
+      })()}
 
       {/* Global Search Pop-Open Modal */}
       <GlobalSearchModal

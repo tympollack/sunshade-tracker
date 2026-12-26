@@ -7,6 +7,7 @@ import {
 import { getDescendantIds } from '@/lib/tree';
 import {
   calculateSprintLeafPoints,
+  isItemCompletedInSettings,
   isItemImmutableDueToCompletedSprint,
 } from '@/lib/sprint-utils';
 import {
@@ -30,12 +31,21 @@ export interface SprintMoveOverflowDetails {
   sprintName: string;
   requiredEjectionPoints: number;
   availableUnstartedItems: WorkItem[];
+  allSprintItems?: WorkItem[];
+  committedPoints?: number;
+  enteringItems?: WorkItem[];
+}
+
+export interface MissingTargetSprintProject {
+  projectId: string | null;
+  projectName: string;
 }
 
 export interface SprintMoveValidationResult {
   ok: boolean;
   error?: string;
   overflow?: SprintMoveOverflowDetails;
+  missingTargetProjects?: MissingTargetSprintProject[];
 }
 
 /**
@@ -69,7 +79,11 @@ export function expandMutableSprintMoveItems(
     addIfMutable(item);
     const descendantIds = getDescendantIds(allItems, item.id);
     for (const dId of descendantIds) {
-      addIfMutable(byId.get(dId));
+      const desc = byId.get(dId);
+      if (!desc || seen.has(desc.id)) continue;
+      // Skip terminal-status descendants during blanket parent sprint cascade moves
+      if (isItemCompletedInSettings(desc.status, getProjectSettings(desc))) continue;
+      addIfMutable(desc);
     }
   }
 
@@ -125,6 +139,8 @@ export function validateSprintMoveIntake(params: {
   ) => ResolvedSprintTarget;
   getProjectSettings: (item: { project_id?: string | null }) => ProjectSettings;
   now?: Date | string | number;
+  requireTargetSprint?: boolean;
+  getProjectName?: (projectId: string | null) => string;
 }): SprintMoveValidationResult {
   const {
     itemsToMove,
@@ -133,6 +149,8 @@ export function validateSprintMoveIntake(params: {
     resolveTargetSprint,
     getProjectSettings,
     now,
+    requireTargetSprint = false,
+    getProjectName,
   } = params;
 
   if (!targetSprintName || targetSprintName === '__none__' || itemsToMove.length === 0) {
@@ -145,6 +163,29 @@ export function validateSprintMoveIntake(params: {
     const arr = groups.get(key) || [];
     arr.push(item);
     groups.set(key, arr);
+  }
+
+  const mustExistInAllTargetProjects = requireTargetSprint || groups.size > 1;
+  if (mustExistInAllTargetProjects) {
+    const missingTargetProjects: MissingTargetSprintProject[] = [];
+    for (const [projKey] of groups.entries()) {
+      const projectId = projKey === '__default__' ? null : projKey;
+      const { targetSprintDef } = resolveTargetSprint(targetSprintName, projectId);
+      if (!targetSprintDef) {
+        missingTargetProjects.push({
+          projectId,
+          projectName: getProjectName ? getProjectName(projectId) : projectId || 'Unknown project',
+        });
+      }
+    }
+    if (missingTargetProjects.length > 0) {
+      const projectLabels = missingTargetProjects.map((p) => p.projectName).join(', ');
+      return {
+        ok: false,
+        error: `Cannot move items to "${targetSprintName}": target sprint is missing in ${projectLabels}. Create or inherit it in those project(s) first.`,
+        missingTargetProjects,
+      };
+    }
   }
 
   for (const [projKey, groupItems] of groups.entries()) {
@@ -273,6 +314,9 @@ export function validateSprintMoveIntake(params: {
                 !movingIds.has(it.id) &&
                 isUnstartedStatus(it.status, resolvedRules.unstarted_statuses)
             ),
+            allSprintItems: baselineItems,
+            committedPoints: Number(committedPoints),
+            enteringItems: nonEmergencyItems,
           },
         };
       }

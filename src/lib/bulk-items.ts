@@ -7,6 +7,24 @@ import { deriveProjectPrefix, generateSequentialRefsForBatch } from '@/lib/ref-g
 import { isItemImmutableDueToCompletedSprint } from '@/lib/sprint-utils';
 import { validateEstimateImmutability } from '@/lib/services/sprintGuardrailService';
 import { validateTransitionGuards } from '@/lib/automation/guardEvaluator';
+import { evaluateTransitionGuardsWithPrerequisites } from '@/lib/automation/crossProjectGuard';
+import {
+  evaluateArtifactRequirementOnCompletion,
+  evaluateReassignmentGuards,
+  validateProtectedPolicyMetadataEdits,
+  validateProtectedPolicyMetadataOnCreate,
+  type MutationWarning,
+} from '@/lib/service-refusal';
+import {
+  executeNonBlockingCompletionSideEffects,
+  hasVerifiedDbArtifactProvenance,
+} from '@/lib/service-refusal-server';
+import {
+  collectAffectedEfficiencyDates,
+  needsAuditCompletionDateLookup,
+  scheduleEfficiencyCacheInvalidation,
+  shouldInvalidateEfficiencyCache,
+} from '@/lib/services/efficiencyCacheInvalidation';
 
 
 export const MAX_BULK_ITEMS = 100;
@@ -474,8 +492,22 @@ export async function handleBulkGetItems(
 export async function handleBulkCreateItems(
   tenantId: string,
   payload: BulkCreatePayload,
-  options?: { tenantSlug?: string; actorId?: string | null; actorName?: string | null }
-): Promise<{ success: boolean; count: number; items: WorkItem[]; error?: string; status?: number }> {
+  options?: {
+    tenantSlug?: string;
+    actorId?: string | null;
+    actorName?: string | null;
+    is_caller_admin?: boolean;
+  }
+): Promise<{
+  success: boolean;
+  count: number;
+  items: WorkItem[];
+  error?: string;
+  code?: string;
+  overridable?: boolean;
+  details?: Record<string, unknown>;
+  status?: number;
+}> {
   if (!payload || !Array.isArray(payload.items) || payload.items.length === 0) {
     return {
       success: false,
@@ -602,6 +634,34 @@ export async function handleBulkCreateItems(
         error: `Item at index ${i} is missing required field "title"`,
         status: 400,
       };
+    }
+
+    if (it.metadata !== undefined) {
+      if (typeof it.metadata !== 'object' || it.metadata === null || Array.isArray(it.metadata)) {
+        return {
+          success: false,
+          count: 0,
+          items: [],
+          error: `Item "${it.title}" metadata must be an object`,
+          status: 400,
+        };
+      }
+      const policyCreateRefusal = validateProtectedPolicyMetadataOnCreate({
+        incomingMetadata: it.metadata,
+        isCallerAdmin: Boolean(options?.is_caller_admin),
+      });
+      if (policyCreateRefusal) {
+        return {
+          success: false,
+          count: 0,
+          items: [],
+          code: policyCreateRefusal.payload.code,
+          overridable: policyCreateRefusal.payload.overridable,
+          details: policyCreateRefusal.payload.details,
+          error: policyCreateRefusal.payload.error,
+          status: policyCreateRefusal.status,
+        };
+      }
     }
 
     const itemProject =
@@ -991,16 +1051,183 @@ async function dispatchBulkNotifications(
 export async function handleBulkUpdateItems(
   tenantId: string,
   payload: BulkUpdatePayload,
-  options?: { tenantSlug?: string; actorId?: string | null; actorName?: string | null; governance_bypass?: boolean }
+  options?: {
+    tenantSlug?: string;
+    actorId?: string | null;
+    actorName?: string | null;
+    is_caller_admin?: boolean;
+    governance_bypass?: boolean;
+    override_guard?: boolean;
+    override_param?: string | null;
+  }
 ): Promise<{
   success: boolean;
   updated_count: number;
   items: WorkItem[];
   error?: string;
   code?: string;
+  overridable?: boolean;
+  details?: Record<string, unknown>;
   errors?: string[];
+  warnings?: MutationWarning[];
   status?: number;
 }> {
+  const isCallerAdmin = options?.is_caller_admin !== undefined ? Boolean(options.is_caller_admin) : true;
+  const isGuardOverridden = Boolean(options?.override_guard);
+  const overriddenGuardsById = new Map<
+    string,
+    Array<{ code: string; reason: string; details?: Record<string, unknown> }>
+  >();
+
+  const recordOverriddenGuard = (
+    itemId: string,
+    entry: { code: string; reason: string; details?: Record<string, unknown> }
+  ) => {
+    const existing = overriddenGuardsById.get(itemId) || [];
+    existing.push(entry);
+    overriddenGuardsById.set(itemId, existing);
+  };
+
+  const applyGuardOverrideMetadata = (
+    itemId: string,
+    baseMeta: Record<string, any> | null | undefined,
+    patchFields: Record<string, any>
+  ) => {
+    const guards = overriddenGuardsById.get(itemId);
+    if (!guards || guards.length === 0) return;
+    const prevMeta =
+      patchFields.metadata !== undefined
+        ? patchFields.metadata
+        : (baseMeta && typeof baseMeta === 'object' ? baseMeta : {});
+    const prevOverrides = Array.isArray(prevMeta.guard_overrides) ? prevMeta.guard_overrides : [];
+    const auditRecord = {
+      overridden_by: options?.actorName || options?.actorId || 'System',
+      overridden_at: new Date().toISOString(),
+      override_parameter: options?.override_param || 'override_guard',
+      overridden_guards: guards,
+    };
+    patchFields.metadata = {
+      ...prevMeta,
+      last_guard_override: {
+        overridden_by: auditRecord.overridden_by,
+        overridden_at: auditRecord.overridden_at,
+        override_parameter: auditRecord.override_parameter,
+        overridden_guards: guards.map((g) => g.code),
+      },
+      guard_overrides: [...prevOverrides, auditRecord],
+    };
+  };
+
+  async function finalizeUpdatedItems(
+    updatedList: WorkItem[],
+    getBefore: (id: string) => any
+  ): Promise<{ items: WorkItem[]; warnings: MutationWarning[] }> {
+    const allWarnings: MutationWarning[] = [];
+    const sideEffectResults = await Promise.all(
+      updatedList.map(async (updated) => {
+        const before = getBefore(updated.id);
+        const settings = updated.project_id ? await getProjectSettings(updated.project_id) : undefined;
+        return await executeNonBlockingCompletionSideEffects({
+          supabaseClient: supabaseAdmin,
+          tenantId,
+          priorItem: before,
+          updatedItem: updated,
+          projectSettings: settings,
+        });
+      })
+    );
+
+    const finalItems = sideEffectResults.map((res) => {
+      if (res.warnings.length > 0) {
+        allWarnings.push(...res.warnings);
+      }
+      return res.item as WorkItem;
+    });
+
+    const auditEntries = finalItems
+      .map((updated) => {
+        const before = getBefore(updated.id);
+        const diff = computeChangedFields(before, updated);
+        const guards = overriddenGuardsById.get(updated.id);
+        if (isGuardOverridden && (guards?.length || options?.override_guard)) {
+          diff.guard_override = {
+            before: null,
+            after: {
+              overridden_by: options?.actorName || options?.actorId || 'System',
+              overridden_at: new Date().toISOString(),
+              override_parameter: options?.override_param || 'override_guard',
+              overridden_guards: guards || [],
+            },
+          };
+        }
+        return {
+          tenant_id: tenantId,
+          project_id: updated.project_id,
+          item_id: updated.id,
+          actor_id: options?.actorId || null,
+          actor_name: options?.actorName || 'System',
+          action: 'update' as const,
+          changed_fields: diff,
+        };
+      })
+      .filter((entry) => Object.keys(entry.changed_fields).length > 0);
+
+    if (auditEntries.length > 0) {
+      await recordBulkAuditLogs(auditEntries).catch(() => {});
+    }
+
+    await dispatchBulkNotifications(tenantId, finalItems, getBefore, options);
+
+    // Non-blocking batched efficiency cache invalidation across bulk updated items
+    const invalidatedDates = new Set<string>();
+    for (const updated of finalItems) {
+      const before = getBefore(updated.id);
+      const beforeSettings = before?.project_id ? projectSettingsCache.get(before.project_id) : undefined;
+      const afterSettings = updated.project_id ? projectSettingsCache.get(updated.project_id) : undefined;
+      if (
+        shouldInvalidateEfficiencyCache({
+          priorItem: before,
+          nextItem: updated,
+          priorSettings: beforeSettings,
+          nextSettings: afterSettings,
+        })
+      ) {
+        for (const d of collectAffectedEfficiencyDates({ priorItem: before, nextItem: updated })) {
+          invalidatedDates.add(d);
+        }
+      }
+    }
+    if (invalidatedDates.size > 0) {
+      const auditLookupItems = finalItems
+        .filter((updated) => {
+          const before = getBefore(updated.id);
+          return (
+            before?.id &&
+            needsAuditCompletionDateLookup(before, updated) &&
+            shouldInvalidateEfficiencyCache({
+              priorItem: before,
+              nextItem: updated,
+              priorSettings: before?.project_id ? projectSettingsCache.get(before.project_id) : undefined,
+              nextSettings: updated.project_id ? projectSettingsCache.get(updated.project_id) : undefined,
+            })
+          );
+        })
+        .map((updated) => ({
+          itemId: updated.id,
+          settings:
+            projectSettingsCache.get(getBefore(updated.id)?.project_id || '') ||
+            projectSettingsCache.get(updated.project_id || ''),
+        }));
+      scheduleEfficiencyCacheInvalidation({
+        supabaseClient: supabaseAdmin,
+        tenantId,
+        dates: Array.from(invalidatedDates),
+        auditLookupItems,
+      });
+    }
+
+    return { items: finalItems, warnings: allWarnings };
+  }
   // Shared project settings cache
   const projectSettingsCache = new Map<string, ProjectSettings>();
   async function getProjectSettings(projectId: string): Promise<ProjectSettings> {
@@ -1043,6 +1270,290 @@ export async function handleBulkUpdateItems(
       projectSprintsCache.set(projectId, []);
       return [];
     }
+  }
+
+  // Checks whether a sprint name is defined in another project (or relational sprints table)
+  // within this tenant, so cross-project moves fail explicitly when a target project lacks the sprint.
+  const tenantOtherSprintNamesCache = new Map<string, boolean>();
+  async function isSprintDefinedInOtherTenantProject(
+    sprintName: string,
+    targetProjectId: string,
+    batchProjectIds: string[]
+  ): Promise<boolean> {
+    const cacheKey = `${targetProjectId}::${sprintName}`;
+    if (tenantOtherSprintNamesCache.has(cacheKey)) {
+      return tenantOtherSprintNamesCache.get(cacheKey)!;
+    }
+
+    // 1. Check all other projects represented in this bulk batch via existing cached helpers
+    for (const otherProjId of batchProjectIds) {
+      if (!otherProjId || otherProjId === targetProjectId) continue;
+      const otherSettings = await getProjectSettings(otherProjId);
+      const otherDbSprints = await getProjectSprints(otherProjId);
+      const otherDefs = [
+        ...otherDbSprints,
+        ...(otherSettings?.sprint_settings?.sprints || []),
+      ];
+      if (otherDefs.some((s: any) => s && (s.name === sprintName || s.id === sprintName))) {
+        tenantOtherSprintNamesCache.set(cacheKey, true);
+        return true;
+      }
+    }
+
+    // 2. Check relational sprints table across tenant
+    try {
+      const sprintsTable: any = supabaseAdmin.from('sprints');
+      if (typeof sprintsTable?.select === 'function') {
+        let q: any = sprintsTable.select('id, name, project_id');
+        if (typeof q?.eq === 'function') {
+          q = q.eq('tenant_id', tenantId);
+          if (typeof q?.eq === 'function') {
+            q = q.eq('name', sprintName);
+          }
+          const res = await q;
+          if (
+            Array.isArray(res?.data) &&
+            res.data.some((s: any) => s && s.name === sprintName && s.project_id && s.project_id !== targetProjectId)
+          ) {
+            tenantOtherSprintNamesCache.set(cacheKey, true);
+            return true;
+          }
+        }
+      }
+    } catch {
+      // Safe fallback for minimal test doubles
+    }
+
+    // 3. Check other non-deleted projects in tenant settings
+    try {
+      const projectsTable: any = supabaseAdmin.from('projects');
+      if (typeof projectsTable?.select === 'function') {
+        let pq: any = projectsTable.select('id, settings').eq('tenant_id', tenantId);
+        if (typeof pq?.is === 'function') {
+          pq = pq.is('deleted_at', null);
+        }
+        const res = await pq;
+        if (Array.isArray(res?.data)) {
+          const foundInOther = res.data.some((p: any) => {
+            if (!p || p.id === targetProjectId) return false;
+            const list = p.settings?.sprint_settings?.sprints;
+            return Array.isArray(list) && list.some((s: any) => s && (s.name === sprintName || s.id === sprintName));
+          });
+          if (foundInOther) {
+            tenantOtherSprintNamesCache.set(cacheKey, true);
+            return true;
+          }
+        }
+      }
+    } catch {
+      // Safe fallback for minimal test doubles
+    }
+
+    tenantOtherSprintNamesCache.set(cacheKey, false);
+    return false;
+  }
+
+  /**
+   * Validates and reconciles sprint assignment fields for an item in a bulk update batch,
+   * rejecting explicit foreign/missing UUIDs and cross-project moves where the target sprint
+   * does not exist in the item's project.
+   */
+  async function applyAndValidateSprintFields(params: {
+    existingItem: any;
+    projectSettings: ProjectSettings;
+    explicitSprintIdInput: string | null | undefined;
+    effectiveMetadataInput: Record<string, any>;
+    patchFields: Record<string, any>;
+    isGovernanceBypassed: boolean;
+    batchProjectIds: string[];
+  }): Promise<{ ok: true } | { ok: false; failure: any }> {
+    const {
+      existingItem,
+      projectSettings,
+      explicitSprintIdInput,
+      effectiveMetadataInput,
+      patchFields,
+      isGovernanceBypassed,
+      batchProjectIds,
+    } = params;
+
+    const projectSprints = await getProjectSprints(existingItem.project_id);
+    const sprints = [
+      ...projectSprints,
+      ...(projectSettings?.sprint_settings?.sprints || []),
+    ];
+
+    const explicitMetaSprintId = Object.prototype.hasOwnProperty.call(effectiveMetadataInput, 'sprint_id')
+      ? effectiveMetadataInput.sprint_id
+      : undefined;
+    const isMetaSprintIdChanged =
+      explicitMetaSprintId !== undefined &&
+      explicitMetaSprintId !== existingItem.metadata?.sprint_id &&
+      explicitMetaSprintId !== existingItem.sprint_id;
+
+    const explicitUuidCandidates = [
+      explicitSprintIdInput,
+      isMetaSprintIdChanged ? explicitMetaSprintId : undefined,
+    ].filter((val): val is string => isUuid(val));
+
+    for (const candidateUuid of explicitUuidCandidates) {
+      const matchedByUuid = sprints.find((s: any) => s && s.id === candidateUuid);
+      if (!matchedByUuid) {
+        return {
+          ok: false,
+          failure: {
+            success: false,
+            updated_count: 0,
+            items: [],
+            code: 'SPRINT_NOT_FOUND',
+            overridable: false,
+            details: { project_id: existingItem.project_id, sprint_id: candidateUuid },
+            error: `Target sprint '${candidateUuid}' not found in project '${existingItem.project_id}' or workspace.`,
+            status: 404,
+          },
+        };
+      }
+    }
+
+    const mergedMetadata = reconcileSprintMetadata(
+      existingItem.metadata,
+      effectiveMetadataInput,
+      projectSettings,
+      {
+        governanceBypass: isGovernanceBypassed,
+        availableSprints: projectSprints,
+      }
+    );
+
+    const requestedSprintName =
+      typeof effectiveMetadataInput.sprint === 'string'
+        ? effectiveMetadataInput.sprint.trim()
+        : '';
+    const isTargetingNamedSprint =
+      Boolean(requestedSprintName) && requestedSprintName !== '__none__';
+
+    const targetSprintName = mergedMetadata.sprint || mergedMetadata.sprint_id;
+    const targetSprintDef = targetSprintName
+      ? sprints.find(
+          (s: any) => s.name === targetSprintName || s.id === targetSprintName
+        )
+      : null;
+
+    if (isTargetingNamedSprint && !targetSprintDef) {
+      const definedElsewhere = await isSprintDefinedInOtherTenantProject(
+        requestedSprintName,
+        existingItem.project_id,
+        batchProjectIds
+      );
+      if (definedElsewhere) {
+        return {
+          ok: false,
+          failure: {
+            success: false,
+            updated_count: 0,
+            items: [],
+            code: 'SPRINT_NOT_FOUND_IN_PROJECT',
+            overridable: false,
+            details: { project_id: existingItem.project_id, sprint: requestedSprintName },
+            error: `Cannot move item "${existingItem.title || existingItem.id}" to "${requestedSprintName}": target sprint does not exist in project '${existingItem.project_id}'.`,
+            status: 422,
+          },
+        };
+      }
+    }
+
+    const { isIntake, activeSprint } = isMovingIntoActiveSprint(
+      existingItem.metadata,
+      mergedMetadata,
+      sprints
+    );
+
+    const isTargetSprintActive = targetSprintDef
+      ? Boolean(targetSprintDef.status === 'active' || targetSprintDef.is_active || targetSprintDef.is_current)
+      : false;
+
+    // Only mark added_mid_sprint when genuinely entering an active sprint
+    if (isIntake && activeSprint) {
+      if (isGovernanceBypassed) {
+        mergedMetadata.governance_bypass = true;
+        mergedMetadata.added_mid_sprint = true;
+      }
+    } else if (!mergedMetadata.sprint || mergedMetadata.sprint === '__none__' || !isTargetSprintActive) {
+      // Cleared, moved to backlog, or moved to a non-active (planned/completed) sprint: purge intake marker
+      delete mergedMetadata.added_mid_sprint;
+      if (!isGovernanceBypassed) {
+        delete mergedMetadata.governance_bypass;
+      }
+    } else if (!isGovernanceBypassed) {
+      delete mergedMetadata.governance_bypass;
+    }
+
+    patchFields.metadata = mergedMetadata;
+
+    // Synchronize relational sprint_id if present in metadata or moved to backlog
+    if (mergedMetadata.sprint_id !== undefined) {
+      patchFields.sprint_id = isUuid(mergedMetadata.sprint_id) ? mergedMetadata.sprint_id : null;
+    } else if (explicitSprintIdInput !== undefined) {
+      patchFields.sprint_id = isUuid(explicitSprintIdInput) ? explicitSprintIdInput : null;
+    } else if ('sprint' in effectiveMetadataInput || 'sprint_id' in effectiveMetadataInput) {
+      patchFields.sprint_id = null;
+    }
+
+    // Active sprint estimate immutability guard: check items already in an active sprint
+    const itemSprint = existingItem.metadata?.sprint || existingItem.metadata?.sprint_id;
+    if (itemSprint && !isGovernanceBypassed) {
+      const activeSprintDef = sprints.find(
+        (s: any) =>
+          (s.id === itemSprint || s.name === itemSprint) &&
+          (s.status === 'active' || s.is_active || s.is_current)
+      );
+      if (activeSprintDef) {
+        try {
+          validateEstimateImmutability(
+            existingItem,
+            mergedMetadata,
+            activeSprintDef,
+            projectSettings?.sprint_metrics || projectSettings?.metric_rules
+          );
+        } catch (err: any) {
+          return {
+            ok: false,
+            failure: {
+              success: false,
+              updated_count: 0,
+              items: [],
+              error: err.message || `Estimates are locked while sprint "${activeSprintDef.name}" is active.`,
+              status: err.status || 409,
+            },
+          };
+        }
+      }
+    }
+
+    // Active sprint immutability guard
+    if (isIntake && activeSprint && !isGovernanceBypassed) {
+      const hasPoints =
+        (existingItem.metadata?.story_points !== undefined && existingItem.metadata?.story_points !== null && Number(existingItem.metadata.story_points) > 0) ||
+        (existingItem.metadata?.points !== undefined && existingItem.metadata?.points !== null && Number(existingItem.metadata.points) > 0) ||
+        (mergedMetadata?.story_points !== undefined && mergedMetadata?.story_points !== null && Number(mergedMetadata.story_points) > 0);
+      const isAddedMidSprint = Boolean(
+        mergedMetadata?.added_mid_sprint || existingItem.metadata?.added_mid_sprint
+      );
+      if (hasPoints && !isAddedMidSprint) {
+        return {
+          ok: false,
+          failure: {
+            success: false,
+            updated_count: 0,
+            items: [],
+            error: `Cannot assign item "${existingItem.title || existingItem.id}" with estimated points to active sprint "${activeSprint.name}". Active sprint scope is locked.`,
+            status: 409,
+          },
+        };
+      }
+    }
+
+    return { ok: true };
   }
 
   // Modality A: Uniform update on `ids` with `updates` object
@@ -1110,6 +1621,9 @@ export async function handleBulkUpdateItems(
 
     const now = new Date().toISOString();
     const plannedUpdates: Array<{ id: string; fields: Record<string, any> }> = [];
+    const batchProjectIds: string[] = Array.from(
+      new Set<string>(existingItems.map((e: any) => e.project_id).filter(Boolean))
+    );
 
     // Pre-validate all items before any writes are made
     for (const item of existingItems) {
@@ -1120,6 +1634,9 @@ export async function handleBulkUpdateItems(
           success: false,
           updated_count: 0,
           items: [],
+          code: 'SPRINT_LOCKED',
+          overridable: false,
+          details: { item_id: item.id, sprint: item.metadata?.sprint ?? null },
           error: `Item "${item.title || item.id}" was completed in closed sprint "${item.metadata?.sprint}" and is immutable.`,
           status: 403,
         };
@@ -1252,126 +1769,152 @@ export async function handleBulkUpdateItems(
       }
 
       if (effectiveMetadataInput !== undefined) {
-        const projectSprints = await getProjectSprints(item.project_id);
-        const mergedMetadata = reconcileSprintMetadata(item.metadata, effectiveMetadataInput, projectSettings, {
-          governanceBypass: isGovernanceBypassed,
-          availableSprints: projectSprints,
+        const policyEditRefusal = validateProtectedPolicyMetadataEdits({
+          existingMetadata: item.metadata,
+          incomingMetadata: effectiveMetadataInput,
+          fullReplacement: false,
+          isCallerAdmin,
         });
-
-        const sprints = [
-          ...projectSprints,
-          ...(projectSettings?.sprint_settings?.sprints || []),
-        ];
-        const { isIntake, activeSprint } = isMovingIntoActiveSprint(item.metadata, mergedMetadata, sprints);
-
-        const targetSprintName = mergedMetadata.sprint || mergedMetadata.sprint_id;
-        const targetSprintDef = targetSprintName
-          ? sprints.find((s: any) =>
-              s.name === targetSprintName || s.id === targetSprintName
-            )
-          : null;
-        const isTargetSprintActive = targetSprintDef
-          ? Boolean(targetSprintDef.status === 'active' || targetSprintDef.is_active || targetSprintDef.is_current)
-          : false;
-
-        // Only mark added_mid_sprint when genuinely entering an active sprint
-        if (isIntake && activeSprint) {
-          if (isGovernanceBypassed) {
-            mergedMetadata.governance_bypass = true;
-            mergedMetadata.added_mid_sprint = true;
-          }
-        } else if (!mergedMetadata.sprint || mergedMetadata.sprint === '__none__' || !isTargetSprintActive) {
-          // Cleared, moved to backlog, or moved to a non-active (planned/completed) sprint: purge intake marker
-          delete mergedMetadata.added_mid_sprint;
-          if (!isGovernanceBypassed) {
-            delete mergedMetadata.governance_bypass;
-          }
-        } else if (!isGovernanceBypassed) {
-          delete mergedMetadata.governance_bypass;
+        if (policyEditRefusal) {
+          return {
+            success: false,
+            updated_count: 0,
+            items: [],
+            code: policyEditRefusal.payload.code,
+            overridable: policyEditRefusal.payload.overridable,
+            details: policyEditRefusal.payload.details,
+            error: policyEditRefusal.payload.error,
+            status: policyEditRefusal.status,
+          };
         }
 
-        itemUpdate.metadata = mergedMetadata;
-
-        // Synchronize relational sprint_id if present in metadata or moved to backlog
-        if (mergedMetadata.sprint_id !== undefined) {
-          itemUpdate.sprint_id = isUuid(mergedMetadata.sprint_id) ? mergedMetadata.sprint_id : null;
-        } else if (updates.sprint_id !== undefined) {
-          itemUpdate.sprint_id = isUuid(updates.sprint_id) ? updates.sprint_id : null;
-        } else if ('sprint' in effectiveMetadataInput || 'sprint_id' in effectiveMetadataInput) {
-          itemUpdate.sprint_id = null;
+        const sprintRes = await applyAndValidateSprintFields({
+          existingItem: item,
+          projectSettings,
+          explicitSprintIdInput: updates.sprint_id,
+          effectiveMetadataInput,
+          patchFields: itemUpdate,
+          isGovernanceBypassed,
+          batchProjectIds,
+        });
+        if (!sprintRes.ok) {
+          return sprintRes.failure;
         }
+      }
 
-        // Active sprint estimate immutability guard: check items already in an active sprint
-        const itemSprint = item.metadata?.sprint || item.metadata?.sprint_id;
-        if (itemSprint && !isGovernanceBypassed) {
-          const activeSprintDef = sprints.find(
-            (s: any) =>
-              (s.id === itemSprint || s.name === itemSprint) &&
-              (s.status === 'active' || s.is_active || s.is_current)
-          );
-          if (activeSprintDef) {
-            try {
-              validateEstimateImmutability(
-                item,
-                mergedMetadata,
-                activeSprintDef,
-                projectSettings?.sprint_metrics || projectSettings?.metric_rules
-              );
-            } catch (err: any) {
-              return {
-                success: false,
-                updated_count: 0,
-                items: [],
-                error: err.message || `Estimates are locked while sprint "${activeSprintDef.name}" is active.`,
-                status: err.status || 409,
-              };
-            }
-          }
-        }
-
-        // Active sprint immutability guard
-        if (isIntake && activeSprint && !isGovernanceBypassed) {
-          const hasPoints =
-            (item.metadata?.story_points !== undefined && item.metadata?.story_points !== null && Number(item.metadata.story_points) > 0) ||
-            (item.metadata?.points !== undefined && item.metadata?.points !== null && Number(item.metadata.points) > 0) ||
-            (mergedMetadata?.story_points !== undefined && mergedMetadata?.story_points !== null && Number(mergedMetadata.story_points) > 0);
-          const isAddedMidSprint = Boolean(
-            mergedMetadata?.added_mid_sprint || item.metadata?.added_mid_sprint
-          );
-          if (hasPoints && !isAddedMidSprint) {
+      if (updates.assignee !== undefined && updates.assignee !== item.assignee) {
+        const reassignRefusal = evaluateReassignmentGuards(item, updates.assignee, {
+          actorId: options?.actorId,
+          actorName: options?.actorName,
+        });
+        if (reassignRefusal) {
+          if (isGuardOverridden && reassignRefusal.payload.overridable) {
+            recordOverriddenGuard(item.id, {
+              code: reassignRefusal.payload.code,
+              reason: reassignRefusal.payload.error,
+              details: reassignRefusal.payload.details,
+            });
+          } else {
             return {
               success: false,
               updated_count: 0,
               items: [],
-              error: `Cannot assign item "${item.title || item.id}" with estimated points to active sprint "${activeSprint.name}". Active sprint scope is locked.`,
-              status: 409,
+              code: reassignRefusal.payload.code,
+              overridable: reassignRefusal.payload.overridable,
+              details: reassignRefusal.payload.details,
+              error: reassignRefusal.payload.error,
+              status: reassignRefusal.status,
             };
           }
         }
       }
 
       if (updates.status !== undefined && updates.status !== item.status) {
-        const guardResult = validateTransitionGuards(item, updates.status, projectSettings, {
-          ...itemUpdate,
-          metadata: {
-            ...(item.metadata || {}),
-            ...(itemUpdate.metadata || {}),
-            ...(updates.metadata && typeof updates.metadata === 'object' ? updates.metadata : {}),
+        const candidateMetadata = {
+          ...(item.metadata || {}),
+          ...(itemUpdate.metadata || {}),
+          ...(updates.metadata && typeof updates.metadata === 'object' ? updates.metadata : {}),
+        };
+        const guardResult = await evaluateTransitionGuardsWithPrerequisites({
+          tenantId,
+          item,
+          newStatus: updates.status,
+          projectSettings,
+          patchOrMetadata: {
+            ...itemUpdate,
+            metadata: candidateMetadata,
           },
         });
         if (!guardResult.allowed) {
-          return {
-            success: false,
-            updated_count: 0,
-            items: [],
-            error: guardResult.errors.join('; '),
-            code: 'GUARD_REJECTED',
-            errors: guardResult.errors,
-            status: 422,
-          };
+          if (isGuardOverridden) {
+            recordOverriddenGuard(item.id, {
+              code: 'GUARD_REJECTED',
+              reason: guardResult.errors.join('; '),
+              details: { target_status: updates.status, violations: guardResult.errors },
+            });
+          } else {
+            return {
+              success: false,
+              updated_count: 0,
+              items: [],
+              error: guardResult.errors.join('; '),
+              code: 'GUARD_REJECTED',
+              overridable: true,
+              details: {
+                target_status: updates.status,
+                violations: guardResult.errors,
+              },
+              errors: guardResult.errors,
+              status: 422,
+            };
+          }
+        }
+
+        let artifactRefusal = evaluateArtifactRequirementOnCompletion(
+          item,
+          { ...item, ...itemUpdate, metadata: candidateMetadata },
+          updates.status,
+          projectSettings
+        );
+        if (artifactRefusal) {
+          const hasDbProvenance = await hasVerifiedDbArtifactProvenance(
+            supabaseAdmin,
+            tenantId,
+            item.id
+          );
+          if (hasDbProvenance) {
+            artifactRefusal = evaluateArtifactRequirementOnCompletion(
+              item,
+              { ...item, ...itemUpdate, metadata: candidateMetadata },
+              updates.status,
+              projectSettings,
+              { hasVerifiedDbProvenance: true }
+            );
+          }
+        }
+        if (artifactRefusal) {
+          if (isGuardOverridden) {
+            recordOverriddenGuard(item.id, {
+              code: artifactRefusal.payload.code,
+              reason: artifactRefusal.payload.error,
+              details: artifactRefusal.payload.details,
+            });
+          } else {
+            return {
+              success: false,
+              updated_count: 0,
+              items: [],
+              code: artifactRefusal.payload.code,
+              overridable: artifactRefusal.payload.overridable,
+              details: artifactRefusal.payload.details,
+              error: artifactRefusal.payload.error,
+              status: artifactRefusal.status,
+            };
+          }
         }
       }
 
+      applyGuardOverrideMetadata(item.id, item.metadata, itemUpdate);
       plannedUpdates.push({ id: item.id, fields: itemUpdate });
     }
 
@@ -1421,40 +1964,16 @@ export async function handleBulkUpdateItems(
         return { success: false, updated_count: 0, items: [], error: updErr.message, status: 400 };
       }
       const updatedList = (updatedRows || []) as WorkItem[];
-
-      // Record audit logs for uniform bulk updates
-      const auditEntries = updatedList
-        .map((updated) => {
-          const before = existingItems.find((e: any) => e.id === updated.id);
-          const diff = computeChangedFields(before, updated);
-          return {
-            tenant_id: tenantId,
-            project_id: updated.project_id,
-            item_id: updated.id,
-            actor_id: options?.actorId || null,
-            actor_name: options?.actorName || 'System',
-            action: 'update' as const,
-            changed_fields: diff,
-          };
-        })
-        .filter((entry) => Object.keys(entry.changed_fields).length > 0);
-
-      if (auditEntries.length > 0) {
-        await recordBulkAuditLogs(auditEntries).catch(() => {});
-      }
-
-      // Dispatch notifications for uniform updates
-      await dispatchBulkNotifications(
-        tenantId,
+      const finalized = await finalizeUpdatedItems(
         updatedList,
-        (id) => existingItems.find((e: any) => e.id === id),
-        options
+        (id) => existingItems.find((e: any) => e.id === id)
       );
 
       return {
         success: true,
-        updated_count: updatedList.length,
-        items: updatedList,
+        updated_count: finalized.items.length,
+        items: finalized.items,
+        ...(finalized.warnings.length > 0 ? { warnings: finalized.warnings } : {}),
       };
     }
 
@@ -1544,39 +2063,16 @@ export async function handleBulkUpdateItems(
       };
     }
 
-    // Record audit logs for updated items
-    const auditEntries = updatedItems
-      .map((updated) => {
-        const before = existingItems.find((e: any) => e.id === updated.id);
-        const diff = computeChangedFields(before, updated);
-        return {
-          tenant_id: tenantId,
-          project_id: updated.project_id,
-          item_id: updated.id,
-          actor_id: options?.actorId || null,
-          actor_name: options?.actorName || 'System',
-          action: 'update' as const,
-          changed_fields: diff,
-        };
-      })
-      .filter((entry) => Object.keys(entry.changed_fields).length > 0);
-
-    if (auditEntries.length > 0) {
-      await recordBulkAuditLogs(auditEntries).catch(() => {});
-    }
-
-    // Dispatch notifications for updated items
-    await dispatchBulkNotifications(
-      tenantId,
+    const finalized = await finalizeUpdatedItems(
       updatedItems,
-      (id) => existingItems.find((e: any) => e.id === id),
-      options
+      (id) => existingItems.find((e: any) => e.id === id)
     );
 
     return {
       success: true,
-      updated_count: updatedItems.length,
-      items: updatedItems,
+      updated_count: finalized.items.length,
+      items: finalized.items,
+      ...(finalized.warnings.length > 0 ? { warnings: finalized.warnings } : {}),
     };
   }
 
@@ -1688,6 +2184,9 @@ export async function handleBulkUpdateItems(
 
     const now = new Date().toISOString();
     const plannedUpdates: Array<{ id: string; fields: Record<string, any> }> = [];
+    const batchProjectIds: string[] = Array.from(
+      new Set<string>((existingBatch || []).map((e: any) => e.project_id).filter(Boolean))
+    );
 
     // Pre-validate all items before any writes are made against planned final state
     for (const it of itemList) {
@@ -1823,126 +2322,152 @@ export async function handleBulkUpdateItems(
       }
 
       if (effectiveMetadataInput !== undefined) {
-        const projectSprints = await getProjectSprints(existing.project_id);
-        const mergedMetadata = reconcileSprintMetadata(existing.metadata, effectiveMetadataInput, projectSettings, {
-          governanceBypass: isGovernanceBypassed,
-          availableSprints: projectSprints,
+        const policyEditRefusal = validateProtectedPolicyMetadataEdits({
+          existingMetadata: existing.metadata,
+          incomingMetadata: effectiveMetadataInput,
+          fullReplacement: false,
+          isCallerAdmin,
         });
-
-        const sprints = [
-          ...projectSprints,
-          ...(projectSettings?.sprint_settings?.sprints || []),
-        ];
-        const { isIntake, activeSprint } = isMovingIntoActiveSprint(existing.metadata, mergedMetadata, sprints);
-
-        const targetSprintName = mergedMetadata.sprint || mergedMetadata.sprint_id;
-        const targetSprintDef = targetSprintName
-          ? sprints.find((s: any) =>
-              s.name === targetSprintName || s.id === targetSprintName
-            )
-          : null;
-        const isTargetSprintActive = targetSprintDef
-          ? Boolean(targetSprintDef.status === 'active' || targetSprintDef.is_active || targetSprintDef.is_current)
-          : false;
-
-        // Only mark added_mid_sprint when genuinely entering an active sprint
-        if (isIntake && activeSprint) {
-          if (isGovernanceBypassed) {
-            mergedMetadata.governance_bypass = true;
-            mergedMetadata.added_mid_sprint = true;
-          }
-        } else if (!mergedMetadata.sprint || mergedMetadata.sprint === '__none__' || !isTargetSprintActive) {
-          // Cleared, moved to backlog, or moved to a non-active (planned/completed) sprint: purge intake marker
-          delete mergedMetadata.added_mid_sprint;
-          if (!isGovernanceBypassed) {
-            delete mergedMetadata.governance_bypass;
-          }
-        } else if (!isGovernanceBypassed) {
-          delete mergedMetadata.governance_bypass;
+        if (policyEditRefusal) {
+          return {
+            success: false,
+            updated_count: 0,
+            items: [],
+            code: policyEditRefusal.payload.code,
+            overridable: policyEditRefusal.payload.overridable,
+            details: policyEditRefusal.payload.details,
+            error: policyEditRefusal.payload.error,
+            status: policyEditRefusal.status,
+          };
         }
 
-        patchFields.metadata = mergedMetadata;
-
-        // Synchronize relational sprint_id if present in metadata or moved to backlog
-        if (mergedMetadata.sprint_id !== undefined) {
-          patchFields.sprint_id = isUuid(mergedMetadata.sprint_id) ? mergedMetadata.sprint_id : null;
-        } else if (it.sprint_id !== undefined) {
-          patchFields.sprint_id = isUuid(it.sprint_id) ? it.sprint_id : null;
-        } else if ('sprint' in effectiveMetadataInput || 'sprint_id' in effectiveMetadataInput) {
-          patchFields.sprint_id = null;
+        const sprintRes = await applyAndValidateSprintFields({
+          existingItem: existing,
+          projectSettings,
+          explicitSprintIdInput: it.sprint_id,
+          effectiveMetadataInput,
+          patchFields,
+          isGovernanceBypassed,
+          batchProjectIds,
+        });
+        if (!sprintRes.ok) {
+          return sprintRes.failure;
         }
+      }
 
-        // Active sprint estimate immutability guard: check items already in an active sprint
-        const itemSprint = existing.metadata?.sprint || existing.metadata?.sprint_id;
-        if (itemSprint && !isGovernanceBypassed) {
-          const activeSprintDef = sprints.find(
-            (s: any) =>
-              (s.id === itemSprint || s.name === itemSprint) &&
-              (s.status === 'active' || s.is_active || s.is_current)
-          );
-          if (activeSprintDef) {
-            try {
-              validateEstimateImmutability(
-                existing,
-                mergedMetadata,
-                activeSprintDef,
-                projectSettings?.sprint_metrics || projectSettings?.metric_rules
-              );
-            } catch (err: any) {
-              return {
-                success: false,
-                updated_count: 0,
-                items: [],
-                error: err.message || `Estimates are locked while sprint "${activeSprintDef.name}" is active.`,
-                status: err.status || 409,
-              };
-            }
-          }
-        }
-
-        // Active sprint immutability guard
-        if (isIntake && activeSprint && !isGovernanceBypassed) {
-          const hasPoints =
-            (existing.metadata?.story_points !== undefined && existing.metadata?.story_points !== null && Number(existing.metadata.story_points) > 0) ||
-            (existing.metadata?.points !== undefined && existing.metadata?.points !== null && Number(existing.metadata.points) > 0) ||
-            (mergedMetadata?.story_points !== undefined && mergedMetadata?.story_points !== null && Number(mergedMetadata.story_points) > 0);
-          const isAddedMidSprint = Boolean(
-            mergedMetadata?.added_mid_sprint || existing.metadata?.added_mid_sprint
-          );
-          if (hasPoints && !isAddedMidSprint) {
+      if (it.assignee !== undefined && it.assignee !== existing.assignee) {
+        const reassignRefusal = evaluateReassignmentGuards(existing, it.assignee, {
+          actorId: options?.actorId,
+          actorName: options?.actorName,
+        });
+        if (reassignRefusal) {
+          if (isGuardOverridden && reassignRefusal.payload.overridable) {
+            recordOverriddenGuard(existing.id, {
+              code: reassignRefusal.payload.code,
+              reason: reassignRefusal.payload.error,
+              details: reassignRefusal.payload.details,
+            });
+          } else {
             return {
               success: false,
               updated_count: 0,
               items: [],
-              error: `Cannot assign item "${existing.title || existing.id}" with estimated points to active sprint "${activeSprint.name}". Active sprint scope is locked.`,
-              status: 409,
+              code: reassignRefusal.payload.code,
+              overridable: reassignRefusal.payload.overridable,
+              details: reassignRefusal.payload.details,
+              error: reassignRefusal.payload.error,
+              status: reassignRefusal.status,
             };
           }
         }
       }
 
       if (it.status !== undefined && it.status !== existing.status) {
-        const guardResult = validateTransitionGuards(existing, it.status, projectSettings, {
-          ...patchFields,
-          metadata: {
-            ...(existing.metadata || {}),
-            ...(patchFields.metadata || {}),
-            ...(it.metadata && typeof it.metadata === 'object' ? it.metadata : {}),
+        const candidateMetadata = {
+          ...(existing.metadata || {}),
+          ...(patchFields.metadata || {}),
+          ...(it.metadata && typeof it.metadata === 'object' ? it.metadata : {}),
+        };
+        const guardResult = await evaluateTransitionGuardsWithPrerequisites({
+          tenantId,
+          item: existing,
+          newStatus: it.status,
+          projectSettings,
+          patchOrMetadata: {
+            ...patchFields,
+            metadata: candidateMetadata,
           },
         });
         if (!guardResult.allowed) {
-          return {
-            success: false,
-            updated_count: 0,
-            items: [],
-            error: guardResult.errors.join('; '),
-            code: 'GUARD_REJECTED',
-            errors: guardResult.errors,
-            status: 422,
-          };
+          if (isGuardOverridden) {
+            recordOverriddenGuard(existing.id, {
+              code: 'GUARD_REJECTED',
+              reason: guardResult.errors.join('; '),
+              details: { target_status: it.status, violations: guardResult.errors },
+            });
+          } else {
+            return {
+              success: false,
+              updated_count: 0,
+              items: [],
+              error: guardResult.errors.join('; '),
+              code: 'GUARD_REJECTED',
+              overridable: true,
+              details: {
+                target_status: it.status,
+                violations: guardResult.errors,
+              },
+              errors: guardResult.errors,
+              status: 422,
+            };
+          }
+        }
+
+        let artifactRefusal = evaluateArtifactRequirementOnCompletion(
+          existing,
+          { ...existing, ...patchFields, metadata: candidateMetadata },
+          it.status,
+          projectSettings
+        );
+        if (artifactRefusal) {
+          const hasDbProvenance = await hasVerifiedDbArtifactProvenance(
+            supabaseAdmin,
+            tenantId,
+            existing.id
+          );
+          if (hasDbProvenance) {
+            artifactRefusal = evaluateArtifactRequirementOnCompletion(
+              existing,
+              { ...existing, ...patchFields, metadata: candidateMetadata },
+              it.status,
+              projectSettings,
+              { hasVerifiedDbProvenance: true }
+            );
+          }
+        }
+        if (artifactRefusal) {
+          if (isGuardOverridden) {
+            recordOverriddenGuard(existing.id, {
+              code: artifactRefusal.payload.code,
+              reason: artifactRefusal.payload.error,
+              details: artifactRefusal.payload.details,
+            });
+          } else {
+            return {
+              success: false,
+              updated_count: 0,
+              items: [],
+              code: artifactRefusal.payload.code,
+              overridable: artifactRefusal.payload.overridable,
+              details: artifactRefusal.payload.details,
+              error: artifactRefusal.payload.error,
+              status: artifactRefusal.status,
+            };
+          }
         }
       }
 
+      applyGuardOverrideMetadata(existing.id, existing.metadata, patchFields);
       plannedUpdates.push({ id: it.id, fields: patchFields });
     }
 
@@ -2032,39 +2557,16 @@ export async function handleBulkUpdateItems(
       };
     }
 
-    // Record audit logs for updated items
-    const auditEntries = updatedItems
-      .map((updated) => {
-        const before = existingMap.get(updated.id);
-        const diff = computeChangedFields(before, updated);
-        return {
-          tenant_id: tenantId,
-          project_id: updated.project_id,
-          item_id: updated.id,
-          actor_id: options?.actorId || null,
-          actor_name: options?.actorName || 'System',
-          action: 'update' as const,
-          changed_fields: diff,
-        };
-      })
-      .filter((entry) => Object.keys(entry.changed_fields).length > 0);
-
-    if (auditEntries.length > 0) {
-      await recordBulkAuditLogs(auditEntries).catch(() => {});
-    }
-
-    // Dispatch notifications for updated items
-    await dispatchBulkNotifications(
-      tenantId,
+    const finalized = await finalizeUpdatedItems(
       updatedItems,
-      (id) => existingMap.get(id),
-      options
+      (id) => existingMap.get(id)
     );
 
     return {
       success: true,
-      updated_count: updatedItems.length,
-      items: updatedItems,
+      updated_count: finalized.items.length,
+      items: finalized.items,
+      ...(finalized.warnings.length > 0 ? { warnings: finalized.warnings } : {}),
     };
   }
 
@@ -2116,21 +2618,23 @@ export async function handleBulkDeleteItems(
     }
   }
 
-  // Prevent deleting items completed in closed sprints
+  // Prevent deleting items completed in closed sprints (keep settings in scope for invalidation)
+  let deletedCandidates: any[] = [];
+  const delProjSettingsCache = new Map<string, ProjectSettings>();
   const workItemsTable = supabaseAdmin.from('work_items');
   if (typeof workItemsTable?.select === 'function') {
     let checkQuery: any = workItemsTable
-      .select('id, title, status, metadata, project_id')
+      .select('id, title, status, metadata, project_id, created_at')
       .in('id', payload.ids)
       .eq('tenant_id', tenantId);
     if (typeof checkQuery?.is === 'function') {
       checkQuery = checkQuery.is('deleted_at', null);
     }
     const { data: itemsToCheck } = (await checkQuery) || {};
+    deletedCandidates = itemsToCheck || [];
     if (itemsToCheck && itemsToCheck.length > 0) {
-      const projSettingsCache = new Map<string, ProjectSettings>();
       for (const it of itemsToCheck) {
-        let ps = projSettingsCache.get(it.project_id);
+        let ps = delProjSettingsCache.get(it.project_id);
         if (!ps) {
           const projTable = supabaseAdmin.from('projects');
           if (typeof projTable?.select === 'function') {
@@ -2141,7 +2645,7 @@ export async function handleBulkDeleteItems(
             if (typeof pQ?.is === 'function') pQ = pQ.is('deleted_at', null);
             const { data: pData } = (await pQ?.maybeSingle?.()) || {};
             ps = pData?.settings || {};
-            projSettingsCache.set(it.project_id, ps!);
+            delProjSettingsCache.set(it.project_id, ps!);
           }
         }
         if (ps && isItemImmutableDueToCompletedSprint(it as any, ps)) {
@@ -2193,6 +2697,39 @@ export async function handleBulkDeleteItems(
         changed_fields: { deleted_at: { before: null, after: d.deleted_at } },
       }))
     ).catch(() => {});
+
+    // Non-blocking efficiency cache invalidation for soft-deleted items
+    const delMap = new Map(deletedCandidates.map((it: any) => [it.id, it]));
+    const delDates = new Set<string>();
+    const delAuditItems: Array<{ itemId: string; settings?: ProjectSettings }> = [];
+    for (const row of deletedRows) {
+      const prior = delMap.get(row.id);
+      const ps = prior?.project_id ? delProjSettingsCache.get(prior.project_id) : undefined;
+      if (
+        shouldInvalidateEfficiencyCache({
+          priorItem: prior,
+          nextItem: { ...(prior || {}), deleted_at: row.deleted_at },
+          priorSettings: ps,
+          nextSettings: ps,
+          isDelete: true,
+        })
+      ) {
+        for (const d of collectAffectedEfficiencyDates({ priorItem: prior, nextItem: row })) {
+          delDates.add(d);
+        }
+        if (row.id && needsAuditCompletionDateLookup(prior, null)) {
+          delAuditItems.push({ itemId: row.id, settings: ps });
+        }
+      }
+    }
+    if (delDates.size > 0 || delAuditItems.length > 0) {
+      scheduleEfficiencyCacheInvalidation({
+        supabaseClient: supabaseAdmin,
+        tenantId,
+        dates: Array.from(delDates),
+        auditLookupItems: delAuditItems,
+      });
+    }
   }
 
   const deletedIds = deletedRows.map((d) => d.id);

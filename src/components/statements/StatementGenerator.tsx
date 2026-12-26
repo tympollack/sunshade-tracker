@@ -13,6 +13,7 @@ import {
   AlertCircle,
   Loader2,
   Check,
+  RefreshCw,
 } from 'lucide-react';
 import {
   EfficiencyMetricsPayload,
@@ -34,6 +35,8 @@ import {
   getQuarterRange,
   getYearRange,
 } from '@/lib/utils/dateRanges';
+import { formatStatementCacheTimestamp } from '@/lib/cache/efficiencyStatementStore';
+import { useEfficiencyStatement } from '@/hooks/useEfficiencyStatement';
 import type { EfficiencyDashboardSchema } from '@/types/efficiency-dashboard';
 import { useEfficiencyDashboardConfig } from '@/hooks/useEfficiencyDashboardConfig';
 import {
@@ -42,6 +45,18 @@ import {
 } from '@/components/efficiency/CustomizeDashboardDrawer';
 
 export type { StatementTimeframe };
+
+function toUtcBoundaryIso(dateStr: string, boundary: 'start' | 'end'): string {
+  const trimmed = (dateStr || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return `${trimmed}T${boundary === 'start' ? '00:00:00.000Z' : '23:59:59.999Z'}`;
+  }
+  const parsed = new Date(trimmed);
+  if (!isNaN(parsed.getTime())) {
+    return parsed.toISOString();
+  }
+  return trimmed;
+}
 
 export interface StatementGeneratorProps {
   tenantSlug: string;
@@ -94,12 +109,21 @@ export function StatementGenerator({
   const [customEndDate, setCustomEndDate] = useState(initialMonth.endDate);
   const [dateValidationError, setDateValidationError] = useState<string | null>(null);
 
-  const [data, setData] = useState<EfficiencyMetricsPayload | null>(initialData || null);
   const [calibrationData, setCalibrationData] = useState<EstimationCalibrationPayload | null>(null);
   const [simulatedRatio, setSimulatedRatio] = useState<number | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [copiedNotification, setCopiedNotification] = useState<string | null>(null);
+
+  const statementCache = useEfficiencyStatement({
+    tenantSlug,
+    endpoint: '/api/v1/statements',
+    onDataChange,
+  });
+  const data = statementCache.data ?? initialData ?? null;
+  const loading = statementCache.loading;
+  const isRevalidating = statementCache.isRevalidating;
+  const isFromCache = statementCache.isFromCache;
+  const fetchedAt = statementCache.fetchedAt;
+  const error = statementCache.error;
 
   const velocityProjects = React.useMemo(() => {
     return (
@@ -116,6 +140,12 @@ export function StatementGenerator({
   const statementReqIdRef = useRef(0);
   const calibrationReqIdRef = useRef(0);
   const simulatedRatioRef = useRef(simulatedRatio);
+  const timeframeRef = useRef<StatementTimeframe>(timeframe);
+  const dateRangeRef = useRef<{ start: string; end: string }>({
+    start: customStartDate,
+    end: customEndDate,
+  });
+  const hasUserNavigatedRef = useRef(false);
   const isInitialMountDoneRef = useRef(false);
   const prevTenantSlugRef = useRef(tenantSlug);
   useEffect(() => {
@@ -143,6 +173,17 @@ export function StatementGenerator({
     return { start: '', end: '' };
   }, []);
 
+  const applyTimeframeAndDates = useCallback(
+    (tf: StatementTimeframe, start: string, end: string) => {
+      timeframeRef.current = tf;
+      dateRangeRef.current = { start, end };
+      setTimeframe(tf);
+      setCustomStartDate(start);
+      setCustomEndDate(end);
+    },
+    []
+  );
+
   // Synchronize URL query params shallowly without full unmount
   const updateUrl = useCallback((tf: StatementTimeframe, start: string, end: string) => {
     if (typeof window === 'undefined') return;
@@ -161,8 +202,8 @@ export function StatementGenerator({
       try {
         const params = new URLSearchParams({
           tenant_slug: tenantSlug,
-          start_date: new Date(startDateStr).toISOString(),
-          end_date: new Date(`${endDateStr}T23:59:59.999Z`).toISOString(),
+          start_date: toUtcBoundaryIso(startDateStr, 'start'),
+          end_date: toUtcBoundaryIso(endDateStr, 'end'),
         });
         const activeRatio = simRatio !== undefined ? simRatio : simulatedRatioRef.current;
         if (typeof activeRatio === 'number' && activeRatio > 0) {
@@ -186,78 +227,73 @@ export function StatementGenerator({
     [tenantSlug]
   );
 
-  // Fetch statement data for the active timeframe and dates with request sequence guarding
+  // Fetch statement data for the active timeframe and dates using two-tier client cache
   const fetchStatement = useCallback(
-    async (tf: StatementTimeframe, startDateStr: string, endDateStr: string) => {
+    async (
+      tf: StatementTimeframe,
+      startDateStr: string,
+      endDateStr: string,
+      opts?: { forceRefresh?: boolean }
+    ) => {
       if (tf === 'custom' && startDateStr > endDateStr) {
         setDateValidationError('Start date cannot be after end date.');
         return;
       }
       setDateValidationError(null);
-      setLoading(true);
-      setError(null);
       const reqId = ++statementReqIdRef.current;
 
-      try {
-        const queryParams = new URLSearchParams({
-          period: tf,
-          start_date: new Date(startDateStr).toISOString(),
-          end_date: new Date(`${endDateStr}T23:59:59.999Z`).toISOString(),
-          tenant_slug: tenantSlug,
-        });
+      const payload = await statementCache.loadStatement(tf, startDateStr, endDateStr, {
+        forceRefresh: opts?.forceRefresh,
+      });
 
-        const res = await fetch(`/api/v1/statements?${queryParams.toString()}`, {
-          headers: { 'x-tenant-slug': tenantSlug },
-        });
+      if (reqId !== statementReqIdRef.current) return;
 
-        if (reqId !== statementReqIdRef.current) return;
-
-        if (!res.ok) {
-          const errData = await res.json().catch(() => ({}));
-          throw new Error(errData.error || `HTTP ${res.status}: Failed to generate statement`);
-        }
-
-        const payload: EfficiencyMetricsPayload = await res.json();
-        if (reqId !== statementReqIdRef.current) return;
-
-        setData(payload);
-        onDataChange?.(payload);
-
+      if (payload) {
         // Fetch telemetric estimation calibration alongside statement
         fetchCalibration(startDateStr, endDateStr);
-      } catch (err: any) {
-        if (reqId === statementReqIdRef.current) {
-          setError(err.message || 'Error generating statement');
-        }
-      } finally {
-        if (reqId === statementReqIdRef.current) {
-          setLoading(false);
-        }
       }
     },
-    [tenantSlug, onDataChange, fetchCalibration]
+    [statementCache.loadStatement, fetchCalibration]
   );
 
-  // Initialize from URL search parameters once config is ready, or fetch configured preset if no initialData
+  // Initialize from URL search parameters once config is ready, or sync to configured default preset
   useEffect(() => {
     if (typeof window === 'undefined') return;
     if (!isConfigReady) return;
-    if (isInitialMountDoneRef.current && prevTenantSlugRef.current === tenantSlug) {
-      return;
+
+    if (prevTenantSlugRef.current !== tenantSlug) {
+      isInitialMountDoneRef.current = false;
+      hasUserNavigatedRef.current = false;
+      prevTenantSlugRef.current = tenantSlug;
     }
-    isInitialMountDoneRef.current = true;
-    prevTenantSlugRef.current = tenantSlug;
 
     const params = new URLSearchParams(window.location.search);
     const tfParam = params.get('timeframe') as StatementTimeframe | null;
     const startParam = params.get('start');
     const endParam = params.get('end');
+    const hasValidUrlTimeframe = Boolean(
+      tfParam && ['week', 'month', 'quarter', 'year', 'custom'].includes(tfParam)
+    );
 
-    if (tfParam && ['week', 'month', 'quarter', 'year', 'custom'].includes(tfParam)) {
-      setTimeframe(tfParam);
+    if (isInitialMountDoneRef.current) {
+      if (
+        !hasUserNavigatedRef.current &&
+        !hasValidUrlTimeframe &&
+        timeframeRef.current !== configuredDefaultTimeframe
+      ) {
+        const { start, end } = getPresetDates(configuredDefaultTimeframe);
+        applyTimeframeAndDates(configuredDefaultTimeframe, start, end);
+        fetchStatement(configuredDefaultTimeframe, start, end);
+      }
+      return;
+    }
+
+    isInitialMountDoneRef.current = true;
+    prevTenantSlugRef.current = tenantSlug;
+
+    if (hasValidUrlTimeframe && tfParam) {
       if (startParam && endParam) {
-        setCustomStartDate(startParam);
-        setCustomEndDate(endParam);
+        applyTimeframeAndDates(tfParam, startParam, endParam);
         if (!initialData) {
           fetchStatement(tfParam, startParam, endParam);
         } else {
@@ -267,8 +303,7 @@ export function StatementGenerator({
       }
       if (tfParam !== 'custom') {
         const { start, end } = getPresetDates(tfParam);
-        setCustomStartDate(start);
-        setCustomEndDate(end);
+        applyTimeframeAndDates(tfParam, start, end);
         if (!initialData) {
           fetchStatement(tfParam, start, end);
         } else {
@@ -276,16 +311,20 @@ export function StatementGenerator({
         }
         return;
       }
+      applyTimeframeAndDates('custom', dateRangeRef.current.start, dateRangeRef.current.end);
+      if (!initialData) {
+        fetchStatement('custom', dateRangeRef.current.start, dateRangeRef.current.end);
+      } else {
+        fetchCalibration(dateRangeRef.current.start, dateRangeRef.current.end);
+      }
+      return;
     }
 
+    const { start, end } = getPresetDates(configuredDefaultTimeframe);
+    applyTimeframeAndDates(configuredDefaultTimeframe, start, end);
     if (!initialData) {
-      const { start, end } = getPresetDates(configuredDefaultTimeframe);
-      setTimeframe(configuredDefaultTimeframe);
-      setCustomStartDate(start);
-      setCustomEndDate(end);
       fetchStatement(configuredDefaultTimeframe, start, end);
     } else {
-      const { start, end } = getPresetDates(configuredDefaultTimeframe);
       fetchCalibration(start, end);
     }
   }, [
@@ -294,11 +333,12 @@ export function StatementGenerator({
     fetchStatement,
     fetchCalibration,
     getPresetDates,
+    applyTimeframeAndDates,
     initialData,
     configuredDefaultTimeframe,
   ]);
 
-  // Listen to popstate for browser navigation (forward/back)
+  // Listen to popstate for browser navigation (forward/back) and keep active pill + range synced
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const handlePopState = () => {
@@ -307,46 +347,74 @@ export function StatementGenerator({
       const startParam = params.get('start');
       const endParam = params.get('end');
 
+      let targetTf: StatementTimeframe;
+      let targetStart: string;
+      let targetEnd: string;
+
       if (tfParam && ['week', 'month', 'quarter', 'year', 'custom'].includes(tfParam)) {
-        setTimeframe(tfParam);
+        targetTf = tfParam;
         if (startParam && endParam) {
-          setCustomStartDate(startParam);
-          setCustomEndDate(endParam);
-          fetchStatement(tfParam, startParam, endParam);
+          targetStart = startParam;
+          targetEnd = endParam;
+        } else if (tfParam !== 'custom') {
+          const preset = getPresetDates(tfParam);
+          targetStart = preset.start;
+          targetEnd = preset.end;
+        } else {
+          targetStart = dateRangeRef.current.start;
+          targetEnd = dateRangeRef.current.end;
         }
+      } else {
+        targetTf = configuredDefaultTimeframe;
+        const preset = getPresetDates(configuredDefaultTimeframe);
+        targetStart = preset.start;
+        targetEnd = preset.end;
+      }
+
+      if (
+        targetTf !== timeframeRef.current ||
+        targetStart !== dateRangeRef.current.start ||
+        targetEnd !== dateRangeRef.current.end
+      ) {
+        applyTimeframeAndDates(targetTf, targetStart, targetEnd);
+        fetchStatement(targetTf, targetStart, targetEnd);
       }
     };
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
-  }, [fetchStatement]);
+  }, [fetchStatement, getPresetDates, applyTimeframeAndDates, configuredDefaultTimeframe]);
 
   const handleTimeframeChange = (tf: StatementTimeframe) => {
-    setTimeframe(tf);
+    hasUserNavigatedRef.current = true;
     if (tf !== 'custom') {
       const { start, end } = getPresetDates(tf);
-      setCustomStartDate(start);
-      setCustomEndDate(end);
+      applyTimeframeAndDates(tf, start, end);
       updateUrl(tf, start, end);
       fetchStatement(tf, start, end);
     } else {
-      updateUrl('custom', customStartDate, customEndDate);
-      fetchStatement('custom', customStartDate, customEndDate);
+      const { start, end } = dateRangeRef.current;
+      applyTimeframeAndDates('custom', start, end);
+      updateUrl('custom', start, end);
+      fetchStatement('custom', start, end);
     }
   };
 
   const handleRangeChange = (start: string, end: string) => {
-    setCustomStartDate(start);
-    setCustomEndDate(end);
-    fetchStatement(timeframe, start, end);
-    updateUrl(timeframe, start, end);
+    hasUserNavigatedRef.current = true;
+    const activeTf = timeframeRef.current;
+    applyTimeframeAndDates(activeTf, start, end);
+    fetchStatement(activeTf, start, end);
+    updateUrl(activeTf, start, end);
   };
 
   const handleCustomDateSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    hasUserNavigatedRef.current = true;
     if (customStartDate > customEndDate) {
       setDateValidationError('Start date cannot be after end date.');
       return;
     }
+    applyTimeframeAndDates('custom', customStartDate, customEndDate);
     fetchStatement('custom', customStartDate, customEndDate);
     updateUrl('custom', customStartDate, customEndDate);
   };
@@ -435,6 +503,18 @@ export function StatementGenerator({
             <FileCode className="w-3.5 h-3.5 text-sky-400" />
             <span className="hidden sm:inline">JSON</span>
           </button>
+          <button
+            type="button"
+            onClick={() => fetchStatement(timeframe, customStartDate, customEndDate, { forceRefresh: true })}
+            disabled={loading || isRevalidating}
+            data-testid="refresh-statement-btn"
+            className="flex items-center justify-center space-x-1.5 min-h-[32px] min-w-[32px] px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 hover:text-white text-xs font-medium transition-colors cursor-pointer disabled:opacity-50"
+            title="Force refresh statement from database"
+            aria-label="Refresh statement"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isRevalidating ? 'animate-spin text-emerald-400' : 'text-emerald-400'}`} />
+            <span className="hidden sm:inline">Refresh</span>
+          </button>
           <CustomizeDashboardButton
             onClick={() => setIsCustomizerOpen(true)}
             isCustomized={dashboardConfig.isSurfaceCustomized}
@@ -496,6 +576,19 @@ export function StatementGenerator({
         <div className="p-2.5 rounded-lg bg-emerald-500/20 border border-emerald-500/30 text-emerald-300 text-xs flex items-center space-x-2 animate-in fade-in">
           <Check className="w-4 h-4 text-emerald-400" />
           <span>{copiedNotification}</span>
+        </div>
+      )}
+
+      {/* Freshness badge */}
+      {!loading && data && fetchedAt && (
+        <div className="flex items-center justify-end gap-2 text-[11px] font-mono text-slate-400 print:hidden">
+          <span
+            data-testid="statement-cache-badge"
+            className="px-2 py-0.5 rounded-full bg-slate-900 border border-slate-800/80 text-slate-400"
+          >
+            {isFromCache ? 'Cached' : 'Live'} · Updated {formatStatementCacheTimestamp(fetchedAt)}
+            {isRevalidating ? ' · Syncing…' : ''}
+          </span>
         </div>
       )}
 
@@ -615,11 +708,21 @@ export function StatementGenerator({
                           Workspace: <span className="text-slate-200 font-semibold">{data.tenant.name}</span> ({data.tenant.tier} Tier)
                         </p>
                       </div>
-                      <div className="text-right text-xs text-slate-400 font-mono">
+                      <div className="text-right text-xs text-slate-400 font-mono" data-testid="statement-date-range">
                         <span>
-                          {new Date(data.dateRange.startDate).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}
+                          {new Date(data.dateRange.startDate).toLocaleDateString('en-US', {
+                            month: 'short',
+                            day: 'numeric',
+                            year: 'numeric',
+                            timeZone: 'UTC',
+                          })}
                           {' – '}
-                          {new Date(data.dateRange.endDate).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}
+                          {new Date(data.dateRange.endDate).toLocaleDateString('en-US', {
+                            month: 'short',
+                            day: 'numeric',
+                            year: 'numeric',
+                            timeZone: 'UTC',
+                          })}
                         </span>
                       </div>
                     </div>

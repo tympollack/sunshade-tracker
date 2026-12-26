@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import Link from 'next/link';
 import {
   ArrowLeft,
@@ -35,6 +35,15 @@ import {
   CustomizeDashboardButton,
   CustomizeDashboardDrawer,
 } from './CustomizeDashboardDrawer';
+import {
+  buildEfficiencyCacheKey,
+  clearTenantEfficiencyCache,
+  formatStatementCacheTimestamp,
+  getCachedStatement,
+  getCachedStatementSync,
+  isStatementRevalidationDue,
+  putCachedStatement,
+} from '@/lib/cache/efficiencyStatementStore';
 
 export function EfficiencyStatementSkeleton({ tenantSlug }: { tenantSlug: string }) {
   return (
@@ -60,6 +69,9 @@ export function EfficiencyStatementSkeleton({ tenantSlug }: { tenantSlug: string
 export function EfficiencyStatementView({ tenantSlug }: { tenantSlug: string }) {
   const [data, setData] = useState<EfficiencyMetricsPayload | null>(null);
   const [loading, setLoading] = useState(true);
+  const [isRevalidating, setIsRevalidating] = useState(false);
+  const [isFromCache, setIsFromCache] = useState(false);
+  const [fetchedAt, setFetchedAt] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copiedNotification, setCopiedNotification] = useState<string | null>(null);
   const [allWorkspaces, setAllWorkspaces] = useState<any[]>([]);
@@ -69,6 +81,7 @@ export function EfficiencyStatementView({ tenantSlug }: { tenantSlug: string }) 
   const [canSaveWorkspaceDefault, setCanSaveWorkspaceDefault] = useState(false);
   const [hasAuthenticatedUser, setHasAuthenticatedUser] = useState(false);
   const [isCustomizerOpen, setIsCustomizerOpen] = useState(false);
+  const authorizedTenantRef = useRef<string | null>(null);
 
   const dashboardConfig = useEfficiencyDashboardConfig({
     tenantSlug,
@@ -83,63 +96,175 @@ export function EfficiencyStatementView({ tenantSlug }: { tenantSlug: string }) 
   const activePeriod = dashboardConfig.resolved.default_views.efficiency.defaultPeriod;
   const compactMode = dashboardConfig.resolved.default_views.efficiency.compactMode;
 
-  const fetchStatement = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const efficiencyUrl =
-        activePeriod === 'all-time'
-          ? `/api/v1/tenants/efficiency?tenant_slug=${tenantSlug}&period=all-time`
-          : `/api/v1/tenants/efficiency?tenant_slug=${tenantSlug}`;
+  const fetchStatement = useCallback(
+    async (opts?: { forceRefresh?: boolean }) => {
+      const forceRefresh = Boolean(opts?.forceRefresh);
+      const now = new Date();
+      const utcStartIso = new Date(
+        Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1, 0, 0, 0, 0)
+      ).toISOString();
+      const utcEndIso = new Date(
+        Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0, 23, 59, 59, 999)
+      ).toISOString();
+      const periodKeyType = activePeriod === 'all-time' ? 'all-time' : 'month';
+      const cacheStart = activePeriod === 'all-time' ? 'all' : utcStartIso;
+      const cacheEnd = activePeriod === 'all-time' ? 'all' : utcEndIso;
+      const cacheKey = buildEfficiencyCacheKey({
+        tenantSlug,
+        periodType: periodKeyType,
+        startDate: cacheStart,
+        endDate: cacheEnd,
+      });
 
-      const [workspacesRes, efficiencyRes] = await Promise.all([
-        fetch('/api/v1/tenants/me', {
-          headers: { 'x-tenant-slug': tenantSlug },
-        }).catch(() => null),
-        fetch(efficiencyUrl, {
-          headers: { 'x-tenant-slug': tenantSlug },
-        }),
-      ]);
+      const isTenantAuthorized = authorizedTenantRef.current === tenantSlug;
 
-      if (workspacesRes && workspacesRes.ok) {
-        const wsData = await workspacesRes.json().catch(() => ({}));
-        const wsList = wsData.workspaces || [];
-        setAllWorkspaces(wsList);
-        const activeWs = wsList.find((w: any) => w.slug === tenantSlug);
-        if (activeWs) {
-          setWorkspaceSchema(
-            activeWs.settings?.efficiency_dashboard_settings ||
-              activeWs.metadata?.efficiency_dashboard_settings ||
-              null
-          );
-          setLiveDashboardSettings(activeWs.settings?.live_dashboard_settings || null);
-          setCanSaveWorkspaceDefault(
-            Boolean(wsData.user && activeWs.role && activeWs.role !== 'viewer')
-          );
-        }
-        if (wsData.user?.id) {
-          setHasAuthenticatedUser(true);
-          const scopedPrefs =
-            wsData.user.efficiency_dashboard_preferences_map?.[tenantSlug] ??
-            wsData.user.efficiency_dashboard_preferences ??
-            null;
-          setUserOverrides(scopedPrefs);
-        }
+      const cached = forceRefresh
+        ? null
+        : getCachedStatementSync(cacheKey) || (await getCachedStatement(cacheKey));
+
+      if (cached && isTenantAuthorized) {
+        setData(cached.payload);
+        setFetchedAt(cached.fetchedAt);
+        setIsFromCache(true);
+        setLoading(false);
+        setIsRevalidating(true);
+      } else {
+        setLoading(true);
       }
+      setError(null);
 
-      if (!efficiencyRes.ok) {
-        const errJson = await efficiencyRes.json().catch(() => ({}));
-        throw new Error(errJson.error || `HTTP ${efficiencyRes.status}: Failed to load statement`);
+      try {
+        const params = new URLSearchParams({ tenant_slug: tenantSlug });
+        if (activePeriod === 'all-time') {
+          params.set('period', 'all-time');
+        } else {
+          params.set('period', 'month');
+          params.set('start_date', utcStartIso);
+          params.set('end_date', utcEndIso);
+        }
+        if (forceRefresh) {
+          params.set('force_refresh', 'true');
+        }
+        const efficiencyUrl = `/api/v1/tenants/efficiency?${params.toString()}`;
+        const effHeaders: Record<string, string> = { 'x-tenant-slug': tenantSlug };
+        if (!forceRefresh && cached?.etag) {
+          effHeaders['If-None-Match'] = cached.etag;
+        }
+
+        const shouldSkipEffFetch =
+          Boolean(cached) &&
+          isTenantAuthorized &&
+          !forceRefresh &&
+          Boolean(cached?.isClosed) &&
+          !isStatementRevalidationDue(cached!);
+
+        const [workspacesRes, efficiencyRes] = await Promise.all([
+          fetch('/api/v1/tenants/me', {
+            headers: { 'x-tenant-slug': tenantSlug },
+          }).catch(() => null),
+          shouldSkipEffFetch
+            ? Promise.resolve(null)
+            : fetch(efficiencyUrl, {
+                headers: effHeaders,
+                ...(forceRefresh ? { cache: 'no-store' as RequestCache } : {}),
+              }),
+        ]);
+
+        if (workspacesRes && workspacesRes.ok) {
+          const wsData = await workspacesRes.json().catch(() => ({}));
+          const wsList = wsData.workspaces || [];
+          setAllWorkspaces(wsList);
+          const activeWs = wsList.find((w: any) => w.slug === tenantSlug);
+          if (activeWs) {
+            setWorkspaceSchema(
+              activeWs.settings?.efficiency_dashboard_settings ||
+                activeWs.metadata?.efficiency_dashboard_settings ||
+                null
+            );
+            setLiveDashboardSettings(activeWs.settings?.live_dashboard_settings || null);
+            setCanSaveWorkspaceDefault(
+              Boolean(wsData.user && activeWs.role && activeWs.role !== 'viewer')
+            );
+          }
+          if (wsData.user?.id) {
+            setHasAuthenticatedUser(true);
+            const scopedPrefs =
+              wsData.user.efficiency_dashboard_preferences_map?.[tenantSlug] ??
+              wsData.user.efficiency_dashboard_preferences ??
+              null;
+            setUserOverrides(scopedPrefs);
+          }
+        }
+
+        if (!efficiencyRes) {
+          return;
+        }
+
+        if (efficiencyRes.status === 401 || efficiencyRes.status === 403) {
+          authorizedTenantRef.current = null;
+          await clearTenantEfficiencyCache(tenantSlug);
+          setData(null);
+          setFetchedAt(null);
+          setIsFromCache(false);
+          const errJson = await efficiencyRes.json().catch(() => ({}));
+          const authErr = new Error(
+            errJson.error || `HTTP ${efficiencyRes.status}: Unauthorized access to workspace`
+          ) as Error & { status?: number };
+          authErr.status = efficiencyRes.status;
+          throw authErr;
+        }
+
+        if (efficiencyRes.status === 304 && cached) {
+          authorizedTenantRef.current = tenantSlug;
+          const refreshed = { ...cached, fetchedAt: Date.now() };
+          await putCachedStatement(refreshed);
+          setData(refreshed.payload);
+          setFetchedAt(refreshed.fetchedAt);
+          return;
+        }
+
+        if (!efficiencyRes.ok) {
+          const errJson = await efficiencyRes.json().catch(() => ({}));
+          throw new Error(errJson.error || `HTTP ${efficiencyRes.status}: Failed to load statement`);
+        }
+
+        authorizedTenantRef.current = tenantSlug;
+        const json: EfficiencyMetricsPayload = await efficiencyRes.json();
+        const etag =
+          efficiencyRes.headers?.get?.('etag') ||
+          efficiencyRes.headers?.get?.('ETag') ||
+          json.cache?.etag ||
+          null;
+        const nowMs = Date.now();
+        await putCachedStatement({
+          key: cacheKey,
+          tenantSlug,
+          periodType: periodKeyType,
+          startDate: cacheStart,
+          endDate: cacheEnd,
+          configHash: 'default',
+          payload: json,
+          etag,
+          fetchedAt: nowMs,
+          isClosed: Boolean(json.cache?.isClosed),
+        });
+        setData(json);
+        setFetchedAt(nowMs);
+        setIsFromCache(false);
+      } catch (err: any) {
+        const status = (err as { status?: number })?.status;
+        if (status === 401 || status === 403) {
+          setError(err.message || 'Unauthorized access to workspace');
+        } else if (!cached || !isTenantAuthorized) {
+          setError(err.message || 'Error loading efficiency statement');
+        }
+      } finally {
+        setLoading(false);
+        setIsRevalidating(false);
       }
-
-      const json: EfficiencyMetricsPayload = await efficiencyRes.json();
-      setData(json);
-    } catch (err: any) {
-      setError(err.message || 'Error loading efficiency statement');
-    } finally {
-      setLoading(false);
-    }
-  }, [tenantSlug, activePeriod]);
+    },
+    [tenantSlug, activePeriod]
+  );
 
   useEffect(() => {
     fetchStatement();
@@ -199,7 +324,7 @@ export function EfficiencyStatementView({ tenantSlug }: { tenantSlug: string }) 
               Back to Settings
             </Link>
             <button
-              onClick={fetchStatement}
+              onClick={() => fetchStatement()}
               className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium transition-colors"
             >
               Retry
@@ -319,13 +444,23 @@ export function EfficiencyStatementView({ tenantSlug }: { tenantSlug: string }) 
               isCustomized={dashboardConfig.isSurfaceCustomized}
               label="Customize"
             />
+            {fetchedAt && (
+              <span
+                data-testid="efficiency-cache-badge"
+                className="px-2 py-1 rounded-lg bg-slate-950/60 border border-slate-800/80 text-[10px] font-mono text-slate-400"
+              >
+                {isFromCache ? 'Cached' : 'Live'} · Updated {formatStatementCacheTimestamp(fetchedAt)}
+              </span>
+            )}
             <button
-              onClick={fetchStatement}
-              disabled={loading}
-              className="p-1.5 rounded-lg bg-slate-900 border border-slate-800 text-slate-400 hover:text-white transition-colors disabled:opacity-50"
-              title="Refresh Statement"
+              onClick={() => fetchStatement({ forceRefresh: true })}
+              disabled={loading || isRevalidating}
+              data-testid="refresh-efficiency-btn"
+              className="min-h-[32px] min-w-[32px] p-1.5 flex items-center justify-center rounded-lg bg-slate-900 border border-slate-800 text-slate-400 hover:text-white transition-colors disabled:opacity-50"
+              title="Force Refresh Statement"
+              aria-label="Force refresh statement"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin text-emerald-400' : ''}`} />
+              <RefreshCw className={`w-3.5 h-3.5 ${loading || isRevalidating ? 'animate-spin text-emerald-400' : ''}`} />
             </button>
           </div>
         </div>

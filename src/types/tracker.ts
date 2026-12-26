@@ -1,6 +1,7 @@
 import type { EfficiencyDashboardSchema } from '@/types/efficiency-dashboard';
+import type { ReleaseNotesConfig } from '@/types/release-notes';
 
-export type { EfficiencyDashboardSchema };
+export type { EfficiencyDashboardSchema, ReleaseNotesConfig };
 
 export type LifecycleStage = 'unstarted' | 'execution' | 'verification' | 'staging' | 'terminal';
 
@@ -171,8 +172,11 @@ export interface MetricRules {
   [key: string]: any;
 }
 
+export type SprintCadencePreset = '1_week' | '2_weeks' | 'month' | 'quarter' | 'custom';
+
 export interface SprintSettings {
   default_sprint?: string;
+  default_sprint_cadence?: SprintCadencePreset;
   sprints?: SprintDefinition[];
   metric_rules?: MetricRules;
   metrics?: MetricRules;
@@ -370,6 +374,26 @@ export interface CalculateCalendarSlotAction {
   [key: string]: any;
 }
 
+export interface EmitCrossProjectEventAction {
+  type: 'emit_cross_project_event';
+  target_project_slug: string;
+  event: string;
+  payload?: Record<string, any>;
+  [key: string]: any;
+}
+
+export interface TransitionStatusAction {
+  type: 'transition_status';
+  status: string;
+  [key: string]: any;
+}
+
+export interface AddCommentAction {
+  type: 'add_comment';
+  content: string;
+  [key: string]: any;
+}
+
 export interface GenericAutomationAction {
   type: string;
   target?: string;
@@ -387,6 +411,9 @@ export type AutomationAction =
   | PatchMetadataAction
   | CreateItemAction
   | CalculateCalendarSlotAction
+  | EmitCrossProjectEventAction
+  | TransitionStatusAction
+  | AddCommentAction
   | GenericAutomationAction;
 
 export interface AutomationCondition {
@@ -465,6 +492,7 @@ export interface ProjectSettings {
   process_efficiency_factor?: number | null;
   row_columns?: RowColumnConfig[];
   wip_limit?: number;
+  default_sprint_cadence?: SprintCadencePreset;
   sprint_settings?: SprintSettings;
   sprint_metrics?: MetricRules;
   metric_rules?: MetricRules;
@@ -474,6 +502,7 @@ export interface ProjectSettings {
   transition_guards?: TransitionGuard[];
   workflow?: Record<string, any>;
   templates?: Record<string, ProjectTemplateItem[]> | any;
+  release_notes_config?: ReleaseNotesConfig;
   [key: string]: any;
 }
 

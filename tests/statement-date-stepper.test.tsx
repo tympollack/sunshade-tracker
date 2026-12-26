@@ -139,10 +139,25 @@ describe('TASK-TRK-WEEKLY-STEPPER-CONTROLS: StatementGenerator Integration & URL
       );
     });
 
+    // Must NOT fire a stale follow-up fetch with the previous timeframe (e.g. period=month)
+    const statementCalls = (global.fetch as any).mock.calls
+      .map((c: any[]) => String(c[0]))
+      .filter((u: string) => u.includes('/api/v1/statements') && !u.includes('/calibration'));
+    expect(statementCalls).toHaveLength(1);
+    expect(statementCalls[0]).toContain('period=week');
+
+    expect(weekBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByTestId('timeframe-btn-month')).toHaveAttribute('aria-pressed', 'false');
+
     expect(pushStateSpy).toHaveBeenCalledWith(
       null,
       '',
       expect.stringContaining('timeframe=week')
+    );
+    expect(pushStateSpy).not.toHaveBeenCalledWith(
+      null,
+      '',
+      expect.stringContaining('timeframe=month')
     );
 
     pushStateSpy.mockRestore();
@@ -156,6 +171,65 @@ describe('TASK-TRK-WEEKLY-STEPPER-CONTROLS: StatementGenerator Integration & URL
 
     await waitFor(() => {
       expect(global.fetch).toHaveBeenCalled();
+    });
+  });
+
+  it('syncs active timeframe pill on popstate navigation and ignores item-only popstate', async () => {
+    window.history.replaceState(null, '', '/pym-energy/statements?timeframe=quarter&start=2026-07-01&end=2026-09-30');
+    render(<StatementGenerator tenantSlug="pym-energy" initialData={mockPayload} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('timeframe-btn-quarter')).toHaveAttribute('aria-pressed', 'true');
+    });
+
+    const callsBeforeItem = (global.fetch as any).mock.calls.length;
+
+    // Item-only popstate (e.g. opening inspector drawer) must NOT re-fetch statements
+    window.history.pushState(null, '', '/pym-energy/statements?timeframe=quarter&start=2026-07-01&end=2026-09-30&item=TASK-1');
+    fireEvent(window, new PopStateEvent('popstate'));
+    expect((global.fetch as any).mock.calls.length).toBe(callsBeforeItem);
+
+    // Navigating back to clean URL without ?timeframe= restores configured default pill (month)
+    window.history.pushState(null, '', '/pym-energy/statements');
+    fireEvent(window, new PopStateEvent('popstate'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('timeframe-btn-month')).toHaveAttribute('aria-pressed', 'true');
+    });
+  });
+
+  it('syncs active timeframe pill when async userOverrides profile preferences arrive', async () => {
+    const { rerender } = render(
+      <StatementGenerator
+        tenantSlug="pym-energy"
+        isConfigReady={true}
+        profileLoaded={false}
+        userOverrides={null}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('timeframe-btn-month')).toHaveAttribute('aria-pressed', 'true');
+    });
+
+    rerender(
+      <StatementGenerator
+        tenantSlug="pym-energy"
+        isConfigReady={true}
+        profileLoaded={true}
+        userOverrides={{
+          schema_version: '1.0',
+          default_views: { statements: { defaultTimeframe: 'year' } },
+        }}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('timeframe-btn-year')).toHaveAttribute('aria-pressed', 'true');
+      expect(global.fetch).toHaveBeenCalledWith(
+        expect.stringContaining('period=year'),
+        expect.anything()
+      );
     });
   });
 });
