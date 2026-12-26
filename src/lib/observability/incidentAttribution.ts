@@ -2,6 +2,7 @@ import { supabaseAdmin } from '@/lib/db';
 import { recordBulkAuditLogs } from '@/lib/audit-log';
 import { isUuid, isMissingSprintIdColumnError } from '@/lib/bulk-items';
 import { isAllowedChildType, resolveDefaultChildType } from '@/lib/automation-engine';
+import { fetchAllRows } from '@/lib/services/postgrest-pagination';
 import {
   buildIncidentDescription,
   type ExtractedObservabilityAlert,
@@ -106,12 +107,40 @@ function resolveReopenStatus(settings?: ProjectSettings | null): string {
   return nonCompleted?.id || 'in_progress';
 }
 
-function resolveRegressionItemType(parentItem: Record<string, any>, settings?: ProjectSettings | null): string {
+function resolveRegressionPlacement(
+  parentItem: Record<string, any>,
+  settings?: ProjectSettings | null
+): { parentId: string | null; itemType: string } {
   const safeSettings = settings ?? undefined;
-  if (isAllowedChildType(parentItem.item_type, 'bug', safeSettings)) {
-    return 'bug';
+  const hierarchy = Array.isArray(safeSettings?.hierarchy) ? safeSettings.hierarchy : [];
+
+  if (hierarchy.length === 0) {
+    return { parentId: parentItem.id || null, itemType: 'bug' };
   }
-  return resolveDefaultChildType(parentItem, safeSettings) || 'bug';
+
+  const hasBugType = hierarchy.some((h) => h.type === 'bug');
+  if (hasBugType && isAllowedChildType(parentItem.item_type, 'bug', safeSettings)) {
+    return { parentId: parentItem.id || null, itemType: 'bug' };
+  }
+
+  const defaultChild = resolveDefaultChildType(parentItem, safeSettings);
+  if (defaultChild && isAllowedChildType(parentItem.item_type, defaultChild, safeSettings)) {
+    return { parentId: parentItem.id || null, itemType: defaultChild };
+  }
+
+  const rootAllowed =
+    hierarchy.find(
+      (h) =>
+        h.type === 'bug' &&
+        (!Array.isArray(h.allowed_parents) || h.allowed_parents.length === 0)
+    ) ||
+    hierarchy.find((h) => !Array.isArray(h.allowed_parents) || h.allowed_parents.length === 0) ||
+    [...hierarchy].sort((a, b) => (a.level ?? 0) - (b.level ?? 0))[0];
+
+  return {
+    parentId: null,
+    itemType: rootAllowed?.type || hierarchy[0].type,
+  };
 }
 
 /**
@@ -162,8 +191,11 @@ export async function attributeIncidentToCommit(
   if (typeof itemsQuery.is === 'function') {
     itemsQuery = itemsQuery.is('deleted_at', null);
   }
+  if (typeof itemsQuery.order === 'function') {
+    itemsQuery = itemsQuery.order('id', { ascending: true });
+  }
 
-  const { data: rows, error: fetchErr } = await itemsQuery;
+  const { data: rows, error: fetchErr } = await fetchAllRows<any>(itemsQuery);
   if (fetchErr) {
     console.error('[incident-attribution] Failed to query work items:', fetchErr);
     return emptyResult;
@@ -283,10 +315,11 @@ export async function attributeIncidentToCommit(
       }
     }
 
-    // 4. Spawn (or update) linked [P0 Regression] child defect task
-    const defectRefId = `REG-${shortSha}-${cleanAlertId}`.slice(0, 48);
+    // 4. Spawn (or update) linked [P0 Regression] defect task scoped per parent item ID
+    const parentSuffix = String(item.id || 'item').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8);
+    const defectRefId = `REG-${shortSha}-${parentSuffix}-${cleanAlertId}`.slice(0, 48);
     const defectTitle = `[P0 Regression] Incident detected on commit ${shortSha}`;
-    const defectType = resolveRegressionItemType(item, projectSettings);
+    const placement = resolveRegressionPlacement(item, projectSettings);
     const relationalSprintId = sprintId && isUuid(String(sprintId)) ? String(sprintId) : null;
 
     let existingDefect: any = null;
@@ -338,9 +371,9 @@ export async function attributeIncidentToCommit(
       const defectRecord: Record<string, any> = {
         tenant_id: tenantId,
         project_id: item.project_id,
-        parent_id: item.id,
+        parent_id: placement.parentId,
         external_ref_id: defectRefId,
-        item_type: defectType,
+        item_type: placement.itemType,
         status: reopenStatus,
         title: defectTitle,
         description: baseDescription,
@@ -352,6 +385,7 @@ export async function attributeIncidentToCommit(
           incident_active: true,
           regression_commit_sha: releaseSha || undefined,
           deployment_id: deploymentId || undefined,
+          attributed_item_id: item.id,
           attributed_parent_ref: item.external_ref_id || item.id,
           observability_source: alert.source,
           error_signature: alert.errorSignature,

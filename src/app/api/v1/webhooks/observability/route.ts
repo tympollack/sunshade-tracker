@@ -173,16 +173,52 @@ export async function POST(req: NextRequest) {
 
     if (attribution.attributed && attribution.createdDefects.length > 0) {
       const primaryDefect = attribution.createdDefects[0];
+      const attributedRefs = attribution.matchedItems
+        .map((it) => it.external_ref_id)
+        .filter(Boolean);
+
+      // Dispatch configured project automation rules while suppressing only the built-in triage fallback.
+      await triggerAutomationEvent({
+        tenantId,
+        projectId,
+        settings: project?.settings || null,
+        event: 'observability_alert',
+        matchedItems: attribution.matchedItems,
+        skipDefaultObservabilityTriage: true,
+        payload: {
+          source: alertInfo.source,
+          service: alertInfo.service,
+          service_name: alertInfo.service,
+          error_signature: alertInfo.errorSignature,
+          title: alertInfo.title,
+          description: buildIncidentDescription(alertInfo),
+          priority: 'P0',
+          severity: 'Critical',
+          external_ref_id: primaryDefect.external_ref_id,
+          release_sha: attribution.releaseSha,
+          deployment_id: attribution.deploymentId,
+          attributed_refs: attributedRefs,
+          reported_at: alertInfo.timestamp || new Date().toISOString(),
+        },
+        actorName: `Observability Webhook: ${alertInfo.source}`,
+      }).catch((autoErr) => {
+        console.error('[observability-webhook] Failed to dispatch rules for attributed alert:', autoErr);
+      });
+
       return NextResponse.json({
         success: true,
         event: 'observability_alert',
         action: 'attributed_regression',
-        item: primaryDefect,
+        item: {
+          id: primaryDefect.id,
+          external_ref_id: primaryDefect.external_ref_id,
+          status: primaryDefect.status,
+        },
         external_ref_id: primaryDefect.external_ref_id,
-        attributed_items: attribution.matchedItems,
-        flagged_sprint_ids: attribution.flaggedSprintIds,
+        attributed_count: attribution.matchedItems.length,
+        attributed_refs: attributedRefs,
+        flagged_sprint_count: attribution.flaggedSprintIds.length,
         release_sha: attribution.releaseSha,
-        alert: alertInfo,
       });
     }
   }

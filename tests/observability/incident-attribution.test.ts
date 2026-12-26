@@ -11,6 +11,15 @@ function createChain(rows: any[], table: string) {
   let isNullCols: string[] = [];
   let mode: 'select' | 'update' | 'insert' = 'select';
   let payload: any = null;
+  let rangeBounds: [number, number] | null = null;
+  const resolveRows = () => {
+    const filtered = rows.filter(
+      (r) =>
+        filters.every(([c, v]) => r[c] === v) &&
+        isNullCols.every((c) => r[c] === null || r[c] === undefined)
+    );
+    return rangeBounds ? filtered.slice(rangeBounds[0], rangeBounds[1] + 1) : filtered;
+  };
 
   const q: any = {
     select: () => q,
@@ -32,26 +41,43 @@ function createChain(rows: any[], table: string) {
       if (val === null) isNullCols.push(col);
       return q;
     },
+    order: (col: string, opts?: { ascending?: boolean }) => {
+      const asc = opts?.ascending !== false;
+      rows = [...rows].sort((a, b) => {
+        const av = String(a[col] ?? '');
+        const bv = String(b[col] ?? '');
+        return asc ? av.localeCompare(bv) : bv.localeCompare(av);
+      });
+      return q;
+    },
+    range: async (from: number, to: number) => {
+      const filtered = rows.filter(
+        (r) =>
+          filters.every(([c, v]) => r[c] === v) &&
+          isNullCols.every((c) => r[c] === null || r[c] === undefined)
+      );
+      return { data: filtered.slice(from, to + 1), error: null };
+    },
     maybeSingle: async () => {
       if (mode === 'update') {
         const match = rows.find((r) => filters.every(([c, v]) => r[c] === v));
         if (!match) return { data: null, error: null };
         const updated = { ...match, ...payload };
-        if (table === 'work_items') updatedWorkItems.push(updated);
+        if (table === 'work_items') {
+          updatedWorkItems.push(updated);
+          Object.assign(match, payload);
+        }
         if (table === 'sprints') updatedSprints.push(updated);
         return { data: updated, error: null };
       }
-      const match = rows.find(
-        (r) =>
-          filters.every(([c, v]) => r[c] === v) &&
-          isNullCols.every((c) => r[c] === null || r[c] === undefined)
-      );
+      const match = resolveRows()[0];
       return { data: match ?? null, error: null };
     },
     single: async () => {
       if (mode === 'insert') {
         const created = { id: `def-${insertedWorkItems.length + 1}`, ...payload };
         insertedWorkItems.push(created);
+        if (table === 'work_items') mockWorkItems.push(created);
         return { data: created, error: null };
       }
       const match = rows.find((r) => filters.every(([c, v]) => r[c] === v));
@@ -67,12 +93,7 @@ function createChain(rows: any[], table: string) {
         }
         return Promise.resolve({ data: null, error: null }).then(resolve, reject);
       }
-      const filtered = rows.filter(
-        (r) =>
-          filters.every(([c, v]) => r[c] === v) &&
-          isNullCols.every((c) => r[c] === null || r[c] === undefined)
-      );
-      return Promise.resolve({ data: filtered, error: null }).then(resolve, reject);
+      return Promise.resolve({ data: resolveRows(), error: null }).then(resolve, reject);
     },
   };
   return q;
@@ -231,5 +252,128 @@ describe('incidentAttribution & release SHA correlation', () => {
 
     expect(res.attributed).toBe(false);
     expect(insertedWorkItems).toHaveLength(0);
+  });
+
+  it('creates one distinct regression defect per matched parent and increments each once on repeat delivery', async () => {
+    mockWorkItems.push({
+      id: 'story-2',
+      tenant_id: 'tenant-1',
+      project_id: 'proj-1',
+      external_ref_id: 'STORY-TRK-100',
+      item_type: 'story',
+      status: 'complete',
+      title: 'Second story in same release',
+      metadata: { commit_hash: 'abc12345deadbeef' },
+      deleted_at: null,
+    });
+
+    const alert = extractObservabilityAlert({
+      source: 'sentry',
+      incident_id: 'SENTRY-MULTI',
+      title: 'Crash on checkout',
+      commit_sha: 'abc12345deadbeef',
+    });
+
+    const first = await attributeIncidentToCommit({
+      tenantId: 'tenant-1',
+      projectId: 'proj-1',
+      alert,
+    });
+    expect(first.matchedItems).toHaveLength(2);
+    expect(insertedWorkItems).toHaveLength(2);
+    expect(insertedWorkItems.map((d) => d.parent_id)).toEqual(['story-1', 'story-2']);
+    expect(insertedWorkItems[0].external_ref_id).not.toBe(insertedWorkItems[1].external_ref_id);
+
+    // Repeat delivery should update both defects to occurrence_count = 2 without inserting duplicates
+    const second = await attributeIncidentToCommit({
+      tenantId: 'tenant-1',
+      projectId: 'proj-1',
+      alert,
+    });
+    expect(insertedWorkItems).toHaveLength(2);
+    expect(second.createdDefects).toHaveLength(2);
+    expect(second.createdDefects.every((d) => d.metadata.occurrence_count === 2)).toBe(true);
+  });
+
+  it('paginates work_items past 1,000 rows to attribute late-page items', async () => {
+    mockWorkItems = [];
+    for (let i = 0; i < 1205; i++) {
+      mockWorkItems.push({
+        id: `item-${String(i).padStart(4, '0')}`,
+        tenant_id: 'tenant-1',
+        project_id: 'proj-1',
+        external_ref_id: `STORY-${i}`,
+        item_type: 'story',
+        status: 'complete',
+        title: `Story ${i}`,
+        metadata: i === 1150 ? { commit_hash: 'fedcba987654' } : {},
+        deleted_at: null,
+      });
+    }
+
+    const alert = extractObservabilityAlert({
+      source: 'axiom',
+      incident_id: 'AXIOM-LATE',
+      title: 'Late page alert',
+      commit_sha: 'fedcba987654',
+    });
+
+    const res = await attributeIncidentToCommit({
+      tenantId: 'tenant-1',
+      projectId: 'proj-1',
+      alert,
+    });
+    expect(res.attributed).toBe(true);
+    expect(res.matchedItems.map((m) => m.external_ref_id)).toEqual(['STORY-1150']);
+  });
+
+  it('places regression defect at root with valid hierarchy type when matched item is a leaf subtask', async () => {
+    mockWorkItems = [
+      {
+        id: 'sub-1',
+        tenant_id: 'tenant-1',
+        project_id: 'proj-1',
+        external_ref_id: 'SUB-1',
+        item_type: 'subtask',
+        status: 'complete',
+        title: 'Leaf subtask',
+        metadata: { commit_hash: '123456789abc' },
+        deleted_at: null,
+      },
+    ];
+    const softwareHierarchy = {
+      schema_version: '1.0',
+      hierarchy: [
+        { type: 'epic', label: 'Epic', level: 0, allowed_parents: [] },
+        { type: 'story', label: 'Story', level: 1, allowed_parents: ['epic'] },
+        { type: 'subtask', label: 'Subtask', level: 2, allowed_parents: ['story'] },
+      ],
+      statuses: [
+        { id: 'in_progress', label: 'In Progress', color: '#38bdf8', order: 1 },
+        { id: 'complete', label: 'Complete', color: '#22c55e', order: 2, is_completed: true },
+      ],
+      custom_fields: [],
+    };
+
+    const alert = extractObservabilityAlert({
+      source: 'sentry',
+      incident_id: 'LEAF-1',
+      title: 'Leaf regression',
+      commit_sha: '123456789abc',
+    });
+
+    const res = await attributeIncidentToCommit({
+      tenantId: 'tenant-1',
+      projectId: 'proj-1',
+      projectSettings: softwareHierarchy,
+      alert,
+    });
+
+    expect(res.attributed).toBe(true);
+    expect(insertedWorkItems).toHaveLength(1);
+    expect(insertedWorkItems[0].parent_id).toBeNull();
+    expect(insertedWorkItems[0].item_type).toBe('epic');
+    expect(insertedWorkItems[0].metadata.attributed_item_id).toBe('sub-1');
+    expect(insertedWorkItems[0].metadata.attributed_parent_ref).toBe('SUB-1');
   });
 });

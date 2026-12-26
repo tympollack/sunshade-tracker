@@ -1348,6 +1348,7 @@ export interface TriggerAutomationEventOptions {
   matchedItems?: WorkItem[];
   actorId?: string | null;
   actorName?: string | null;
+  skipDefaultObservabilityTriage?: boolean;
 }
 
 export interface TriggerAutomationEventResult {
@@ -1434,8 +1435,13 @@ export async function triggerAutomationEvent(
   }
 
   // 2. Default platform automation rule for observability_alert:
-  // If no custom rule created a defect item, auto-spawns an incident bug card under the triage epic
-  if (event === 'observability_alert' && createdItems.length === 0) {
+  // If no custom rule created a defect item and caller did not already attribute a regression defect,
+  // auto-spawns an incident bug card under the triage epic
+  if (
+    event === 'observability_alert' &&
+    createdItems.length === 0 &&
+    !options.skipDefaultObservabilityTriage
+  ) {
     const source = payload.source || 'observability';
     const errorSignature = payload.error_signature || payload.incident_id || payload.id || 'ANOMALY';
     const externalRefId = payload.external_ref_id || `BUG-${String(source).toUpperCase().replace(/[^A-Z0-9]/g, '')}-${String(errorSignature).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24)}`;
