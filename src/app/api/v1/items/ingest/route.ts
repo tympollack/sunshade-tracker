@@ -73,6 +73,7 @@ const VALID_MERGE_STRATEGIES = new Set<IngestMergeStrategy>(['preserve_existing'
 interface IngestStats {
   created: number;
   updated: number;
+  skipped_conflicts: number;
 }
 
 export async function POST(req: NextRequest) {
@@ -118,9 +119,13 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const searchParams = req.nextUrl?.searchParams || new URL(req.url).searchParams;
+    const dryRunParam = searchParams.get('dry_run');
+    const isDryRun = dryRunParam === 'true' || dryRunParam === '1';
+
     if (!hasBatches) {
-      // Backwards-compatible single-project mode (response shape unchanged)
-      return await ingestIntoProject(auth.context, body);
+      // Backwards-compatible single-project mode with dry_run, summary, and discrepancies
+      return await ingestIntoProject(auth.context, body, undefined, isDryRun);
     }
 
     // 3. Multi-project batch mode
@@ -148,8 +153,11 @@ export async function POST(req: NextRequest) {
     const results: Array<{
       project_slug: string;
       ok: boolean;
+      dry_run: boolean;
       created: number;
       updated: number;
+      skipped_conflicts: number;
+      discrepancies: IngestDiscrepancy[];
       items: any[];
       errors: Array<{ message: string; status?: number }>;
     }> = [];
@@ -159,7 +167,7 @@ export async function POST(req: NextRequest) {
     for (const batch of batches) {
       const slug = isPlainObject(batch) && typeof batch.project_slug === 'string' ? batch.project_slug : '';
       const itemCount = isPlainObject(batch) && Array.isArray(batch.items) ? batch.items.length : 0;
-      const stats: IngestStats = { created: 0, updated: 0 };
+      const stats: IngestStats = { created: 0, updated: 0, skipped_conflicts: 0 };
       // `savedItems` are rows written before the batch failed; they are reported so the
       // caller can see them and avoid resubmitting (and duplicating) them.
       const fail = (message: string, status?: number, savedItems: any[] = []) => {
@@ -167,8 +175,11 @@ export async function POST(req: NextRequest) {
         results.push({
           project_slug: slug,
           ok: false,
+          dry_run: isDryRun,
           created: stats.created,
           updated: stats.updated,
+          skipped_conflicts: stats.skipped_conflicts,
+          discrepancies: [],
           items: savedItems,
           errors: [{ message, ...(status ? { status } : {}) }],
         });
@@ -217,15 +228,19 @@ export async function POST(req: NextRequest) {
             override_schema: overrideSchema,
             merge_strategy: mergeStrategy,
           },
-          stats
+          stats,
+          isDryRun
         );
         const json: any = await res.json().catch(() => ({}));
         if (res.ok) {
           results.push({
             project_slug: slug,
             ok: true,
+            dry_run: isDryRun,
             created: stats.created,
             updated: stats.updated,
+            skipped_conflicts: stats.skipped_conflicts,
+            discrepancies: Array.isArray(json.discrepancies) ? json.discrepancies : [],
             items: Array.isArray(json.items) ? json.items : [],
             errors: [],
           });
@@ -240,18 +255,22 @@ export async function POST(req: NextRequest) {
     const succeeded = results.filter((r) => r.ok).length;
     const failed = results.length - succeeded;
     const status = failed === 0 ? 200 : succeeded === 0 ? 400 : 207;
+    const allBatchDiscrepancies = results.flatMap((r) => r.discrepancies || []);
 
     return NextResponse.json(
       {
         ok: failed === 0,
+        dry_run: isDryRun,
         summary: {
           total_batches: results.length,
           succeeded_batches: succeeded,
           failed_batches: failed,
           created: results.reduce((s, r) => s + r.created, 0),
           updated: results.reduce((s, r) => s + r.updated, 0),
+          skipped_conflicts: results.reduce((s, r) => s + r.skipped_conflicts, 0),
           failed_items: failedItems,
         },
+        discrepancies: allBatchDiscrepancies,
         results,
       },
       { status }
@@ -267,7 +286,8 @@ export async function POST(req: NextRequest) {
 async function ingestIntoProject(
   authContext: any,
   body: Record<string, any>,
-  stats?: IngestStats
+  stats?: IngestStats,
+  dryRun: boolean = false
 ): Promise<NextResponse> {
   try {
     const auth = { context: authContext };
@@ -649,6 +669,30 @@ async function ingestIntoProject(
           currentOrder += 1000.0;
         }
 
+        // Dry-run mode: compute projected item states and discrepancies without any DB writes
+        if (dryRun) {
+          const isNoop = Boolean(prior && !isRestore && !hasChanges && discrepancies.length === 0);
+          const projected = isNoop
+            ? prior
+            : {
+                ...(prior || {}),
+                ...itemPayload,
+                id: prior?.id || null,
+                deleted_at: null,
+              };
+          insertedItems.push(projected);
+          itemMutationSnapshots.push({ item: projected, prior });
+          mutatedFlags.push(!isNoop);
+          if (resolvedExternalRefId) {
+            batchRefMap.set(
+              resolvedExternalRefId,
+              prior?.id || `dry-run:${resolvedExternalRefId}`
+            );
+            priorItemsMap.set(resolvedExternalRefId, projected);
+          }
+          continue;
+        }
+
         // Upsert by project_id and external_ref_id if provided; otherwise insert.
         // Explicitly setting deleted_at: null restores any previously soft-deleted row
         // with the same external_ref_id rather than silently updating a hidden record.
@@ -739,6 +783,36 @@ async function ingestIntoProject(
       }
     } catch (err: any) {
       writeError = err;
+    }
+
+    const createdCount = itemMutationSnapshots.filter((snap) => !snap.prior).length;
+    const updatedCount = itemMutationSnapshots.filter(
+      (snap, idx) => Boolean(snap.prior) && mutatedFlags[idx]
+    ).length;
+    const skippedConflictsCount = allDiscrepancies.filter(
+      (d) => d.resolution === 'preserved_existing'
+    ).length;
+
+    if (stats) {
+      stats.created += createdCount;
+      stats.updated += updatedCount;
+      stats.skipped_conflicts += skippedConflictsCount;
+    }
+
+    if (dryRun) {
+      return NextResponse.json({
+        success: true,
+        dry_run: true,
+        merge_strategy: mergeStrategy,
+        count: insertedItems.length,
+        summary: {
+          created: createdCount,
+          updated: updatedCount,
+          skipped_conflicts: skippedConflictsCount,
+        },
+        discrepancies: allDiscrepancies,
+        items: insertedItems,
+      });
     }
 
     if (auditEntries.length > 0) {
@@ -926,14 +1000,6 @@ async function ingestIntoProject(
       }
     }
 
-    if (stats) {
-      for (let i = 0; i < itemMutationSnapshots.length; i++) {
-        const { prior } = itemMutationSnapshots[i];
-        if (!prior) stats.created += 1;
-        else if (mutatedFlags[i]) stats.updated += 1;
-      }
-    }
-
     // Non-blocking batched efficiency cache invalidation for affected ingest items
     const affectedDates = new Set<string>();
     const auditLookupItems: Array<{ itemId: string; settings?: any }> = [];
@@ -967,9 +1033,17 @@ async function ingestIntoProject(
       return NextResponse.json(
         {
           error: writeError?.message || 'Internal Server Error',
+          dry_run: false,
+          merge_strategy: mergeStrategy,
           partial: insertedItems.length > 0,
           count: insertedItems.length,
           failed_count: items.length - insertedItems.length,
+          summary: {
+            created: createdCount,
+            updated: updatedCount,
+            skipped_conflicts: skippedConflictsCount,
+          },
+          discrepancies: allDiscrepancies,
           items: insertedItems,
         },
         { status: 500 }
@@ -978,8 +1052,16 @@ async function ingestIntoProject(
 
     return NextResponse.json({
       success: true,
+      dry_run: false,
+      merge_strategy: mergeStrategy,
       count: insertedItems.length,
-      items: insertedItems
+      summary: {
+        created: createdCount,
+        updated: updatedCount,
+        skipped_conflicts: skippedConflictsCount,
+      },
+      discrepancies: allDiscrepancies,
+      items: insertedItems,
     });
   } catch (error: any) {
     return NextResponse.json({ error: error.message || 'Internal Server Error' }, { status: 500 });
