@@ -355,7 +355,7 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
             e.preventDefault();
             handleSubmit(false);
           }}
-          className="p-6 space-y-4 flex-1 min-h-0 overflow-y-auto overscroll-contain pb-6"
+          className="p-6 space-y-4 flex-1 min-h-0 overflow-y-auto overscroll-contain scrollbar-thin scrollbar-thumb-slate-700 scrollbar-thumb-hover-orange-500 scrollbar-track-transparent pb-6"
         >
           {/* Project Selector (Portfolio / All Projects mode) */}
           {isAllProjects && allProjects.length > 0 && (

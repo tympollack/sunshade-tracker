@@ -38,42 +38,13 @@ body {
   scrollbar-width: none;  /* Firefox */
 }
 
-
 /* ==========================================================================
-   SunShade Custom Themed Scrollbar (Sleek, Minimal, Rounded)
+   Scoped Opt-In Scrollbar (Sleek, Minimal, Rounded)
+   Global ::-webkit-scrollbar and * { scrollbar-width } rules removed in favor
+   of @digitalcanopy/ui/tailwind.preset scoped .scrollbar-thin / .scrollbar-none.
    ========================================================================== */
 
-/* Webkit (Chrome, Edge, Safari) */
-::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-
-::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-::-webkit-scrollbar-thumb {
-  background: rgba(113, 113, 122, 0.35);
-  border-radius: 9999px;
-  transition: background-color 0.2s ease;
-}
-
-::-webkit-scrollbar-thumb:hover {
-  background: rgba(249, 115, 22, 0.7);
-}
-
-::-webkit-scrollbar-corner {
-  background: transparent;
-}
-
-/* Firefox */
-* {
-  scrollbar-width: thin;
-  scrollbar-color: rgba(113, 113, 122, 0.35) transparent;
-}
-
-/* Custom fine-tuned scrollbar class */
+/* Custom fine-tuned scrollbar class (legacy opt-in helper) */
 .custom-scrollbar {
   scrollbar-width: thin;
   scrollbar-color: rgba(113, 113, 122, 0.35) transparent;

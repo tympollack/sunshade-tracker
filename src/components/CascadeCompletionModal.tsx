@@ -78,7 +78,7 @@ export const CascadeCompletionModal: React.FC<CascadeCompletionModalProps> = ({
         </div>
 
         {/* Content */}
-        <div className="p-6 overflow-y-auto space-y-4">
+        <div className="p-6 overflow-y-auto overscroll-contain scrollbar-thin scrollbar-thumb-slate-700 scrollbar-thumb-hover-orange-500 scrollbar-track-transparent space-y-4">
           <p className="text-sm text-slate-300 leading-relaxed">
             You are moving <span className="font-semibold text-white">"{parentItem.title}"</span> to{' '}
             <span className="font-semibold text-emerald-400">{targetStatusLabel}</span>, but it still has{' '}
@@ -86,7 +86,7 @@ export const CascadeCompletionModal: React.FC<CascadeCompletionModalProps> = ({
           </p>
 
           {/* Child tasks list */}
-          <div className="max-h-56 overflow-y-auto border border-slate-800/80 rounded-lg divide-y divide-slate-800/60 bg-slate-950/40">
+          <div className="max-h-56 overflow-y-auto scrollbar-thin scrollbar-thumb-slate-700 scrollbar-track-transparent border border-slate-800/80 rounded-lg divide-y divide-slate-800/60 bg-slate-950/40">
             {unfinishedChildren.map((child) => (
               <div key={child.id} className="p-3 flex items-center justify-between space-x-3 text-xs">
                 <div className="min-w-0 flex-1">

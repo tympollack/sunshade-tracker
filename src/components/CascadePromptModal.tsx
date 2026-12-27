@@ -84,7 +84,7 @@ export const CascadePromptModal: React.FC<CascadePromptModalProps> = ({
         </div>
 
         {/* Content */}
-        <div className="p-6 overflow-y-auto space-y-4">
+        <div className="p-6 overflow-y-auto overscroll-contain scrollbar-thin scrollbar-thumb-slate-700 scrollbar-thumb-hover-orange-500 scrollbar-track-transparent space-y-4">
           {isChildrenAdvance ? (
             <>
               <p className="text-sm text-slate-300 leading-relaxed">

@@ -146,7 +146,7 @@ export function GlobalSearchModal({
         <div
           ref={listRef}
           data-testid="global-search-results"
-          className="max-h-[60vh] overflow-y-auto p-2 divide-y divide-slate-800/40 custom-scrollbar"
+          className="max-h-[60vh] overflow-y-auto overscroll-contain p-2 divide-y divide-slate-800/40 custom-scrollbar"
         >
           {filteredItems.length === 0 ? (
             <div className="py-12 text-center text-slate-500 text-sm">
