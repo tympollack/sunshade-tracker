@@ -1,9 +1,9 @@
 'use client';
 
 import { useEffect, RefObject } from 'react';
+import { acquireScrollLock, releaseScrollLock } from '@digitalcanopy/ui/modal-manager';
 
 let activeModalsCount = 0;
-let originalBodyOverflow = '';
 let originalHtmlOverflow = '';
 let originalBodyPaddingRight = '';
 
@@ -11,28 +11,27 @@ export function lockBodyScroll(): () => void {
   if (typeof document === 'undefined') return () => {};
 
   if (activeModalsCount === 0) {
-    originalBodyOverflow = document.body.style.overflow;
     originalHtmlOverflow = document.documentElement.style.overflow;
     originalBodyPaddingRight = document.body.style.paddingRight;
 
     const scrollbarWidth = window.innerWidth - document.documentElement.clientWidth;
 
-    document.body.style.overflow = 'hidden';
     document.documentElement.style.overflow = 'hidden';
     if (scrollbarWidth > 0) {
       document.body.style.paddingRight = `${scrollbarWidth}px`;
     }
   }
 
+  acquireScrollLock();
   activeModalsCount++;
   let released = false;
 
   return () => {
     if (released) return;
     released = true;
+    releaseScrollLock();
     activeModalsCount = Math.max(0, activeModalsCount - 1);
     if (activeModalsCount === 0) {
-      document.body.style.overflow = originalBodyOverflow;
       document.documentElement.style.overflow = originalHtmlOverflow;
       document.body.style.paddingRight = originalBodyPaddingRight;
     }
@@ -103,7 +102,10 @@ export function useModalScrollLock(
 }
 
 export function _resetModalScrollLockForTesting(): void {
-  activeModalsCount = 0;
+  while (activeModalsCount > 0) {
+    releaseScrollLock();
+    activeModalsCount--;
+  }
   if (typeof document !== 'undefined') {
     document.body.style.overflow = '';
     document.documentElement.style.overflow = '';

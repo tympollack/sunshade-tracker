@@ -9,6 +9,7 @@ import { normalizeAssignee, formatAssigneeDisplay } from '@/lib/assignee-utils';
 import { useTabSync } from '@/hooks/useTabSync';
 import { broadcastItemMutation, subscribeToItemSync } from '@/lib/sync-channel';
 import { useModalScrollLock, _resetModalScrollLockForTesting } from '@/hooks/useModalScrollLock';
+import { acquireScrollLock, releaseScrollLock } from '@digitalcanopy/ui/modal-manager';
 import { ProjectSwitcher } from '@/components/ProjectSwitcher';
 import { WorkItem, ProjectSettings } from '@/types/tracker';
 
@@ -225,6 +226,21 @@ describe('TRK-18: Body scroll locking and backdrop wheel isolation', () => {
 
     // Unmount modal 2: all modals closed, overflow restored
     unmount2();
+    expect(document.body.style.overflow).toBe('');
+  });
+
+  it('useModalScrollLock coordinates body scroll lock with @digitalcanopy/ui/modal-manager', () => {
+    acquireScrollLock();
+    expect(document.body.style.overflow).toBe('hidden');
+
+    const { unmount } = renderHook(() => useModalScrollLock(true));
+    expect(document.body.style.overflow).toBe('hidden');
+
+    // Unmounting hook leaves body locked while modal-manager lock is still held
+    unmount();
+    expect(document.body.style.overflow).toBe('hidden');
+
+    releaseScrollLock();
     expect(document.body.style.overflow).toBe('');
   });
 

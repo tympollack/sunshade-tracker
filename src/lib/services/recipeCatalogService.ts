@@ -26,7 +26,7 @@ const RecipeManifestSchema = z.object({
     .object({
       name: z.string().optional(),
       enabled: z.boolean().optional(),
-      trigger: z.record(z.any()),
+      trigger: z.record(z.string(), z.any()),
       conditions: z.array(z.any()).optional(),
       actions: z.array(z.any()).optional(),
       action: z.any().optional(),
@@ -167,8 +167,8 @@ export async function publishTenantRecipe(
   if (!parsed.success) {
     return {
       recipe: null,
-      error: `Invalid recipe manifest: ${parsed.error.errors
-        .map((e) => `${e.path.join('.') || 'manifest'}: ${e.message}`)
+      error: `Invalid recipe manifest: ${parsed.error.issues
+        .map((e: { path: PropertyKey[]; message: string }) => `${e.path.join('.') || 'manifest'}: ${e.message}`)
         .join('; ')}`,
     };
   }

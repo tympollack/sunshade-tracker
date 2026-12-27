@@ -1,6 +1,8 @@
 'use client';
 
 import React, { useState, useMemo, useEffect } from 'react';
+import { createPortal } from 'react-dom';
+import { useModalScrollLock } from '@/hooks/useModalScrollLock';
 import {
   ShieldAlert,
   X,
@@ -201,14 +203,17 @@ export const SprintGuardrailModal: React.FC<SprintGuardrailModalProps> = ({
     await onConfirmSwap(Array.from(selectedIds));
   };
 
-  if (!isOpen) return null;
+  useModalScrollLock(isOpen);
 
-  return (
+  if (!isOpen || typeof document === 'undefined') return null;
+
+  return createPortal(
     <div
       data-testid="sprint-guardrail-modal"
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md animate-in fade-in duration-200"
     >
       <div
+        data-modal-content="true"
         className="w-full max-w-xl rounded-2xl bg-[#090d16] border border-red-500/30 shadow-2xl overflow-hidden flex flex-col max-h-[85dvh]"
         role="dialog"
         aria-modal="true"
@@ -244,7 +249,7 @@ export const SprintGuardrailModal: React.FC<SprintGuardrailModalProps> = ({
         </div>
 
         {/* Content Body */}
-        <div className="p-5 space-y-4 overflow-y-auto flex-1 custom-scrollbar">
+        <div className="p-5 space-y-4 overflow-y-auto overscroll-contain flex-1 custom-scrollbar">
           {/* Canonical Impassable UI Message */}
           <div
             data-testid="guardrail-capacity-message"
@@ -445,6 +450,7 @@ export const SprintGuardrailModal: React.FC<SprintGuardrailModalProps> = ({
           </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 };

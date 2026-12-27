@@ -50,7 +50,7 @@ export const ProposedIngestItemSchema = z.object({
   sprint: z.string().trim().nullable().optional(),
   order_index: z.number().finite().optional(),
   severity: z.string().trim().min(1).optional(),
-  metadata: z.record(z.unknown()).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
 });
 
 const BUG_REPRO_PATTERN = /\b(repro|reproduce|steps)\b/i;
@@ -106,7 +106,7 @@ export const ProposedPatchItemSchema = z
     title: z.string().optional(),
     reason: z.string().optional(),
     updates: z
-      .record(z.unknown())
+      .record(z.string(), z.unknown())
       .refine((obj) => Object.keys(obj).length > 0, {
         message: 'Patch item "updates" must contain at least one field.',
       }),

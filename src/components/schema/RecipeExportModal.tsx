@@ -1,6 +1,8 @@
 'use client';
 
 import React, { useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { useModalScrollLock } from '@/hooks/useModalScrollLock';
 import { X, Download, UploadCloud, CheckCircle2, AlertCircle, Loader2 } from 'lucide-react';
 import type { AutomationRule } from '@/types/tracker';
 import type { RecipeCategory } from '@/types/automation-recipes';
@@ -23,6 +25,7 @@ export function RecipeExportModal({
   tenantSlug,
   onClose,
 }: RecipeExportModalProps) {
+  useModalScrollLock(Boolean(isOpen && rule));
   const candidates = useMemo(() => (rule ? extractExportableParameters(rule) : []), [rule]);
 
   const [name, setName] = useState('');
@@ -105,7 +108,9 @@ export function RecipeExportModal({
     }
   };
 
-  return (
+  if (typeof document === 'undefined') return null;
+
+  return createPortal(
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm"
       role="dialog"
@@ -113,7 +118,10 @@ export function RecipeExportModal({
       aria-label="Export Automation as Recipe"
       data-testid="recipe-export-modal"
     >
-      <div className="w-full max-w-lg rounded-2xl bg-slate-950 border border-slate-800 shadow-2xl overflow-hidden flex flex-col max-h-[88dvh]">
+      <div
+        data-modal-content="true"
+        className="w-full max-w-lg rounded-2xl bg-slate-950 border border-slate-800 shadow-2xl overflow-hidden flex flex-col max-h-[88dvh]"
+      >
         <div className="px-5 py-4 border-b border-slate-800 bg-slate-900/60 flex items-center justify-between">
           <h3 className="text-sm font-bold text-white">Export Automation as Recipe</h3>
           <button
@@ -126,7 +134,7 @@ export function RecipeExportModal({
           </button>
         </div>
 
-        <div className="p-5 space-y-4 overflow-y-auto flex-1 text-xs">
+        <div className="p-5 space-y-4 overflow-y-auto overscroll-contain scrollbar-thin scrollbar-thumb-slate-700 scrollbar-thumb-hover-orange-500 scrollbar-track-transparent flex-1 text-xs">
           {statusMsg && (
             <div
               data-testid="recipe-export-status"
@@ -251,6 +259,7 @@ export function RecipeExportModal({
           </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }

@@ -1,6 +1,8 @@
 'use client';
 
 import React, { useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { useModalScrollLock } from '@/hooks/useModalScrollLock';
 import {
   BookOpen,
   ChevronDown,
@@ -59,6 +61,8 @@ export function ReleaseNotesConfigPanel({
   const [previewMarkdown, setPreviewMarkdown] = useState('');
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [previewCount, setPreviewCount] = useState(0);
+
+  useModalScrollLock(isPreviewOpen);
 
   const availableStatuses = useMemo(
     () => (Array.isArray(settings.statuses) ? settings.statuses : []),
@@ -508,7 +512,7 @@ export function ReleaseNotesConfigPanel({
       </div>
 
       {/* Preview Slide-Out Drawer */}
-      {isPreviewOpen && (
+      {isPreviewOpen && typeof document !== 'undefined' && createPortal(
         <div
           className="fixed inset-0 z-50 flex justify-end bg-slate-950/70 backdrop-blur-sm"
           role="dialog"
@@ -522,7 +526,10 @@ export function ReleaseNotesConfigPanel({
             onClick={() => setIsPreviewOpen(false)}
             className="flex-1 cursor-default"
           />
-          <div className="w-full max-w-xl h-full bg-slate-950 border-l border-slate-800 shadow-2xl flex flex-col">
+          <div
+            data-modal-content="true"
+            className="w-full max-w-xl h-full bg-slate-950 border-l border-slate-800 shadow-2xl flex flex-col"
+          >
             <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <h4 className="text-sm font-bold text-white">7-Day Digest Preview</h4>
@@ -539,7 +546,7 @@ export function ReleaseNotesConfigPanel({
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="p-5 flex-1 overflow-y-auto space-y-3">
+            <div className="p-5 flex-1 overflow-y-auto overscroll-contain scrollbar-thin scrollbar-thumb-slate-700 scrollbar-thumb-hover-orange-500 scrollbar-track-transparent space-y-3">
               {isLoadingPreview ? (
                 <div className="flex items-center gap-2 text-xs text-slate-400">
                   <Loader2 className="w-4 h-4 animate-spin" />
@@ -576,7 +583,8 @@ export function ReleaseNotesConfigPanel({
               )}
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
     </div>
   );

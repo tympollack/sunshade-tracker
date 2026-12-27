@@ -181,7 +181,7 @@ export function validateProjectSettings(settings: any): ValidationResult {
         }
         const parsed = RowColumnConfigSchema.safeParse(col);
         if (!parsed.success) {
-          parsed.error.errors.forEach((err) => {
+          parsed.error.issues.forEach((err) => {
             const subPath = err.path.length > 0 ? `.${formatZodPath(err.path)}` : '';
             errors.push({
               path: `row_columns[${idx}]${subPath}`,

@@ -1,6 +1,8 @@
 'use client';
 
 import React, { useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { useModalScrollLock } from '@/hooks/useModalScrollLock';
 import {
   Search,
   CalendarClock,
@@ -65,6 +67,8 @@ export function AutomationsGalleryView({
   const [detailRecipe, setDetailRecipe] = useState<AutomationRecipe | null>(null);
   const [wizardRecipe, setWizardRecipe] = useState<AutomationRecipe | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  useModalScrollLock(Boolean(detailRecipe));
 
   useEffect(() => {
     if (!tenantSlug) return;
@@ -268,7 +272,7 @@ export function AutomationsGalleryView({
       )}
 
       {/* Detail Slide-Over Drawer */}
-      {detailRecipe && (
+      {detailRecipe && typeof document !== 'undefined' && createPortal(
         <div
           className="fixed inset-0 z-50 flex justify-end bg-slate-950/70 backdrop-blur-sm"
           role="dialog"
@@ -282,7 +286,10 @@ export function AutomationsGalleryView({
             onClick={() => setDetailRecipe(null)}
             className="flex-1 cursor-default"
           />
-          <div className="w-full max-w-md h-full bg-slate-950 border-l border-slate-800 shadow-2xl flex flex-col">
+          <div
+            data-modal-content="true"
+            className="w-full max-w-md h-full bg-slate-950 border-l border-slate-800 shadow-2xl flex flex-col"
+          >
             <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <RecipeIcon name={detailRecipe.icon} className="w-4 h-4 text-emerald-400" />
@@ -297,7 +304,7 @@ export function AutomationsGalleryView({
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="p-5 flex-1 overflow-y-auto space-y-4 text-xs">
+            <div className="p-5 flex-1 overflow-y-auto overscroll-contain scrollbar-thin scrollbar-thumb-slate-700 scrollbar-thumb-hover-orange-500 scrollbar-track-transparent space-y-4 text-xs">
               <p className="text-slate-300 leading-relaxed">{detailRecipe.description}</p>
 
               <div className="space-y-2">
@@ -363,7 +370,8 @@ export function AutomationsGalleryView({
               </div>
             )}
           </div>
-        </div>
+        </div>,
+        document.body
       )}
 
       <RecipeInstallWizardModal

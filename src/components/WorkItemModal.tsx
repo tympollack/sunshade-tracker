@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useEffect, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import { WorkItem, ProjectSettings, AuditLogEntry, SprintDefinition } from '@/types/tracker';
 import { ConfirmDeleteModal } from '@/components/ConfirmDeleteModal';
 import { AssociatedItemsTab } from '@/components/modal/tabs/AssociatedItemsTab';
@@ -194,7 +195,9 @@ export function WorkItemModal(props: WorkItemModalProps) {
     }
   };
 
-  return (
+  if (typeof document === 'undefined') return null;
+
+  return createPortal(
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-in fade-in duration-200"
       onWheel={(e) => {
@@ -448,6 +451,7 @@ export function WorkItemModal(props: WorkItemModalProps) {
           onConfirm={handleDelete}
         />
       )}
-    </div>
+    </div>,
+    document.body
   );
 }

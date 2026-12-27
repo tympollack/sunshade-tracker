@@ -1,6 +1,8 @@
 'use client';
 
 import React, { useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { useModalScrollLock } from '@/hooks/useModalScrollLock';
 import { X, Sparkles, CheckCircle2, AlertCircle, Loader2 } from 'lucide-react';
 import { normalizeCustomField, type ProjectSettings } from '@/types/tracker';
 import type { AutomationRecipe } from '@/types/automation-recipes';
@@ -33,6 +35,7 @@ export function RecipeInstallWizardModal({
   onClose,
   onInstalled,
 }: RecipeInstallWizardModalProps) {
+  useModalScrollLock(Boolean(isOpen && recipe));
   const statuses = useMemo(
     () => (Array.isArray(projectSettings?.statuses) ? projectSettings.statuses : []),
     [projectSettings?.statuses]
@@ -145,7 +148,9 @@ export function RecipeInstallWizardModal({
     }
   };
 
-  return (
+  if (typeof document === 'undefined') return null;
+
+  return createPortal(
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm"
       role="dialog"
@@ -154,6 +159,7 @@ export function RecipeInstallWizardModal({
       data-testid="recipe-install-wizard-modal"
     >
       <form
+        data-modal-content="true"
         onSubmit={handleSubmit}
         className="w-full max-w-lg rounded-2xl bg-slate-950 border border-slate-800 shadow-2xl overflow-hidden flex flex-col max-h-[88dvh]"
       >
@@ -177,7 +183,7 @@ export function RecipeInstallWizardModal({
           </button>
         </div>
 
-        <div className="p-5 space-y-4 overflow-y-auto flex-1">
+        <div className="p-5 space-y-4 overflow-y-auto overscroll-contain scrollbar-thin scrollbar-thumb-slate-700 scrollbar-thumb-hover-orange-500 scrollbar-track-transparent flex-1">
           {error && (
             <div
               role="alert"
@@ -300,6 +306,7 @@ export function RecipeInstallWizardModal({
           </button>
         </div>
       </form>
-    </div>
+    </div>,
+    document.body
   );
 }

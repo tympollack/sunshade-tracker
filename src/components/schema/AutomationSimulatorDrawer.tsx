@@ -1,6 +1,8 @@
 'use client';
 
 import React, { useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { useModalScrollLock } from '@/hooks/useModalScrollLock';
 import {
   X,
   Play,
@@ -116,9 +118,11 @@ export function AutomationSimulatorDrawer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen]);
 
-  if (!isOpen) return null;
+  useModalScrollLock(isOpen);
 
-  return (
+  if (!isOpen || typeof document === 'undefined') return null;
+
+  return createPortal(
     <div
       className="fixed inset-0 z-50 flex justify-end bg-slate-950/70 backdrop-blur-sm animate-in fade-in duration-150"
       role="dialog"
@@ -132,7 +136,10 @@ export function AutomationSimulatorDrawer({
         onClick={onClose}
         className="flex-1 cursor-default"
       />
-      <div className="w-full max-w-2xl h-full bg-slate-950 border-l border-slate-800 shadow-2xl flex flex-col overflow-hidden">
+      <div
+        data-modal-content="true"
+        className="w-full max-w-2xl h-full bg-slate-950 border-l border-slate-800 shadow-2xl flex flex-col overflow-hidden"
+      >
         {/* Header */}
         <div className="px-5 py-4 border-b border-slate-800 bg-slate-900/70 flex items-start justify-between gap-3">
           <div className="min-w-0">
@@ -159,7 +166,7 @@ export function AutomationSimulatorDrawer({
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-5 space-y-5">
+        <div className="flex-1 overflow-y-auto overscroll-contain scrollbar-thin scrollbar-thumb-slate-700 scrollbar-thumb-hover-orange-500 scrollbar-track-transparent p-5 space-y-5">
           {/* Controls */}
           <div className="p-4 rounded-xl bg-slate-900/50 border border-slate-800 space-y-3">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -511,6 +518,7 @@ export function AutomationSimulatorDrawer({
           )}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }
