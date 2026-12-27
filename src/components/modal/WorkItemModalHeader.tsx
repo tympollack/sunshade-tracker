@@ -19,6 +19,7 @@ import { GitHubBadge } from '@/components/GitHubBadge';
 import { extractGitHubMetadata } from '@/lib/github-metadata';
 import { copyToClipboard } from '@/lib/clipboard';
 import { IngestConflictChip, getIngestConflicts } from '@/components/work-items/IngestConflictBanner';
+import { FollowEntityButton } from '@/components/notifications/FollowEntityButton';
 
 export interface WorkItemModalHeaderProps {
   item: WorkItem;
@@ -130,6 +131,14 @@ export function WorkItemModalHeader({
         </div>
 
         <div className="flex items-center space-x-1.5 sm:space-x-2 shrink-0 ml-auto">
+          {tenantSlug && item?.id && (
+            <FollowEntityButton
+              tenantSlug={tenantSlug}
+              scope="ITEM"
+              targetId={item.id}
+              disabled={isLocked}
+            />
+          )}
           {/* Assist with Gemini Context Menu */}
           {onAssistWithGemini && (
             <div className="relative">

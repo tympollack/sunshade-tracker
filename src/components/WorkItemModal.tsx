@@ -16,6 +16,7 @@ import { useModalScrollLock } from '@/hooks/useModalScrollLock';
 import { WorkItemComments } from '@/components/WorkItemComments';
 import { getCommentCount } from '@/app/actions/commentActions';
 import { MintAttestationBanner } from '@/components/work-items/MintAttestationBanner';
+import { VotarySentimentCard } from '@/components/votary/VotarySentimentCard';
 import {
   IngestConflictBanner,
   getIngestConflicts,
@@ -371,6 +372,20 @@ export function WorkItemModal(props: WorkItemModalProps) {
                   props.onMintRetried?.(updatedItem);
                 }}
               />
+              {(form.metadata?.votary_poll_id || form.metadata?.patchwork_port_id) && (
+                <VotarySentimentCard
+                  pollId={
+                    typeof form.metadata.votary_poll_id === 'string'
+                      ? form.metadata.votary_poll_id
+                      : null
+                  }
+                  patchworkPortId={
+                    typeof form.metadata.patchwork_port_id === 'string'
+                      ? form.metadata.patchwork_port_id
+                      : null
+                  }
+                />
+              )}
               <ItemDetailsTab
                 item={item}
               title={form.title}

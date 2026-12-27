@@ -42,6 +42,8 @@ import { TransitionGuardWarningBanner } from '@/components/board/TransitionGuard
 import { InlineMutationErrorBanner } from '@/components/board/MutationErrorFeedback';
 import { TransitionChecklist } from '@/components/work-items/TransitionChecklist';
 import { MintAttestationBanner } from '@/components/work-items/MintAttestationBanner';
+import { FollowEntityButton } from '@/components/notifications/FollowEntityButton';
+import { VotarySentimentCard } from '@/components/votary/VotarySentimentCard';
 import {
   IngestConflictBanner,
   IngestConflictChip,
@@ -1363,6 +1365,15 @@ export function WorkItemInspectorDrawer({
         }}
       />
 
+      {(localMeta?.votary_poll_id || localMeta?.patchwork_port_id) && (
+        <VotarySentimentCard
+          pollId={typeof localMeta.votary_poll_id === 'string' ? localMeta.votary_poll_id : null}
+          patchworkPortId={
+            typeof localMeta.patchwork_port_id === 'string' ? localMeta.patchwork_port_id : null
+          }
+        />
+      )}
+
       <TransitionGuardWarningBanner
         item={{
           ...activeItem,
@@ -2084,6 +2095,15 @@ export function WorkItemInspectorDrawer({
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
+          {tenantSlug && activeItem?.id && (
+            <FollowEntityButton
+              tenantSlug={tenantSlug}
+              scope="ITEM"
+              targetId={activeItem.id}
+              disabled={isReadOnly}
+            />
+          )}
+
           {/* Copy Link */}
           <button
             type="button"
