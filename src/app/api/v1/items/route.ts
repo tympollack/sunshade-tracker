@@ -1788,10 +1788,11 @@ export async function PATCH(req: NextRequest) {
         return NextResponse.json({ error: '"metadata" must be an object' }, { status: 400 });
       }
 
+      const isFullMetadataReplacement = metadata !== undefined && body.merge_metadata !== true;
       const policyEditRefusal = validateProtectedPolicyMetadataEdits({
         existingMetadata: existingItem.metadata,
         incomingMetadata: effectiveMetadataInput,
-        fullReplacement: metadata !== undefined,
+        fullReplacement: isFullMetadataReplacement,
         isCallerAdmin,
       });
       if (policyEditRefusal) {
@@ -1815,7 +1816,7 @@ export async function PATCH(req: NextRequest) {
         effectiveMetadataInput,
         effectiveProjectSettings,
         {
-          fullReplacement: metadata !== undefined,
+          fullReplacement: isFullMetadataReplacement,
           availableSprints,
           governanceBypass: isGovernanceBypassed,
         }

@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { GoogleGenAI, ThinkingLevel, type Content, type Part } from '@google/genai';
 import { authenticate } from '@/lib/auth-guard';
 import { supabaseAdmin } from '@/lib/db';
+import { createServerClient } from '@/lib/supabase-server';
 import { AssistantChatRequestSchema } from '@/lib/assistant/schemas';
 import { buildAssistantSystemPrompt } from '@/lib/assistant/prompts';
 import { assistantToolDeclarations } from '@/lib/assistant/tools';
@@ -13,13 +14,19 @@ import {
   checkTenantDailyAssistantQuota,
   estimateAssistantCostUsd,
   logAssistantUsage,
+  reserveAssistantQuotaSlot,
   resolveGeminiApiKey,
 } from '@/lib/assistant/usageLogger';
 import {
   DEFAULT_ASSISTANT_MODEL,
   FAST_ASSISTANT_MODEL,
+  getEnabledAssistantModels,
+  isGlobalAssistantEnabled,
+  isProjectAssistantEnabled,
+  isTenantAssistantEnabled,
   type AssistantScope,
   type AssistantThinkingLevel,
+  type AssistantUserPreferences,
 } from '@/lib/assistant/types';
 import type { Project, ProjectSettings } from '@/types/tracker';
 
@@ -50,7 +57,7 @@ function buildGeminiContents(
   }>,
   topLevelAttachments?: Array<{ mimeType: string; base64Data: string }>
 ): Content[] {
-  const contents: Content[] = messages.map((msg, idx) => {
+  return messages.map((msg, idx) => {
     const parts: Part[] = [];
     if (msg.content) {
       parts.push({ text: msg.content });
@@ -76,13 +83,48 @@ function buildGeminiContents(
       parts,
     };
   });
-  return contents;
+}
+
+async function loadUserAssistantPreferences(): Promise<AssistantUserPreferences> {
+  try {
+    const supabase = await createServerClient();
+    const { data } = await supabase.auth.getUser();
+    const prefs = data?.user?.user_metadata?.assistant_preferences;
+    if (prefs && typeof prefs === 'object') {
+      return prefs as AssistantUserPreferences;
+    }
+  } catch {
+    // API key / headless callers have no browser session
+  }
+  return {};
 }
 
 export async function POST(req: NextRequest) {
   const auth = await authenticate(req);
   if (auth.errorResponse) return auth.errorResponse;
   const authCtx = auth.context;
+
+  // Global server kill switch
+  if (!isGlobalAssistantEnabled()) {
+    return NextResponse.json(
+      {
+        error: 'Gemini Assistant is currently disabled by platform administrators.',
+        code: 'ASSISTANT_DISABLED',
+      },
+      { status: 503 }
+    );
+  }
+
+  // Workspace-level admin kill switch
+  if (!isTenantAssistantEnabled(authCtx.tenant.settings)) {
+    return NextResponse.json(
+      {
+        error: 'Gemini Assistant is disabled for this workspace. An admin can re-enable it in Workspace Settings.',
+        code: 'ASSISTANT_DISABLED',
+      },
+      { status: 403 }
+    );
+  }
 
   let rawBody: unknown;
   try {
@@ -105,7 +147,7 @@ export async function POST(req: NextRequest) {
   const body = parsed.data;
   const scope: AssistantScope = body.project_slug === 'portfolio' ? 'portfolio' : 'project';
 
-  // Load workspace projects to verify tenant ownership on requested project_slug
+  // Load workspace projects to verify tenant ownership and assistant.enabled flag
   let projectsQuery: any = supabaseAdmin
     .from('projects')
     .select('id, tenant_id, app_id, name, slug, description, settings, order_index, created_at, updated_at, deleted_at')
@@ -121,24 +163,93 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const projects: Project[] = Array.isArray(projectRows) ? (projectRows as Project[]) : [];
-  const projectsBySlug = new Map<string, Project>();
-  for (const p of projects) {
-    projectsBySlug.set(p.slug, p);
+  const allProjects: Project[] = Array.isArray(projectRows) ? (projectRows as Project[]) : [];
+  const allProjectsBySlug = new Map<string, Project>();
+  const enabledProjects: Project[] = [];
+  const enabledProjectsBySlug = new Map<string, Project>();
+
+  for (const p of allProjects) {
+    allProjectsBySlug.set(p.slug, p);
+    if (isProjectAssistantEnabled(p.settings)) {
+      enabledProjects.push(p);
+      enabledProjectsBySlug.set(p.slug, p);
+    }
   }
 
   let activeProject: Project | undefined;
   if (scope === 'project') {
-    activeProject = projectsBySlug.get(body.project_slug);
+    activeProject = allProjectsBySlug.get(body.project_slug);
     if (!activeProject) {
       return NextResponse.json(
         { error: `Project "${body.project_slug}" does not exist or does not belong to this workspace.` },
         { status: 403 }
       );
     }
+    if (!isProjectAssistantEnabled(activeProject.settings)) {
+      return NextResponse.json(
+        {
+          error: `Gemini Assistant is disabled for project "${activeProject.slug}".`,
+          code: 'ASSISTANT_DISABLED',
+        },
+        { status: 403 }
+      );
+    }
+  } else if (enabledProjects.length === 0) {
+    return NextResponse.json(
+      {
+        error: 'Gemini Assistant is disabled on all projects in this workspace.',
+        code: 'ASSISTANT_DISABLED',
+      },
+      { status: 403 }
+    );
   }
 
-  // Enforce per-tenant daily quota
+  // Enforce admin-enabled model whitelist + resolve user defaults
+  const enabledModels = getEnabledAssistantModels(authCtx.tenant.settings);
+  const enabledModelSet = new Set<string>(enabledModels);
+  const userPrefs = authCtx.userId ? await loadUserAssistantPreferences() : {};
+
+  if (body.model && !enabledModelSet.has(body.model)) {
+    return NextResponse.json(
+      {
+        error: `Model "${body.model}" is disabled by workspace administrators. Allowed models: ${enabledModels.join(', ')}.`,
+        code: 'MODEL_DISABLED',
+      },
+      { status: 403 }
+    );
+  }
+
+  const activeSettings = (activeProject?.settings ?? {}) as ProjectSettings;
+  const envDefaultModel = process.env.GEMINI_DEFAULT_MODEL || DEFAULT_ASSISTANT_MODEL;
+  const envFastModel = process.env.GEMINI_FAST_MODEL || FAST_ASSISTANT_MODEL;
+
+  let selectedModel: string;
+  if (body.model) {
+    selectedModel = body.model;
+  } else if (body.model_tier === 'fast' && enabledModelSet.has(envFastModel)) {
+    selectedModel = envFastModel;
+  } else if (userPrefs.model && enabledModelSet.has(userPrefs.model)) {
+    selectedModel = userPrefs.model;
+  } else if (
+    activeSettings?.assistant?.default_model &&
+    enabledModelSet.has(activeSettings.assistant.default_model)
+  ) {
+    selectedModel = activeSettings.assistant.default_model;
+  } else if (
+    authCtx.tenant.settings?.assistant?.default_model &&
+    enabledModelSet.has(authCtx.tenant.settings.assistant.default_model)
+  ) {
+    selectedModel = authCtx.tenant.settings.assistant.default_model;
+  } else if (enabledModelSet.has(envDefaultModel)) {
+    selectedModel = envDefaultModel;
+  } else {
+    selectedModel = enabledModels[0];
+  }
+
+  const effectiveThinkingLevel: AssistantThinkingLevel | undefined =
+    body.thinking_level ?? userPrefs.thinking_level ?? undefined;
+
+  // Enforce per-tenant daily quota (including in-flight reservations)
   const quota = await checkTenantDailyAssistantQuota({
     tenantId: authCtx.tenant.id,
     tenantSettings: authCtx.tenant.settings ?? null,
@@ -171,17 +282,21 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const activeSettings = (activeProject?.settings ?? {}) as ProjectSettings;
-  const defaultModel =
-    (typeof activeSettings?.assistant?.default_model === 'string' &&
-      activeSettings.assistant.default_model.trim()) ||
-    process.env.GEMINI_DEFAULT_MODEL ||
-    DEFAULT_ASSISTANT_MODEL;
-  const fastModel = process.env.GEMINI_FAST_MODEL || FAST_ASSISTANT_MODEL;
-  const selectedModel = body.model_tier === 'fast' ? fastModel : defaultModel;
+  // Reserve in-flight quota slot BEFORE invoking Gemini
+  const reservationId = await reserveAssistantQuotaSlot({
+    tenantId: authCtx.tenant.id,
+    projectId: activeProject?.id ?? null,
+    userId: authCtx.userId,
+    model: selectedModel,
+    scope,
+    mode: body.mode,
+    thinkingLevel: effectiveThinkingLevel,
+  });
 
   const portfolioRegistry =
-    scope === 'portfolio' ? await loadPortfolioRegistry(authCtx.tenant.id, projects) : undefined;
+    scope === 'portfolio'
+      ? await loadPortfolioRegistry(authCtx.tenant.id, enabledProjects)
+      : undefined;
 
   const systemInstruction = buildAssistantSystemPrompt({
     scope,
@@ -194,7 +309,7 @@ export async function POST(req: NextRequest) {
 
   const ai = new GoogleGenAI({ apiKey });
   const initialContents = buildGeminiContents(body.messages, body.attachments);
-  const thinkingLevel = mapThinkingLevel(body.thinking_level);
+  const thinkingLevel = mapThinkingLevel(effectiveThinkingLevel);
 
   const encoder = new TextEncoder();
   const stream = new ReadableStream<Uint8Array>({
@@ -207,6 +322,7 @@ export async function POST(req: NextRequest) {
       let totalCachedTokens = 0;
       let totalOutputTokens = 0;
       let toolHops = 0;
+      let streamStatus: 'completed' | 'failed' = 'completed';
 
       try {
         send('meta', {
@@ -214,6 +330,7 @@ export async function POST(req: NextRequest) {
           mode: body.mode,
           project_slug: body.project_slug,
           model: selectedModel,
+          thinking_level: effectiveThinkingLevel ?? null,
         });
 
         const contents: Content[] = [...initialContents];
@@ -270,7 +387,6 @@ export async function POST(req: NextRequest) {
             totalOutputTokens += Number(lastUsage.candidatesTokenCount ?? 0);
           }
 
-          // Deduplicate function calls if streamed both in parts and chunk.functionCalls
           if (functionCalls.length === 0) {
             for (const part of modelParts) {
               if (part.functionCall?.name) {
@@ -303,7 +419,7 @@ export async function POST(req: NextRequest) {
             const result = await executeAssistantTool(fc.name, fc.args, {
               tenantId: authCtx.tenant.id,
               activeProjectSlug: body.project_slug,
-              projectsBySlug,
+              projectsBySlug: enabledProjectsBySlug,
             });
 
             send('tool_result', { name: fc.name, ok: result.ok });
@@ -344,7 +460,16 @@ export async function POST(req: NextRequest) {
           model: selectedModel,
         });
 
+        send('done', { tool_hops: toolHops });
+      } catch (err: any) {
+        streamStatus = 'failed';
+        send('error', {
+          error: err?.message || 'Gemini Assistant stream failed',
+          code: 'ASSISTANT_STREAM_ERROR',
+        });
+      } finally {
         void logAssistantUsage({
+          reservationId,
           tenantId: authCtx.tenant.id,
           projectId: activeProject?.id ?? null,
           userId: authCtx.userId,
@@ -352,20 +477,13 @@ export async function POST(req: NextRequest) {
           scope,
           mode: body.mode,
           modelTier: body.model_tier,
-          thinkingLevel: body.thinking_level,
+          thinkingLevel: effectiveThinkingLevel,
           inputTokens: totalInputTokens,
           cachedTokens: totalCachedTokens,
           outputTokens: totalOutputTokens,
           toolHops,
+          status: streamStatus,
         });
-
-        send('done', { tool_hops: toolHops });
-      } catch (err: any) {
-        send('error', {
-          error: err?.message || 'Gemini Assistant stream failed',
-          code: 'ASSISTANT_STREAM_ERROR',
-        });
-      } finally {
         controller.close();
       }
     },

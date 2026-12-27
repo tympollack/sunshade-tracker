@@ -1,15 +1,25 @@
 import { z } from 'zod';
 import {
+  ALLOWED_ASSISTANT_MODELS,
   ALLOWED_ATTACHMENT_MIME_TYPES,
+  ASSISTANT_THINKING_LEVELS,
   MAX_ATTACHMENT_BYTES,
+  type ProposedIngestItem,
 } from './types';
+import type { ProjectSettings } from '@/types/tracker';
 
 const nonEmptyTrimmed = z.string().trim().min(1);
 
 export const AssistantScopeSchema = z.enum(['project', 'portfolio']);
 export const AssistantModeSchema = z.enum(['groom', 'plan', 'bug_report']);
 export const AssistantModelTierSchema = z.enum(['default', 'fast']);
-export const AssistantThinkingLevelSchema = z.enum(['low', 'medium', 'high']);
+export const AssistantModelIdSchema = z.enum(ALLOWED_ASSISTANT_MODELS);
+export const AssistantThinkingLevelSchema = z.enum(ASSISTANT_THINKING_LEVELS);
+
+export const AssistantUserPreferencesSchema = z.object({
+  model: AssistantModelIdSchema.optional(),
+  thinking_level: AssistantThinkingLevelSchema.optional(),
+});
 
 export const DuplicateItemRefSchema = z.object({
   project_slug: nonEmptyTrimmed,
@@ -28,6 +38,7 @@ export const ProposedDuplicatePairSchema = z.object({
 });
 
 export const ProposedIngestItemSchema = z.object({
+  action_key: z.string().trim().min(1).optional(),
   project_slug: nonEmptyTrimmed,
   external_ref_id: z.string().trim().min(1).optional(),
   parent_ref_id: z.string().trim().min(1).optional(),
@@ -88,6 +99,7 @@ export const BugReportIngestItemSchema = ProposedIngestItemSchema.extend({
 
 export const ProposedPatchItemSchema = z
   .object({
+    action_key: z.string().trim().min(1).optional(),
     project_slug: nonEmptyTrimmed,
     id: z.string().trim().min(1).optional(),
     external_ref_id: z.string().trim().min(1).optional(),
@@ -106,6 +118,7 @@ export const ProposedPatchItemSchema = z
 
 export const ProposedArchiveItemSchema = z
   .object({
+    action_key: z.string().trim().min(1).optional(),
     project_slug: nonEmptyTrimmed,
     id: z.string().trim().min(1).optional(),
     external_ref_id: z.string().trim().min(1).optional(),
@@ -192,11 +205,54 @@ export const AssistantChatMessageSchema = z.object({
 export const AssistantChatRequestSchema = z.object({
   project_slug: nonEmptyTrimmed,
   mode: AssistantModeSchema.default('groom'),
+  model: AssistantModelIdSchema.optional(),
   model_tier: AssistantModelTierSchema.optional(),
   thinking_level: AssistantThinkingLevelSchema.optional(),
   messages: z.array(AssistantChatMessageSchema).min(1).max(60),
   attachments: z.array(AssistantAttachmentSchema).max(5).optional(),
 });
+
+export interface IngestTaxonomyCompatibilityResult {
+  valid: boolean;
+  errors: string[];
+  validStatuses: string[];
+  validTypes: string[];
+}
+
+/**
+ * Validates a proposed ingest item's status and item_type against the target
+ * project's configured schema so rerouted drafts cannot save incompatible taxonomy.
+ */
+export function validateIngestItemTaxonomy(
+  item: Pick<ProposedIngestItem, 'status' | 'item_type' | 'title'>,
+  projectSettings?: Partial<ProjectSettings> | null
+): IngestTaxonomyCompatibilityResult {
+  const validStatuses = (projectSettings?.statuses ?? [])
+    .map((s) => s?.id)
+    .filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
+  const validTypes = (projectSettings?.hierarchy ?? [])
+    .map((h) => h?.type)
+    .filter((t): t is string => typeof t === 'string' && t.trim().length > 0);
+
+  const errors: string[] = [];
+  if (item.status && validStatuses.length > 0 && !validStatuses.includes(item.status)) {
+    errors.push(
+      `Status "${item.status}" is not valid in target project (allowed: ${validStatuses.join(', ')}).`
+    );
+  }
+  if (item.item_type && validTypes.length > 0 && !validTypes.includes(item.item_type)) {
+    errors.push(
+      `Item type "${item.item_type}" is not valid in target project (allowed: ${validTypes.join(', ')}).`
+    );
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    validStatuses,
+    validTypes,
+  };
+}
 
 export const AssistantApplyRequestSchema = z.object({
   proposal_id: z.string().trim().min(1).optional(),

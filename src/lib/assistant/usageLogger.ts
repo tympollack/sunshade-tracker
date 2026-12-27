@@ -1,30 +1,12 @@
 import { supabaseAdmin } from '@/lib/db';
-import type { AssistantMode, AssistantModelTier, AssistantScope, AssistantThinkingLevel } from './types';
-import { DEFAULT_ASSISTANT_MODEL, FAST_ASSISTANT_MODEL } from './types';
-
-export interface ModelPricing {
-  inputPerMillionUsd: number;
-  cachedInputPerMillionUsd: number;
-  outputPerMillionUsd: number;
-}
-
-const MODEL_PRICING: Record<string, ModelPricing> = {
-  [DEFAULT_ASSISTANT_MODEL]: {
-    inputPerMillionUsd: 0.5,
-    cachedInputPerMillionUsd: 0.125,
-    outputPerMillionUsd: 3.0,
-  },
-  [FAST_ASSISTANT_MODEL]: {
-    inputPerMillionUsd: 0.1,
-    cachedInputPerMillionUsd: 0.025,
-    outputPerMillionUsd: 0.4,
-  },
-  'gemini-helium': {
-    inputPerMillionUsd: 0.5,
-    cachedInputPerMillionUsd: 0.125,
-    outputPerMillionUsd: 3.0,
-  },
-};
+import {
+  DEFAULT_ASSISTANT_MODEL,
+  getCatalogModelEntry,
+  type AssistantMode,
+  type AssistantModelTier,
+  type AssistantScope,
+  type AssistantThinkingLevel,
+} from './types';
 
 export function estimateAssistantCostUsd(params: {
   model: string;
@@ -32,7 +14,9 @@ export function estimateAssistantCostUsd(params: {
   cachedTokens?: number;
   outputTokens: number;
 }): number {
-  const pricing = MODEL_PRICING[params.model] ?? MODEL_PRICING[DEFAULT_ASSISTANT_MODEL];
+  const pricing =
+    getCatalogModelEntry(params.model) ??
+    getCatalogModelEntry(DEFAULT_ASSISTANT_MODEL)!;
   const cached = Math.max(0, Math.min(params.cachedTokens ?? 0, params.inputTokens));
   const uncachedInput = Math.max(0, params.inputTokens - cached);
   const output = Math.max(0, params.outputTokens);
@@ -46,6 +30,7 @@ export function estimateAssistantCostUsd(params: {
 }
 
 export interface LogAssistantUsageParams {
+  reservationId?: string | null;
   tenantId: string;
   projectId?: string | null;
   userId?: string | null;
@@ -58,11 +43,73 @@ export interface LogAssistantUsageParams {
   cachedTokens?: number;
   outputTokens: number;
   toolHops?: number;
+  status?: 'completed' | 'failed';
+}
+
+function getAiUsageTable() {
+  const trackerClient =
+    typeof (supabaseAdmin as any).schema === 'function'
+      ? (supabaseAdmin as any).schema('tracker') || supabaseAdmin
+      : supabaseAdmin;
+  return trackerClient?.from?.('ai_usage_logs') ?? null;
+}
+
+/**
+ * Reserves an in-flight quota slot in `tracker.ai_usage_logs` before calling Gemini
+ * so concurrent requests immediately count against the tenant's daily request limit.
+ */
+export async function reserveAssistantQuotaSlot(params: {
+  tenantId: string;
+  projectId?: string | null;
+  userId?: string | null;
+  model: string;
+  scope: AssistantScope;
+  mode: AssistantMode;
+  thinkingLevel?: AssistantThinkingLevel;
+}): Promise<string | null> {
+  try {
+    const table = getAiUsageTable();
+    if (!table || typeof table.insert !== 'function') return null;
+
+    let query: any = table.insert({
+      tenant_id: params.tenantId,
+      project_id: params.projectId ?? null,
+      work_item_id: null,
+      model: params.model,
+      input_tokens: 0,
+      output_tokens: 0,
+      compute_cost_usd: 0,
+      metadata: {
+        source: 'gemini_assistant',
+        status: 'in_flight',
+        scope: params.scope,
+        mode: params.mode,
+        thinking_level: params.thinkingLevel ?? null,
+        user_id: params.userId ?? null,
+      },
+    });
+
+    if (query && typeof query.select === 'function') {
+      query = query.select('id');
+      if (typeof query.maybeSingle === 'function') {
+        query = query.maybeSingle();
+      } else if (typeof query.single === 'function') {
+        query = query.single();
+      }
+    }
+
+    const res = await query;
+    if (res?.error) return null;
+    const row = Array.isArray(res?.data) ? res.data[0] : res?.data;
+    return row?.id ? String(row.id) : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
  * Non-blockingly logs Gemini Project Assistant token and USD cost telemetry
- * into `tracker.ai_usage_logs` using its existing schema columns.
+ * into `tracker.ai_usage_logs`, finalizing an in-flight reservation when provided.
  */
 export async function logAssistantUsage(params: LogAssistantUsageParams): Promise<void> {
   const inputTokens = Math.max(0, Math.floor(params.inputTokens || 0));
@@ -75,34 +122,46 @@ export async function logAssistantUsage(params: LogAssistantUsageParams): Promis
     outputTokens,
   });
 
+  const payload = {
+    tenant_id: params.tenantId,
+    project_id: params.projectId ?? null,
+    work_item_id: null,
+    model: params.model,
+    input_tokens: inputTokens,
+    output_tokens: outputTokens,
+    compute_cost_usd: computeCostUsd,
+    metadata: {
+      source: 'gemini_assistant',
+      status: params.status ?? 'completed',
+      scope: params.scope,
+      mode: params.mode,
+      cached_tokens: cachedTokens,
+      model_tier: params.modelTier ?? null,
+      thinking_level: params.thinkingLevel ?? null,
+      tool_hops: params.toolHops ?? 0,
+      user_id: params.userId ?? null,
+    },
+  };
+
   try {
-    const trackerClient =
-      typeof (supabaseAdmin as any).schema === 'function'
-        ? (supabaseAdmin as any).schema('tracker') || supabaseAdmin
-        : supabaseAdmin;
-    const table = trackerClient?.from?.('ai_usage_logs');
-    if (!table || typeof table.insert !== 'function') return;
+    const table = getAiUsageTable();
+    if (!table) return;
 
-    const { error } = await table.insert({
-      tenant_id: params.tenantId,
-      project_id: params.projectId ?? null,
-      work_item_id: null,
-      model: params.model,
-      input_tokens: inputTokens,
-      output_tokens: outputTokens,
-      compute_cost_usd: computeCostUsd,
-      metadata: {
-        source: 'gemini_assistant',
-        scope: params.scope,
-        mode: params.mode,
-        cached_tokens: cachedTokens,
-        model_tier: params.modelTier ?? null,
-        thinking_level: params.thinkingLevel ?? null,
-        tool_hops: params.toolHops ?? 0,
-        user_id: params.userId ?? null,
-      },
-    });
+    if (params.reservationId && typeof table.update === 'function') {
+      let updateQuery: any = table.update(payload);
+      if (typeof updateQuery?.eq === 'function') {
+        updateQuery = updateQuery.eq('id', params.reservationId);
+      }
+      if (typeof updateQuery?.eq === 'function') {
+        updateQuery = updateQuery.eq('tenant_id', params.tenantId);
+      }
+      const { error } = await updateQuery;
+      if (!error) return;
+      console.warn('[assistant/usageLogger] Failed to finalize reservation row:', error.message ?? error);
+    }
 
+    if (typeof table.insert !== 'function') return;
+    const { error } = await table.insert(payload);
     if (error) {
       console.warn('[assistant/usageLogger] Failed to insert ai_usage_logs row:', error.message ?? error);
     }
@@ -129,8 +188,8 @@ function parsePositiveInt(raw: unknown, fallback: number): number {
 }
 
 /**
- * Checks per-tenant daily assistant request & token limits against `tracker.ai_usage_logs`.
- * Tolerates unavailable/mocked telemetry tables safely without crashing requests.
+ * Checks per-tenant daily assistant request & token limits against `tracker.ai_usage_logs`
+ * (including in-flight reservation rows so concurrent calls cannot bypass request limits).
  */
 export async function checkTenantDailyAssistantQuota(params: {
   tenantId: string;
@@ -150,11 +209,7 @@ export async function checkTenantDailyAssistantQuota(params: {
     const startOfDay = new Date();
     startOfDay.setUTCHours(0, 0, 0, 0);
 
-    const trackerClient =
-      typeof (supabaseAdmin as any).schema === 'function'
-        ? (supabaseAdmin as any).schema('tracker') || supabaseAdmin
-        : supabaseAdmin;
-    const table = trackerClient?.from?.('ai_usage_logs');
+    const table = getAiUsageTable();
     if (!table || typeof table.select !== 'function') {
       return { allowed: true, requestsToday: 0, tokensToday: 0, requestLimit, tokenLimit };
     }
@@ -165,7 +220,6 @@ export async function checkTenantDailyAssistantQuota(params: {
 
     const { data, error } = await q;
     if (error || !Array.isArray(data)) {
-      // Compatibility fallback: if ai_usage_logs cannot be read (e.g. legacy mock), allow request safely
       return { allowed: true, requestsToday: 0, tokensToday: 0, requestLimit, tokenLimit };
     }
 

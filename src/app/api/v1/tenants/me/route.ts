@@ -5,6 +5,11 @@ import {
   validateEfficiencyDashboardSchema,
   WIDGET_CATALOG_MAP,
 } from '@/lib/efficiency-dashboard-schema';
+import {
+  isGlobalAssistantEnabled,
+  sanitizeTenantSecrets,
+} from '@/lib/assistant/types';
+import { AssistantUserPreferencesSchema } from '@/lib/assistant/schemas';
 
 function isFlatDashboardSchema(val: any): boolean {
   return Boolean(
@@ -147,21 +152,22 @@ export async function GET(req: NextRequest) {
           return new Date(a.created_at).getTime() - new Date(b.created_at).getTime();
         });
 
+        const safePublicTenant = sanitizeTenantSecrets(publicTenant);
         return {
-          id: publicTenant.id,
-          slug: publicTenant.slug,
-          name: publicTenant.name,
-          tier: publicTenant.tier,
-          owner_id: publicTenant.owner_id,
+          id: safePublicTenant.id,
+          slug: safePublicTenant.slug,
+          name: safePublicTenant.name,
+          tier: safePublicTenant.tier,
+          owner_id: safePublicTenant.owner_id,
           api_key_preview: null,
-          created_at: publicTenant.created_at,
+          created_at: safePublicTenant.created_at,
           role: 'viewer',
-          member_since: publicTenant.created_at,
+          member_since: safePublicTenant.created_at,
           projects: sortedDemoProjects || [],
           members: [],
           is_public: true,
-          settings: publicTenant.settings || {},
-          metadata: publicTenant.metadata || {},
+          settings: safePublicTenant.settings || {},
+          metadata: safePublicTenant.metadata || {},
         };
       }
       return null;
@@ -174,6 +180,7 @@ export async function GET(req: NextRequest) {
           return NextResponse.json({
             user: null,
             is_guest: true,
+            assistant_feature_enabled: isGlobalAssistantEnabled(),
             workspaces: [publicWs],
             primary_workspace: publicWs,
           });
@@ -346,9 +353,9 @@ export async function GET(req: NextRequest) {
       });
     }
 
-    // Assemble workspaces with role + projects + members
+    // Assemble workspaces with role + projects + members (strip server-only secrets)
     const workspaces = memberships.map((m: any) => {
-      const tenant = m.tenants;
+      const tenant = sanitizeTenantSecrets(m.tenants);
       return {
         id: tenant.id,
         slug: tenant.slug,
@@ -401,11 +408,13 @@ export async function GET(req: NextRequest) {
     };
 
     return NextResponse.json({
+      assistant_feature_enabled: isGlobalAssistantEnabled(),
       user: {
         id: user.id,
         email: user.email,
         full_name: currentFullName,
         notification_preferences: notificationPreferences,
+        assistant_preferences: userMetadata.assistant_preferences || {},
         efficiency_dashboard_preferences: resolveScopedDashboardPrefs(
           userMetadata.efficiency_dashboard_preferences,
           tenantSlugHint || workspaces[0]?.slug || 'default'
@@ -546,10 +555,33 @@ export async function PATCH(req: NextRequest) {
 
     const scopedDashboardPrefs = updatedDashboardPrefsMap[cleanTenantSlug] || null;
 
+    let updatedAssistantPrefs =
+      currentMeta.assistant_preferences && typeof currentMeta.assistant_preferences === 'object'
+        ? { ...currentMeta.assistant_preferences }
+        : {};
+    if ('assistant_preferences' in body) {
+      const parsedAssistant = AssistantUserPreferencesSchema.safeParse(body.assistant_preferences);
+      if (!parsedAssistant.success) {
+        return NextResponse.json(
+          {
+            error: `Invalid assistant_preferences: ${parsedAssistant.error.issues
+              .map((i) => `${i.path.join('.')}: ${i.message}`)
+              .join('; ')}`,
+          },
+          { status: 400 }
+        );
+      }
+      updatedAssistantPrefs = {
+        ...updatedAssistantPrefs,
+        ...parsedAssistant.data,
+      };
+    }
+
     const { error: updateErr } = await supabase.auth.updateUser({
       data: {
         ...currentMeta,
         notification_preferences: updatedPrefs,
+        assistant_preferences: updatedAssistantPrefs,
         efficiency_dashboard_preferences: updatedDashboardPrefsMap,
       },
     });
@@ -561,12 +593,14 @@ export async function PATCH(req: NextRequest) {
     return NextResponse.json({
       success: true,
       notification_preferences: updatedPrefs,
+      assistant_preferences: updatedAssistantPrefs,
       efficiency_dashboard_preferences: scopedDashboardPrefs,
       efficiency_dashboard_preferences_map: updatedDashboardPrefsMap,
       user: {
         id: user.id,
         email: user.email,
         notification_preferences: updatedPrefs,
+        assistant_preferences: updatedAssistantPrefs,
         efficiency_dashboard_preferences: scopedDashboardPrefs,
         efficiency_dashboard_preferences_map: updatedDashboardPrefsMap,
       },

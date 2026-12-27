@@ -4,8 +4,8 @@ import React from 'react';
 import { Sparkles } from 'lucide-react';
 import type { ProjectSettings } from '@/types/tracker';
 import {
+  ASSISTANT_MODEL_CATALOG,
   DEFAULT_ASSISTANT_MODEL,
-  FAST_ASSISTANT_MODEL,
   type AssistantModelId,
 } from '@/lib/assistant/types';
 
@@ -13,19 +13,27 @@ export interface AssistantSettingsPanelProps {
   settings: ProjectSettings;
   onChange: (updatedSettings: ProjectSettings) => void;
   readOnly?: boolean;
+  enabledModels?: AssistantModelId[];
 }
 
 export function AssistantSettingsPanel({
   settings,
   onChange,
   readOnly = false,
+  enabledModels,
 }: AssistantSettingsPanelProps) {
   const assistantCfg = settings.assistant ?? {};
   const enabled = assistantCfg.enabled !== false;
-  const defaultModel: AssistantModelId =
-    assistantCfg.default_model === FAST_ASSISTANT_MODEL
-      ? FAST_ASSISTANT_MODEL
-      : DEFAULT_ASSISTANT_MODEL;
+  const selectableModels =
+    Array.isArray(enabledModels) && enabledModels.length > 0
+      ? ASSISTANT_MODEL_CATALOG.filter((m) => enabledModels.includes(m.id as AssistantModelId))
+      : ASSISTANT_MODEL_CATALOG;
+
+  const defaultModel: string =
+    assistantCfg.default_model &&
+    selectableModels.some((m) => m.id === assistantCfg.default_model)
+      ? assistantCfg.default_model
+      : selectableModels[0]?.id ?? DEFAULT_ASSISTANT_MODEL;
 
   const updateConfig = (patch: Partial<NonNullable<ProjectSettings['assistant']>>) => {
     if (readOnly) return;
@@ -81,12 +89,11 @@ export function AssistantSettingsPanel({
             }
             className="px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-emerald-300 text-xs font-mono focus:outline-none focus:border-emerald-500 disabled:opacity-50 cursor-pointer"
           >
-            <option value={DEFAULT_ASSISTANT_MODEL}>
-              {DEFAULT_ASSISTANT_MODEL} (Default)
-            </option>
-            <option value={FAST_ASSISTANT_MODEL}>
-              {FAST_ASSISTANT_MODEL} (Fast)
-            </option>
+            {selectableModels.map((model) => (
+              <option key={model.id} value={model.id}>
+                {model.id} ({model.tier})
+              </option>
+            ))}
           </select>
         </div>
       </div>

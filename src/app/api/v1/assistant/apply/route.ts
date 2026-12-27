@@ -1,19 +1,40 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { authenticate } from '@/lib/auth-guard';
 import { supabaseAdmin } from '@/lib/db';
-import { AssistantApplyRequestSchema } from '@/lib/assistant/schemas';
+import {
+  AssistantApplyRequestSchema,
+  validateIngestItemTaxonomy,
+} from '@/lib/assistant/schemas';
+import {
+  isGlobalAssistantEnabled,
+  isProjectAssistantEnabled,
+  isTenantAssistantEnabled,
+  type AssistantApplyProjectResult,
+  type AssistantApplyProjectWarning,
+  type AssistantApplyRefusal,
+  type AssistantApplyResponse,
+  type ProposedArchiveItem,
+  type ProposedIngestItem,
+  type ProposedPatchItem,
+} from '@/lib/assistant/types';
 import { POST as ingestItemsPost } from '@/app/api/v1/items/ingest/route';
 import { PATCH as patchItemsRoute, DELETE as deleteItemsRoute } from '@/app/api/v1/items/route';
-import type {
-  AssistantApplyProjectResult,
-  AssistantApplyProjectWarning,
-  AssistantApplyRefusal,
-  AssistantApplyResponse,
-  ProposedArchiveItem,
-  ProposedIngestItem,
-  ProposedPatchItem,
-} from '@/lib/assistant/types';
-import type { Project } from '@/types/tracker';
+import type { Project, ProjectSettings } from '@/types/tracker';
+
+const RESERVED_PATCH_KEYS = new Set([
+  'id',
+  'ids',
+  'items',
+  'tenant_id',
+  'project_id',
+  'project_slug',
+  'external_ref_id',
+  'override_guard',
+  'override_capacity',
+  'admin_override',
+  'governance_bypass',
+  'merge_metadata',
+]);
 
 function buildForwardedHeaders(req: NextRequest): Headers {
   const headers = new Headers();
@@ -32,7 +53,6 @@ async function resolveItemUuid(params: {
   externalRefId?: string;
 }): Promise<{ id: string | null; error?: string }> {
   if (params.id) {
-    // Confirm item belongs to both tenant and target project
     let q: any = supabaseAdmin
       .from('work_items')
       .select('id')
@@ -65,13 +85,18 @@ async function resolveItemUuid(params: {
   return { id: null, error: 'Missing item id or external_ref_id' };
 }
 
-function extractRefusalEnvelope(json: any, fallbackError: string): AssistantApplyRefusal | null {
+function extractRefusalEnvelope(
+  json: any,
+  fallbackError: string,
+  actionKey?: string
+): AssistantApplyRefusal | null {
   if (!json || typeof json !== 'object') return null;
   if (typeof json.code === 'string') {
     return {
       code: json.code,
       error: typeof json.error === 'string' ? json.error : fallbackError,
       overridable: Boolean(json.overridable),
+      ...(actionKey ? { action_key: actionKey } : {}),
       ...(json.details ? { details: json.details } : {}),
       ...(Array.isArray(json.errors) ? { errors: json.errors } : {}),
       ...(Array.isArray(json.violations) ? { violations: json.violations } : {}),
@@ -84,6 +109,26 @@ export async function POST(req: NextRequest) {
   const auth = await authenticate(req);
   if (auth.errorResponse) return auth.errorResponse;
   const authCtx = auth.context;
+
+  if (!isGlobalAssistantEnabled()) {
+    return NextResponse.json(
+      {
+        error: 'Gemini Assistant is currently disabled by platform administrators.',
+        code: 'ASSISTANT_DISABLED',
+      },
+      { status: 503 }
+    );
+  }
+
+  if (!isTenantAssistantEnabled(authCtx.tenant.settings)) {
+    return NextResponse.json(
+      {
+        error: 'Gemini Assistant is disabled for this workspace.',
+        code: 'ASSISTANT_DISABLED',
+      },
+      { status: 403 }
+    );
+  }
 
   if (authCtx.role === 'viewer') {
     return NextResponse.json(
@@ -112,7 +157,6 @@ export async function POST(req: NextRequest) {
 
   const { ingest_items, patch_items, archive_items, override_guard } = parsed.data;
 
-  // Group actions by explicit project_slug
   const groups = new Map<
     string,
     {
@@ -140,7 +184,6 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'At least one action must be selected to apply.' }, { status: 400 });
   }
 
-  // Verify tenant ownership on every target project BEFORE executing any mutation
   let projQuery: any = supabaseAdmin
     .from('projects')
     .select('id, tenant_id, slug, name, settings, deleted_at')
@@ -174,7 +217,21 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  // Guard override permission check
+  const disabledSlugs = projectSlugs.filter(
+    (slug) => !isProjectAssistantEnabled(projectsBySlug.get(slug)?.settings)
+  );
+  if (disabledSlugs.length > 0) {
+    return NextResponse.json(
+      {
+        error: `Gemini Assistant is disabled for project(s): ${disabledSlugs.join(', ')}`,
+        code: 'ASSISTANT_DISABLED',
+        overridable: false,
+        details: { project_slugs: disabledSlugs },
+      },
+      { status: 403 }
+    );
+  }
+
   const isCallerAdmin =
     authCtx.role === 'owner' ||
     authCtx.role === 'admin' ||
@@ -198,6 +255,7 @@ export async function POST(req: NextRequest) {
 
   for (const [slug, group] of groups.entries()) {
     const project = projectsBySlug.get(slug)!;
+    const projectSettings = (project.settings ?? {}) as ProjectSettings;
     const result: AssistantApplyProjectResult = {
       project_slug: slug,
       ok: true,
@@ -205,68 +263,79 @@ export async function POST(req: NextRequest) {
       updated: 0,
       archived: 0,
       skipped_conflicts: 0,
+      succeeded_action_keys: [],
       warnings: [],
       refusals: [],
       errors: [],
       items: [],
     };
 
-    // 1. Ingest items via existing /api/v1/items/ingest handler
+    // 1. Validate & ingest items via existing /api/v1/items/ingest handler
     if (group.ingest.length > 0) {
-      const normalizedIngest = group.ingest.map((item) => {
-        const meta: Record<string, unknown> = {
-          ...(item.metadata ?? {}),
-          ...(item.sprint !== undefined ? { sprint: item.sprint } : {}),
-          ...(item.severity !== undefined && item.metadata?.severity === undefined
-            ? { severity: item.severity }
-            : {}),
-        };
-        return {
-          external_ref_id: item.external_ref_id,
-          parent_ref_id: item.parent_ref_id,
-          item_type: item.item_type,
-          status: item.status,
-          title: item.title,
-          description: item.description,
-          assignee: item.assignee,
-          order_index: item.order_index,
-          metadata: meta,
-        };
-      });
-
-      const ingestReq = new NextRequest(`${origin}/api/v1/items/ingest`, {
-        method: 'POST',
-        headers: forwardedHeaders,
-        body: JSON.stringify({
-          project_slug: slug,
-          items: normalizedIngest,
-          override_capacity: Boolean(override_guard),
-        }),
-      });
-
-      const ingestRes = await ingestItemsPost(ingestReq);
-      const ingestJson: any = await ingestRes.json().catch(() => ({}));
-
-      if (!ingestRes.ok) {
-        result.ok = false;
-        singleFailureStatus = ingestRes.status;
-        const refusal = extractRefusalEnvelope(ingestJson, 'Ingest failed');
-        if (refusal) {
-          result.refusals.push(refusal);
+      const compatibleIngest: ProposedIngestItem[] = [];
+      for (const item of group.ingest) {
+        const taxonomyCheck = validateIngestItemTaxonomy(item, projectSettings);
+        if (!taxonomyCheck.valid) {
+          result.ok = false;
+          singleFailureStatus = 422;
+          result.refusals.push({
+            code: 'INCOMPATIBLE_PROJECT_SCHEMA',
+            error: `Draft "${item.title}" is incompatible with "${slug}": ${taxonomyCheck.errors.join(' ')}`,
+            overridable: false,
+            ...(item.action_key ? { action_key: item.action_key } : {}),
+            errors: taxonomyCheck.errors,
+            details: {
+              valid_statuses: taxonomyCheck.validStatuses,
+              valid_types: taxonomyCheck.validTypes,
+            },
+          });
         } else {
-          result.errors.push(ingestJson?.error || `Ingest failed for "${slug}"`);
+          compatibleIngest.push(item);
         }
-      } else {
-        result.created += Number(ingestJson?.summary?.created ?? ingestJson?.created ?? 0);
-        result.updated += Number(ingestJson?.summary?.updated ?? ingestJson?.updated ?? 0);
-        result.skipped_conflicts += Number(
-          ingestJson?.summary?.skipped_conflicts ?? ingestJson?.skipped_conflicts ?? 0
-        );
-        if (Array.isArray(ingestJson?.warnings)) {
-          result.warnings.push(...(ingestJson.warnings as AssistantApplyProjectWarning[]));
-        }
+      }
+
+      if (compatibleIngest.length > 0) {
+        const normalizedIngest = compatibleIngest.map((item) => {
+          const meta: Record<string, unknown> = {
+            ...(item.metadata ?? {}),
+            ...(item.sprint !== undefined ? { sprint: item.sprint } : {}),
+            ...(item.severity !== undefined && item.metadata?.severity === undefined
+              ? { severity: item.severity }
+              : {}),
+          };
+          return {
+            external_ref_id: item.external_ref_id,
+            parent_ref_id: item.parent_ref_id,
+            item_type: item.item_type,
+            status: item.status,
+            title: item.title,
+            description: item.description,
+            assignee: item.assignee,
+            order_index: item.order_index,
+            metadata: meta,
+          };
+        });
+
+        const ingestReq = new NextRequest(`${origin}/api/v1/items/ingest`, {
+          method: 'POST',
+          headers: forwardedHeaders,
+          body: JSON.stringify({
+            project_slug: slug,
+            items: normalizedIngest,
+            override_capacity: Boolean(override_guard),
+          }),
+        });
+
+        const ingestRes = await ingestItemsPost(ingestReq);
+        const ingestJson: any = await ingestRes.json().catch(() => ({}));
+
+        // Track any items committed even on partial failure responses
+        const committedRefs = new Set<string>();
         if (Array.isArray(ingestJson?.items)) {
           for (const createdItem of ingestJson.items) {
+            if (createdItem?.external_ref_id) {
+              committedRefs.add(String(createdItem.external_ref_id));
+            }
             result.items?.push({
               id: createdItem?.id,
               external_ref_id: createdItem?.external_ref_id,
@@ -274,10 +343,40 @@ export async function POST(req: NextRequest) {
             });
           }
         }
+
+        if (!ingestRes.ok) {
+          result.ok = false;
+          singleFailureStatus = ingestRes.status;
+          for (const item of compatibleIngest) {
+            if (item.action_key && item.external_ref_id && committedRefs.has(item.external_ref_id)) {
+              result.succeeded_action_keys?.push(item.action_key);
+            }
+          }
+          const refusal = extractRefusalEnvelope(ingestJson, 'Ingest failed');
+          if (refusal) {
+            result.refusals.push(refusal);
+          } else {
+            result.errors.push(ingestJson?.error || `Ingest failed for "${slug}"`);
+          }
+        } else {
+          result.created += Number(ingestJson?.summary?.created ?? ingestJson?.created ?? 0);
+          result.updated += Number(ingestJson?.summary?.updated ?? ingestJson?.updated ?? 0);
+          result.skipped_conflicts += Number(
+            ingestJson?.summary?.skipped_conflicts ?? ingestJson?.skipped_conflicts ?? 0
+          );
+          for (const item of compatibleIngest) {
+            if (item.action_key) {
+              result.succeeded_action_keys?.push(item.action_key);
+            }
+          }
+          if (Array.isArray(ingestJson?.warnings)) {
+            result.warnings.push(...(ingestJson.warnings as AssistantApplyProjectWarning[]));
+          }
+        }
       }
     }
 
-    // 2. Patch items via existing /api/v1/items PATCH handler
+    // 2. Patch items via existing /api/v1/items PATCH handler with merge_metadata semantics
     for (const patch of group.patch) {
       const resolved = await resolveItemUuid({
         tenantId: authCtx.tenant.id,
@@ -292,22 +391,31 @@ export async function POST(req: NextRequest) {
         continue;
       }
 
-      const { sprint: patchSprint, metadata: patchMeta, ...restUpdates } = patch.updates as Record<
-        string,
-        unknown
-      >;
+      const rawUpdates = (patch.updates ?? {}) as Record<string, unknown>;
+      const sanitizedUpdates: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(rawUpdates)) {
+        if (RESERVED_PATCH_KEYS.has(k) || k === 'sprint' || k === 'metadata') continue;
+        sanitizedUpdates[k] = v;
+      }
+
+      const patchSprint = rawUpdates.sprint;
+      const patchMeta = rawUpdates.metadata;
       const normalizedMeta =
-        patchSprint !== undefined || (patchMeta && typeof patchMeta === 'object')
+        patchSprint !== undefined || (patchMeta && typeof patchMeta === 'object' && !Array.isArray(patchMeta))
           ? {
-              ...((patchMeta && typeof patchMeta === 'object' ? patchMeta : {}) as Record<string, unknown>),
+              ...((patchMeta && typeof patchMeta === 'object' && !Array.isArray(patchMeta)
+                ? patchMeta
+                : {}) as Record<string, unknown>),
               ...(patchSprint !== undefined ? { sprint: patchSprint } : {}),
             }
           : undefined;
 
+      // Always set verified target `id` and `merge_metadata` LAST so model fields cannot escape target
       const patchPayload: Record<string, unknown> = {
-        id: resolved.id,
-        ...restUpdates,
+        ...sanitizedUpdates,
         ...(normalizedMeta !== undefined ? { metadata: normalizedMeta } : {}),
+        id: resolved.id,
+        merge_metadata: true,
         ...(override_guard ? { override_guard: true } : {}),
       };
 
@@ -323,7 +431,7 @@ export async function POST(req: NextRequest) {
       if (!patchRes.ok) {
         result.ok = false;
         singleFailureStatus = patchRes.status;
-        const refusal = extractRefusalEnvelope(patchJson, 'Patch failed');
+        const refusal = extractRefusalEnvelope(patchJson, 'Patch failed', patch.action_key);
         if (refusal) {
           result.refusals.push(refusal);
         } else {
@@ -333,6 +441,9 @@ export async function POST(req: NextRequest) {
         }
       } else {
         result.updated += 1;
+        if (patch.action_key) {
+          result.succeeded_action_keys?.push(patch.action_key);
+        }
         if (Array.isArray(patchJson?.warnings)) {
           result.warnings.push(...(patchJson.warnings as AssistantApplyProjectWarning[]));
         }
@@ -371,7 +482,7 @@ export async function POST(req: NextRequest) {
       if (!delRes.ok) {
         result.ok = false;
         singleFailureStatus = delRes.status;
-        const refusal = extractRefusalEnvelope(delJson, 'Archive failed');
+        const refusal = extractRefusalEnvelope(delJson, 'Archive failed', arch.action_key);
         if (refusal) {
           result.refusals.push(refusal);
         } else {
@@ -381,6 +492,9 @@ export async function POST(req: NextRequest) {
         }
       } else {
         result.archived += 1;
+        if (arch.action_key) {
+          result.succeeded_action_keys?.push(arch.action_key);
+        }
         result.items?.push({
           id: resolved.id,
           external_ref_id: arch.external_ref_id,

@@ -12,6 +12,7 @@ import {
   CopyCheck,
 } from 'lucide-react';
 import { cn } from '@digitalcanopy/ui/web';
+import { validateIngestItemTaxonomy } from '@/lib/assistant/schemas';
 import type {
   AssistantApplyProjectResult,
   AssistantApplyResponse,
@@ -20,10 +21,11 @@ import type {
   ProposedIngestItem,
   ProposedPatchItem,
 } from '@/lib/assistant/types';
+import type { ProjectSettings } from '@/types/tracker';
 
 export interface ProposalDiffCardProps {
   proposal: ProposedActionBatch;
-  availableProjects: Array<{ slug: string; name: string }>;
+  availableProjects: Array<{ slug: string; name: string; settings?: ProjectSettings }>;
   tenantSlug?: string;
   isReadOnly?: boolean;
   isWorkspaceAdmin?: boolean;
@@ -35,12 +37,16 @@ type SelectableKind = 'ingest' | 'patch' | 'archive';
 
 interface ActionRow {
   key: string;
+  actionKey: string;
   kind: SelectableKind;
   index: number;
   project_slug: string;
   title: string;
   refId?: string;
   subtitle?: string;
+  taxonomyErrors?: string[];
+  validStatuses?: string[];
+  validTypes?: string[];
   data: ProposedIngestItem | ProposedPatchItem | ProposedArchiveItem;
 }
 
@@ -53,59 +59,106 @@ export function ProposalDiffCard({
   onApplied,
   className,
 }: ProposalDiffCardProps) {
-  // Track inline target project overrides for newly drafted ingest items
+  const proposalPrefix = useMemo(
+    () => proposal.proposal_id || `prop-${proposal.summary.slice(0, 12).replace(/\W+/g, '') || 'batch'}`,
+    [proposal.proposal_id, proposal.summary]
+  );
+
+  // Track inline target project & taxonomy overrides for newly drafted ingest items
   const [projectOverrides, setProjectOverrides] = useState<Record<string, string>>({});
+  const [statusOverrides, setStatusOverrides] = useState<Record<string, string>>({});
+  const [typeOverrides, setTypeOverrides] = useState<Record<string, string>>({});
+  // Track already-committed action keys so retries / Override & Apply skip them
+  const [appliedKeys, setAppliedKeys] = useState<Set<string>>(() => new Set());
+
+  const projectSettingsBySlug = useMemo(() => {
+    const map = new Map<string, ProjectSettings | undefined>();
+    for (const p of availableProjects) {
+      map.set(p.slug, p.settings);
+    }
+    return map;
+  }, [availableProjects]);
 
   const allRows = useMemo<ActionRow[]>(() => {
     const rows: ActionRow[] = [];
     (proposal.ingest_items ?? []).forEach((item, index) => {
       const key = `ingest:${index}`;
+      const actionKey = item.action_key || `${proposalPrefix}:${key}`;
+      const targetSlug = projectOverrides[key] ?? item.project_slug;
+      const effectiveStatus = statusOverrides[key] ?? item.status;
+      const effectiveType = typeOverrides[key] ?? item.item_type;
+      const targetSettings = projectSettingsBySlug.get(targetSlug);
+      const taxonomy = targetSettings
+        ? validateIngestItemTaxonomy(
+            { title: item.title, status: effectiveStatus, item_type: effectiveType },
+            targetSettings
+          )
+        : null;
+
       rows.push({
         key,
+        actionKey,
         kind: 'ingest',
         index,
-        project_slug: projectOverrides[key] ?? item.project_slug,
+        project_slug: targetSlug,
         title: item.title,
         refId: item.external_ref_id,
-        subtitle: item.item_type || item.status ? [item.item_type, item.status].filter(Boolean).join(' · ') : undefined,
+        subtitle:
+          effectiveType || effectiveStatus
+            ? [effectiveType, effectiveStatus].filter(Boolean).join(' · ')
+            : undefined,
+        taxonomyErrors: taxonomy && !taxonomy.valid ? taxonomy.errors : undefined,
+        validStatuses: taxonomy?.validStatuses,
+        validTypes: taxonomy?.validTypes,
         data: {
           ...item,
-          project_slug: projectOverrides[key] ?? item.project_slug,
+          action_key: actionKey,
+          project_slug: targetSlug,
+          ...(effectiveStatus !== undefined ? { status: effectiveStatus } : {}),
+          ...(effectiveType !== undefined ? { item_type: effectiveType } : {}),
+          // Deterministic ref ID prevents duplicate creation when retrying without an explicit ref
+          ...(item.external_ref_id
+            ? { external_ref_id: item.external_ref_id }
+            : { external_ref_id: `AI-${actionKey.replace(/[^A-Za-z0-9-]/g, '-').toUpperCase().slice(0, 32)}` }),
         },
       });
     });
 
     (proposal.patch_items ?? []).forEach((item, index) => {
       const key = `patch:${index}`;
+      const actionKey = item.action_key || `${proposalPrefix}:${key}`;
       const changedKeys = Object.keys(item.updates ?? {});
       rows.push({
         key,
+        actionKey,
         kind: 'patch',
         index,
         project_slug: item.project_slug,
         title: item.title || item.external_ref_id || item.id || 'Update item',
         refId: item.external_ref_id || item.id,
         subtitle: changedKeys.length > 0 ? `Update: ${changedKeys.join(', ')}` : item.reason,
-        data: item,
+        data: { ...item, action_key: actionKey },
       });
     });
 
     (proposal.archive_items ?? []).forEach((item, index) => {
       const key = `archive:${index}`;
+      const actionKey = item.action_key || `${proposalPrefix}:${key}`;
       rows.push({
         key,
+        actionKey,
         kind: 'archive',
         index,
         project_slug: item.project_slug,
         title: item.title || item.external_ref_id || item.id || 'Archive item',
         refId: item.external_ref_id || item.id,
         subtitle: item.reason,
-        data: item,
+        data: { ...item, action_key: actionKey },
       });
     });
 
     return rows;
-  }, [proposal, projectOverrides]);
+  }, [proposal, proposalPrefix, projectOverrides, statusOverrides, typeOverrides, projectSettingsBySlug]);
 
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(
     () =>
@@ -143,9 +196,15 @@ export function ProposalDiffCard({
     return Array.from(map.entries()).map(([slug, name]) => ({ slug, name }));
   }, [availableProjects, allRows]);
 
-  const selectedCount = useMemo(
-    () => allRows.filter((row) => selectedKeys.has(row.key)).length,
-    [allRows, selectedKeys]
+  const actionableSelectedRows = useMemo(
+    () => allRows.filter((row) => selectedKeys.has(row.key) && !appliedKeys.has(row.actionKey)),
+    [allRows, selectedKeys, appliedKeys]
+  );
+
+  const selectedCount = actionableSelectedRows.length;
+  const hasIncompatibleSelection = useMemo(
+    () => actionableSelectedRows.some((row) => row.taxonomyErrors && row.taxonomyErrors.length > 0),
+    [actionableSelectedRows]
   );
 
   const toggleRow = (key: string) => {
@@ -162,10 +221,23 @@ export function ProposalDiffCard({
       ...prev,
       [key]: nextSlug,
     }));
+    // Reset status/type overrides if they were chosen for a previous destination project
+    setStatusOverrides((prev) => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    setTypeOverrides((prev) => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
   };
 
   const executeApply = async (overrideGuard = false) => {
-    if (isReadOnly || selectedCount === 0) return;
+    if (isReadOnly || selectedCount === 0 || hasIncompatibleSelection) return;
     setIsApplying(true);
     setApplyError(null);
 
@@ -173,8 +245,7 @@ export function ProposalDiffCard({
     const patch_items: ProposedPatchItem[] = [];
     const archive_items: ProposedArchiveItem[] = [];
 
-    for (const row of allRows) {
-      if (!selectedKeys.has(row.key)) continue;
+    for (const row of actionableSelectedRows) {
       if (row.kind === 'ingest') {
         ingest_items.push(row.data as ProposedIngestItem);
       } else if (row.kind === 'patch') {
@@ -201,14 +272,45 @@ export function ProposalDiffCard({
         }),
       });
 
-      const json = (await res.json().catch(() => null)) as AssistantApplyResponse | { error?: string } | null;
+      const json = (await res.json().catch(() => null)) as
+        | AssistantApplyResponse
+        | { error?: string }
+        | null;
       if (json && 'results' in json && Array.isArray(json.results)) {
         setApplyResponse(json as AssistantApplyResponse);
+
+        // Lock and uncheck succeeded action keys so retries never duplicate committed items
+        const newlyApplied: string[] = [];
+        for (const r of json.results) {
+          if (Array.isArray(r.succeeded_action_keys)) {
+            newlyApplied.push(...r.succeeded_action_keys);
+          } else if (r.ok) {
+            for (const row of actionableSelectedRows) {
+              if (row.project_slug === r.project_slug) {
+                newlyApplied.push(row.actionKey);
+              }
+            }
+          }
+        }
+        if (newlyApplied.length > 0) {
+          const appliedSet = new Set(newlyApplied);
+          setAppliedKeys((prev) => new Set([...prev, ...newlyApplied]));
+          setSelectedKeys((prev) => {
+            const next = new Set(prev);
+            for (const row of allRows) {
+              if (appliedSet.has(row.actionKey)) next.delete(row.key);
+            }
+            return next;
+          });
+        }
+
         if (json.summary?.created > 0 || json.summary?.updated > 0 || json.summary?.archived > 0) {
           await onApplied?.(json as AssistantApplyResponse);
         }
       } else {
-        setApplyError((json && 'error' in json && json.error) || `Failed to apply proposal (${res.status}).`);
+        setApplyError(
+          (json && 'error' in json && json.error) || `Failed to apply proposal (${res.status}).`
+        );
       }
     } catch (err: any) {
       setApplyError(err?.message || 'Network error while applying proposal.');
@@ -296,7 +398,8 @@ export function ProposalDiffCard({
 
               <div className="space-y-1.5">
                 {rows.map((row) => {
-                  const checked = selectedKeys.has(row.key);
+                  const isApplied = appliedKeys.has(row.actionKey);
+                  const checked = !isApplied && selectedKeys.has(row.key);
                   const Icon =
                     row.kind === 'ingest'
                       ? FilePlus2
@@ -314,14 +417,21 @@ export function ProposalDiffCard({
                     <div
                       key={row.key}
                       data-testid={`proposal-row-${row.key}`}
-                      className="rounded-md border border-slate-800 bg-slate-900/80 p-2 space-y-1.5"
+                      className={cn(
+                        'rounded-md border p-2 space-y-1.5',
+                        isApplied
+                          ? 'border-emerald-500/30 bg-emerald-950/20 opacity-80'
+                          : row.taxonomyErrors?.length
+                          ? 'border-amber-500/50 bg-amber-950/20'
+                          : 'border-slate-800 bg-slate-900/80'
+                      )}
                     >
                       <label className="flex items-start gap-2 cursor-pointer">
                         <input
                           type="checkbox"
                           checked={checked}
                           onChange={() => toggleRow(row.key)}
-                          disabled={isReadOnly || isApplying}
+                          disabled={isReadOnly || isApplying || isApplied}
                           data-testid={`proposal-checkbox-${row.key}`}
                           className="mt-0.5 h-3.5 w-3.5 rounded border-slate-600 bg-slate-950 text-emerald-500 focus:ring-emerald-500/30 shrink-0"
                         />
@@ -336,6 +446,15 @@ export function ProposalDiffCard({
                               <Icon className="w-2.5 h-2.5" />
                               {row.kind}
                             </span>
+                            {isApplied && (
+                              <span
+                                data-testid={`proposal-applied-badge-${row.key}`}
+                                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-mono border border-emerald-500/40 bg-emerald-950/60 text-emerald-300"
+                              >
+                                <CheckCircle2 className="w-2.5 h-2.5" />
+                                applied
+                              </span>
+                            )}
                             {row.refId && (
                               <span className="text-[10px] font-mono text-slate-300 truncate">
                                 {row.refId}
@@ -353,28 +472,79 @@ export function ProposalDiffCard({
                         </div>
                       </label>
 
-                      {row.kind === 'ingest' && projectOptions.length > 0 && (
-                        <div className="pl-5 flex items-center gap-2">
-                          <label
-                            htmlFor={`reroute-${row.key}`}
-                            className="text-[10px] text-slate-400 shrink-0"
-                          >
-                            Target:
-                          </label>
-                          <select
-                            id={`reroute-${row.key}`}
-                            data-testid={`proposal-reroute-${row.key}`}
-                            value={row.project_slug}
-                            disabled={isReadOnly || isApplying}
-                            onChange={(e) => handleReroute(row.key, e.target.value)}
-                            className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] font-mono text-emerald-300 focus:border-emerald-500 focus:outline-none cursor-pointer"
-                          >
-                            {projectOptions.map((opt) => (
-                              <option key={opt.slug} value={opt.slug}>
-                                {opt.slug} ({opt.name})
-                              </option>
-                            ))}
-                          </select>
+                      {row.kind === 'ingest' && !isApplied && projectOptions.length > 0 && (
+                        <div className="pl-5 space-y-1.5">
+                          <div className="flex items-center gap-2">
+                            <label
+                              htmlFor={`reroute-${row.key}`}
+                              className="text-[10px] text-slate-400 shrink-0"
+                            >
+                              Target:
+                            </label>
+                            <select
+                              id={`reroute-${row.key}`}
+                              data-testid={`proposal-reroute-${row.key}`}
+                              value={row.project_slug}
+                              disabled={isReadOnly || isApplying}
+                              onChange={(e) => handleReroute(row.key, e.target.value)}
+                              className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] font-mono text-emerald-300 focus:border-emerald-500 focus:outline-none cursor-pointer"
+                            >
+                              {projectOptions.map((opt) => (
+                                <option key={opt.slug} value={opt.slug}>
+                                  {opt.slug} ({opt.name})
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          {row.taxonomyErrors && row.taxonomyErrors.length > 0 && (
+                            <div
+                              data-testid={`proposal-taxonomy-warning-${row.key}`}
+                              className="rounded border border-amber-500/40 bg-amber-950/50 p-2 space-y-1.5 text-[10px] text-amber-200"
+                            >
+                              <p className="font-medium">
+                                Incompatible with {row.project_slug}: select valid values before applying.
+                              </p>
+                              <div className="flex flex-wrap gap-2">
+                                {row.validStatuses && row.validStatuses.length > 0 && (
+                                  <select
+                                    aria-label={`Select status for ${row.title}`}
+                                    data-testid={`proposal-status-override-${row.key}`}
+                                    value={statusOverrides[row.key] ?? (row.data as ProposedIngestItem).status ?? ''}
+                                    onChange={(e) =>
+                                      setStatusOverrides((prev) => ({ ...prev, [row.key]: e.target.value }))
+                                    }
+                                    className="rounded border border-amber-500/50 bg-slate-950 px-1.5 py-0.5 text-[10px] font-mono text-amber-200"
+                                  >
+                                    <option value="">Choose status...</option>
+                                    {row.validStatuses.map((st) => (
+                                      <option key={st} value={st}>
+                                        {st}
+                                      </option>
+                                    ))}
+                                  </select>
+                                )}
+                                {row.validTypes && row.validTypes.length > 0 && (
+                                  <select
+                                    aria-label={`Select type for ${row.title}`}
+                                    data-testid={`proposal-type-override-${row.key}`}
+                                    value={typeOverrides[row.key] ?? (row.data as ProposedIngestItem).item_type ?? ''}
+                                    onChange={(e) =>
+                                      setTypeOverrides((prev) => ({ ...prev, [row.key]: e.target.value }))
+                                    }
+                                    className="rounded border border-amber-500/50 bg-slate-950 px-1.5 py-0.5 text-[10px] font-mono text-amber-200"
+                                  >
+                                    <option value="">Choose type...</option>
+                                    {row.validTypes.map((ty) => (
+                                      <option key={ty} value={ty}>
+                                        {ty}
+                                      </option>
+                                    ))}
+                                  </select>
+                                )}
+                              </div>
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>
@@ -450,7 +620,7 @@ export function ProposalDiffCard({
         <div className="flex flex-wrap items-center gap-2 pt-1">
           <button
             type="button"
-            disabled={isReadOnly || isApplying || selectedCount === 0}
+            disabled={isReadOnly || isApplying || selectedCount === 0 || hasIncompatibleSelection}
             onClick={() => void executeApply(false)}
             data-testid="proposal-apply-btn"
             className="flex-1 min-h-[36px] inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-800 disabled:text-slate-400 px-3 py-1.5 text-xs font-semibold text-white transition-colors cursor-pointer disabled:cursor-not-allowed"
@@ -468,7 +638,7 @@ export function ProposalDiffCard({
           {hasOverridableRefusal && isWorkspaceAdmin && !isReadOnly && (
             <button
               type="button"
-              disabled={isApplying || selectedCount === 0}
+              disabled={isApplying || selectedCount === 0 || hasIncompatibleSelection}
               onClick={() => void executeApply(true)}
               data-testid="proposal-override-apply-btn"
               className="min-h-[36px] inline-flex items-center justify-center gap-1.5 rounded-lg border border-amber-500/50 bg-amber-950/60 hover:bg-amber-900/70 px-3 py-1.5 text-xs font-semibold text-amber-200 transition-colors cursor-pointer"

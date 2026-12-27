@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Sparkles,
   X,
@@ -10,29 +10,38 @@ import {
   Layers,
   FolderOpen,
   AlertCircle,
-  Zap,
+  RotateCcw,
 } from 'lucide-react';
 import { cn } from '@digitalcanopy/ui/web';
 import { BugReportDropzone, fileToAttachment } from './BugReportDropzone';
 import { ProposalDiffCard } from './ProposalDiffCard';
-import type {
-  AssistantApplyResponse,
-  AssistantAttachment,
-  AssistantMode,
-  AssistantModelTier,
-  AssistantScope,
-  AssistantTriggerContext,
-  ProposedActionBatch,
+import {
+  ASSISTANT_THINKING_LEVELS,
+  DEFAULT_ASSISTANT_MODEL,
+  FAST_ASSISTANT_MODEL,
+  getCatalogModelEntry,
+  type AssistantApplyResponse,
+  type AssistantAttachment,
+  type AssistantMode,
+  type AssistantModelId,
+  type AssistantScope,
+  type AssistantThinkingLevel,
+  type AssistantTriggerContext,
+  type ProposedActionBatch,
 } from '@/lib/assistant/types';
+import type { ProjectSettings } from '@/types/tracker';
 
 export interface AssistantDrawerProps {
   isOpen: boolean;
   onClose: () => void;
   tenantSlug: string;
   activeProjectSlug: string;
-  availableProjects: Array<{ slug: string; name: string }>;
+  availableProjects: Array<{ slug: string; name: string; settings?: ProjectSettings }>;
   isReadOnly?: boolean;
   isWorkspaceAdmin?: boolean;
+  enabledModels?: AssistantModelId[];
+  defaultModel?: AssistantModelId;
+  defaultThinkingLevel?: AssistantThinkingLevel;
   triggerContext?: AssistantTriggerContext | null;
   onConsumeTrigger?: () => void;
   onProposalApplied?: (response: AssistantApplyResponse) => Promise<void> | void;
@@ -54,6 +63,8 @@ interface ChatTimelineEntry {
   };
   error?: string;
 }
+
+const MAX_SENT_HISTORY = 58; // Leaves room for current user turn within 60-message API limit
 
 const MODE_TABS: Array<{ id: AssistantMode; label: string }> = [
   { id: 'groom', label: 'Groom' },
@@ -111,6 +122,26 @@ function deriveDefaultScope(projectSlug: string): AssistantScope {
   return projectSlug === 'all' || projectSlug === 'portfolio' ? 'portfolio' : 'project';
 }
 
+export function buildBoundedHistory(entries: ChatTimelineEntry[]): Array<{
+  role: 'user' | 'assistant';
+  content: string;
+  attachments?: AssistantAttachment[];
+}> {
+  const clean = entries
+    .filter((m) => m.content || (m.attachments && m.attachments.length > 0))
+    .map((m) => ({
+      role: m.role,
+      content: m.content,
+      ...(m.attachments && m.attachments.length > 0 ? { attachments: m.attachments } : {}),
+    }));
+
+  if (clean.length <= MAX_SENT_HISTORY) return clean;
+  const sliced = clean.slice(clean.length - MAX_SENT_HISTORY);
+  // Start on a complete user turn so Gemini role alternation stays valid
+  const firstUserIdx = sliced.findIndex((m) => m.role === 'user');
+  return firstUserIdx > 0 ? sliced.slice(firstUserIdx) : sliced;
+}
+
 export function AssistantDrawer({
   isOpen,
   onClose,
@@ -119,13 +150,29 @@ export function AssistantDrawer({
   availableProjects,
   isReadOnly = false,
   isWorkspaceAdmin = false,
+  enabledModels,
+  defaultModel,
+  defaultThinkingLevel,
   triggerContext,
   onConsumeTrigger,
   onProposalApplied,
 }: AssistantDrawerProps) {
+  const modelOptions = useMemo<AssistantModelId[]>(() => {
+    if (Array.isArray(enabledModels) && enabledModels.length > 0) {
+      return enabledModels;
+    }
+    return [DEFAULT_ASSISTANT_MODEL, FAST_ASSISTANT_MODEL];
+  }, [enabledModels]);
+
   const [scope, setScope] = useState<AssistantScope>(() => deriveDefaultScope(activeProjectSlug));
+  const [targetProjectSlug, setTargetProjectSlug] = useState<string | null>(null);
   const [mode, setMode] = useState<AssistantMode>('groom');
-  const [modelTier, setModelTier] = useState<AssistantModelTier>('default');
+  const [selectedModel, setSelectedModel] = useState<AssistantModelId>(() =>
+    defaultModel && modelOptions.includes(defaultModel) ? defaultModel : modelOptions[0]
+  );
+  const [thinkingLevel, setThinkingLevel] = useState<AssistantThinkingLevel>(
+    () => defaultThinkingLevel ?? 'medium'
+  );
   const [messages, setMessages] = useState<ChatTimelineEntry[]>([]);
   const [input, setInput] = useState('');
   const [attachments, setAttachments] = useState<AssistantAttachment[]>([]);
@@ -134,9 +181,23 @@ export function AssistantDrawer({
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
-  // Sync default scope when navigating between individual projects and /all
+  // Sync default model & thinking level when user/admin settings hydrate
+  useEffect(() => {
+    setSelectedModel((prev) => {
+      if (modelOptions.includes(prev)) return prev;
+      if (defaultModel && modelOptions.includes(defaultModel)) return defaultModel;
+      return modelOptions[0];
+    });
+  }, [modelOptions, defaultModel]);
+
+  useEffect(() => {
+    if (defaultThinkingLevel) setThinkingLevel(defaultThinkingLevel);
+  }, [defaultThinkingLevel]);
+
+  // Sync default scope and clear locked project override when route changes
   useEffect(() => {
     setScope(deriveDefaultScope(activeProjectSlug));
+    setTargetProjectSlug(null);
   }, [activeProjectSlug]);
 
   // Scroll to bottom when new content arrives
@@ -150,6 +211,11 @@ export function AssistantDrawer({
   useEffect(() => {
     if (!isOpen || !triggerContext) return;
     if (triggerContext.scope) setScope(triggerContext.scope);
+    if (triggerContext.projectSlug) {
+      setTargetProjectSlug(triggerContext.projectSlug);
+    } else if (triggerContext.scope === 'portfolio') {
+      setTargetProjectSlug(null);
+    }
     if (triggerContext.mode) setMode(triggerContext.mode);
     if (triggerContext.prompt) setInput(triggerContext.prompt);
     onConsumeTrigger?.();
@@ -168,11 +234,21 @@ export function AssistantDrawer({
   const effectiveProjectSlug =
     scope === 'portfolio'
       ? 'portfolio'
-      : activeProjectSlug === 'all' || activeProjectSlug === 'portfolio'
-      ? availableProjects[0]?.slug || activeProjectSlug
-      : activeProjectSlug;
+      : targetProjectSlug ||
+        (activeProjectSlug === 'all' || activeProjectSlug === 'portfolio'
+          ? availableProjects[0]?.slug || activeProjectSlug
+          : activeProjectSlug);
 
   const starterChips = scope === 'portfolio' ? PORTFOLIO_STARTER_CHIPS : PROJECT_STARTER_CHIPS;
+  const isHistoryTrimmed = messages.length > MAX_SENT_HISTORY;
+
+  const handleNewChat = () => {
+    abortRef.current?.abort();
+    setMessages([]);
+    setInput('');
+    setAttachments([]);
+    setGlobalError(null);
+  };
 
   const sendMessage = async (overridePrompt?: string, overrideMode?: AssistantMode) => {
     const text = (overridePrompt ?? input).trim();
@@ -198,10 +274,7 @@ export function AssistantDrawer({
       toolCalls: [],
     };
 
-    const priorHistory = messages.map((m) => ({
-      role: m.role,
-      content: m.content,
-    }));
+    const priorHistory = buildBoundedHistory(messages);
 
     setMessages((prev) => [...prev, userMsg, assistantMsg]);
     setInput('');
@@ -222,7 +295,8 @@ export function AssistantDrawer({
         body: JSON.stringify({
           project_slug: effectiveProjectSlug,
           mode: activeMode,
-          model_tier: modelTier,
+          model: selectedModel,
+          thinking_level: thinkingLevel,
           messages: [...priorHistory, { role: 'user', content: text }],
           attachments: currentAttachments.length > 0 ? currentAttachments : undefined,
         }),
@@ -342,9 +416,10 @@ export function AssistantDrawer({
   return (
     <aside
       data-testid="assistant-drawer"
+      data-modal-content="true"
       aria-label="Gemini Project Assistant"
       className={cn(
-        'fixed inset-x-0 bottom-0 z-50 flex flex-col border-t border-slate-700 bg-slate-950 text-slate-100 shadow-2xl',
+        'fixed inset-x-0 bottom-0 z-[60] flex flex-col border-t border-slate-700 bg-slate-950 text-slate-100 shadow-2xl',
         'max-h-[85dvh] rounded-t-2xl',
         'md:inset-y-0 md:left-auto md:right-0 md:h-[100dvh] md:max-h-[100dvh] md:w-[420px] md:max-w-[100vw] md:rounded-none md:border-t-0 md:border-l'
       )}
@@ -364,23 +439,19 @@ export function AssistantDrawer({
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={() => setModelTier((t) => (t === 'default' ? 'fast' : 'default'))}
-              title={modelTier === 'fast' ? 'Using fast model (click for default)' : 'Using default model (click for fast)'}
-              data-testid="assistant-model-tier-btn"
-              className={cn(
-                'inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[10px] font-mono transition-colors cursor-pointer min-h-[28px]',
-                modelTier === 'fast'
-                  ? 'border-amber-500/40 bg-amber-950/60 text-amber-200'
-                  : 'border-slate-700 bg-slate-900 text-slate-300 hover:text-white'
-              )}
-            >
-              <Zap className="w-3 h-3" />
-              <span>{modelTier === 'fast' ? 'Fast' : 'Std'}</span>
-            </button>
-
+          <div className="flex items-center gap-1 shrink-0">
+            {messages.length > 0 && (
+              <button
+                type="button"
+                onClick={handleNewChat}
+                title="Start new chat"
+                aria-label="Start new chat"
+                data-testid="assistant-new-chat-btn"
+                className="inline-flex items-center justify-center w-8 h-8 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+              </button>
+            )}
             <button
               type="button"
               onClick={onClose}
@@ -391,6 +462,42 @@ export function AssistantDrawer({
               <X className="w-4 h-4" />
             </button>
           </div>
+        </div>
+
+        {/* Inline Model & Thinking Level selectors */}
+        <div className="flex items-center gap-1.5">
+          <select
+            aria-label="Assistant Model"
+            data-testid="assistant-model-select"
+            value={selectedModel}
+            disabled={isStreaming}
+            onChange={(e) => setSelectedModel(e.target.value as AssistantModelId)}
+            className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-[10px] font-mono text-emerald-300 focus:border-emerald-500 focus:outline-none cursor-pointer"
+          >
+            {modelOptions.map((id) => {
+              const entry = getCatalogModelEntry(id);
+              return (
+                <option key={id} value={id}>
+                  {entry ? entry.label : id}
+                </option>
+              );
+            })}
+          </select>
+
+          <select
+            aria-label="Thinking Level"
+            data-testid="assistant-thinking-select"
+            value={thinkingLevel}
+            disabled={isStreaming}
+            onChange={(e) => setThinkingLevel(e.target.value as AssistantThinkingLevel)}
+            className="rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-[10px] font-mono text-slate-200 focus:border-emerald-500 focus:outline-none cursor-pointer shrink-0"
+          >
+            {ASSISTANT_THINKING_LEVELS.map((lvl) => (
+              <option key={lvl} value={lvl}>
+                Think: {lvl}
+              </option>
+            ))}
+          </select>
         </div>
 
         {/* Segmented Scope Pill */}
@@ -453,7 +560,13 @@ export function AssistantDrawer({
       </div>
 
       {/* Scrollable conversation area */}
-      <div className="flex-1 overflow-y-auto px-4 py-3 space-y-3 min-h-0">
+      <div className="flex-1 overflow-y-auto overscroll-contain px-4 py-3 space-y-3 min-h-0">
+        {isHistoryTrimmed && (
+          <div className="rounded-lg border border-amber-500/30 bg-amber-950/40 px-2.5 py-1.5 text-[10px] text-amber-200">
+            Sending the most recent {MAX_SENT_HISTORY} messages for context. Use reset to start a fresh chat.
+          </div>
+        )}
+
         {globalError && (
           <div
             role="alert"

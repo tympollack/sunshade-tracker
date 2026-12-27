@@ -11,7 +11,11 @@ import {
   isItemCompletedInSettings,
 } from '@/lib/sprint-utils';
 import { ProposedActionBatchSchema } from './schemas';
-import type { PortfolioRegistryEntry, ProposedActionBatch } from './types';
+import {
+  isProjectAssistantEnabled,
+  type PortfolioRegistryEntry,
+  type ProposedActionBatch,
+} from './types';
 
 export interface AssistantToolContext {
   tenantId: string;
@@ -59,7 +63,9 @@ async function fetchActiveProjects(tenantId: string): Promise<Project[]> {
   if (error) {
     throw new Error(`Failed to load workspace projects: ${error.message ?? error}`);
   }
-  return Array.isArray(data) ? (data as Project[]) : [];
+  const all = Array.isArray(data) ? (data as Project[]) : [];
+  // Exclude projects where the assistant is explicitly disabled
+  return all.filter((p) => isProjectAssistantEnabled(p.settings));
 }
 
 async function fetchActiveSprintsForTenant(
@@ -297,6 +303,12 @@ export async function executeAssistantTool(
           query = query.eq('project_id', targetProjectIds[0]);
         } else if (targetProjectIds && targetProjectIds.length > 1 && typeof query.in === 'function') {
           query = query.in('project_id', targetProjectIds);
+        } else if (!targetProjectIds && projectsMap.size > 0 && typeof query.in === 'function') {
+          // Scope portfolio queries strictly to assistant-enabled projects
+          query = query.in(
+            'project_id',
+            Array.from(projectsMap.values()).map((p) => p.id)
+          );
         }
         if (typeof args.status === 'string' && args.status.trim() && typeof query.eq === 'function') {
           query = query.eq('status', args.status.trim());
@@ -383,7 +395,7 @@ export async function executeAssistantTool(
           query = query.eq('project_id', targetProjectId);
         }
         if (UUID_REGEX.test(rawId) && typeof query.or === 'function') {
-          const escaped = rawId.replace(/"/g, '\\"');
+          const escaped = rawId.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
           query = query.or(`id.eq.${escaped},external_ref_id.eq.${escaped}`);
         } else if (typeof query.eq === 'function') {
           query = query.eq('external_ref_id', rawId);
@@ -396,7 +408,8 @@ export async function executeAssistantTool(
           typeof query.maybeSingle === 'function'
             ? await query.maybeSingle()
             : await query;
-        const item = Array.isArray(res?.data) ? res.data[0] : res?.data;
+        const items = Array.isArray(res?.data) ? res.data : res?.data ? [res.data] : [];
+        const item = items.find((row: any) => projectById.has(row.project_id)) ?? null;
 
         if (res?.error) {
           return { ok: false, error: `Failed to fetch item detail: ${res.error.message ?? res.error}` };
