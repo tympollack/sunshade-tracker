@@ -54,7 +54,9 @@ import { UserMenu } from '@/components/UserMenu';
 import { WorkspaceSwitcher } from '@/components/WorkspaceSwitcher';
 import { SunShadeLogo } from '@/components/SunShadeLogo';
 import { NotificationBell } from '@/components/NotificationBell';
+import { AssistantWorkspaceSettingsCard } from '@/components/settings/AssistantWorkspaceSettingsCard';
 import { SCHEMA_TEMPLATES } from '@/lib/schema-templates';
+import type { AssistantUserPreferences } from '@/lib/assistant/types';
 
 
 interface PageProps {
@@ -243,6 +245,8 @@ export default function WorkspaceSettingsPage(props: PageProps) {
   });
   const [isSavingPrefs, setIsSavingPrefs] = useState(false);
   const [prefsSavedMessage, setPrefsSavedMessage] = useState(false);
+  const [globalAssistantEnabled, setGlobalAssistantEnabled] = useState(true);
+  const [userAssistantPrefs, setUserAssistantPrefs] = useState<AssistantUserPreferences>({});
 
   const apiFetch = useCallback(
     (path: string, options?: RequestInit) =>
@@ -274,6 +278,12 @@ export default function WorkspaceSettingsPage(props: PageProps) {
 
         if (data.user?.notification_preferences) {
           setNotificationPrefs(data.user.notification_preferences);
+        }
+        if (typeof data.assistant_feature_enabled === 'boolean') {
+          setGlobalAssistantEnabled(data.assistant_feature_enabled);
+        }
+        if (data.user?.assistant_preferences) {
+          setUserAssistantPrefs(data.user.assistant_preferences);
         }
 
         // Strictly validate that tenantSlug matches an authorized workspace
@@ -1234,6 +1244,26 @@ export default function WorkspaceSettingsPage(props: PageProps) {
             )}
           </div>
         </div>
+
+        {/* Gemini Assistant User Preferences & Admin Controls */}
+        {tenantInfo && (
+          <AssistantWorkspaceSettingsCard
+            tenantId={tenantInfo.id}
+            tenantSlug={tenantSlug}
+            tenantSettings={tenantInfo.settings}
+            globalFeatureEnabled={globalAssistantEnabled}
+            canManageWorkspace={canManageProjects}
+            userPreferences={userAssistantPrefs}
+            onTenantSettingsUpdated={(nextSettings) => {
+              setTenantInfo((prev: any) =>
+                prev ? { ...prev, settings: nextSettings } : prev
+              );
+            }}
+            onUserPreferencesUpdated={(nextPrefs) => {
+              setUserAssistantPrefs(nextPrefs);
+            }}
+          />
+        )}
 
         {/* Archived Projects Card (TASK-TRK-PROJECT-ARCHIVE-VIEW) */}
         <div className="p-6 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-4">

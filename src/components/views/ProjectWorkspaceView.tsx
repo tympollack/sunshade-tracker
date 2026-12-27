@@ -21,6 +21,14 @@ import { ProjectModals } from '@/components/board/ProjectModals';
 import { QuickAddPayload } from '@/components/QuickAddModal';
 import { BulkActionsToolbar } from '@/components/BulkActionsToolbar';
 import { MobileBottomNav } from '@/components/MobileBottomNav';
+import { AssistantDrawer } from '@/components/assistant/AssistantDrawer';
+import {
+  getEnabledAssistantModels,
+  isProjectAssistantEnabled,
+  isTenantAssistantEnabled,
+  type AssistantTriggerContext,
+  type AssistantUserPreferences,
+} from '@/lib/assistant/types';
 import { SprintGuardrailModal } from '@/components/sprints/SprintGuardrailModal';
 import { SprintDiffModal, TimelineSnapshotPoint } from '@/components/sprints';
 import { BulkDeleteConfirmModal } from '@/components/BulkDeleteConfirmModal';
@@ -142,9 +150,33 @@ interface ProjectInfo {
 export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
   const router = useRouter();
   const [isMobileNavOpen, setIsMobileNavOpen] = useState(false);
+  const [isAssistantOpen, setIsAssistantOpen] = useState(false);
+  const [assistantTriggerContext, setAssistantTriggerContext] = useState<AssistantTriggerContext | null>(null);
+  const [isGlobalAssistantEnabled, setIsGlobalAssistantEnabled] = useState(true);
+  const [userAssistantPrefs, setUserAssistantPrefs] = useState<AssistantUserPreferences>({});
   const [lhnPivotMode, setLhnPivotMode] = useState<PivotMode>('sprint');
   const [lhnActiveScope, setLhnActiveScope] = useState<TreeFilterScope>({});
   const { tenantSlug, projectSlug, searchParams = {} } = props;
+
+  const isAssistantEnabledRef = useRef(true);
+  const openAssistantWithContext = useCallback((ctx: AssistantTriggerContext) => {
+    if (!isAssistantEnabledRef.current) return;
+    setAssistantTriggerContext(ctx);
+    setIsAssistantOpen(true);
+  }, []);
+
+  // Global Cmd/Ctrl + J shortcut for Gemini Assistant drawer
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'j') {
+        if (!isAssistantEnabledRef.current) return;
+        e.preventDefault();
+        setIsAssistantOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, []);
 
   // Auto-close the mobile LHN drawer and reset scope on route / project change
   useEffect(() => {
@@ -602,6 +634,19 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
     [allProjects, projectSlug]
   );
   const isAllProjects = isOverviewSlug && !hasMatchingProject;
+  const enabledAssistantModels = useMemo(
+    () => getEnabledAssistantModels(tenantInfo?.settings),
+    [tenantInfo?.settings]
+  );
+  const isAssistantEnabled = useMemo(() => {
+    if (!isGlobalAssistantEnabled) return false;
+    if (!isTenantAssistantEnabled(tenantInfo?.settings)) return false;
+    if (isAllProjects) {
+      return allProjects.length === 0 || allProjects.some((p) => isProjectAssistantEnabled(p.settings));
+    }
+    return isProjectAssistantEnabled(projectSettings);
+  }, [isGlobalAssistantEnabled, tenantInfo?.settings, isAllProjects, allProjects, projectSettings]);
+  isAssistantEnabledRef.current = isAssistantEnabled;
   const currentProjectId = useMemo(
     () => allProjects.find((p) => p.slug === projectSlug)?.id,
     [allProjects, projectSlug]
@@ -1495,6 +1540,12 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       if (res.ok) {
         const data = await res.json();
         setCurrentUser(data.user || null);
+        if (typeof data.assistant_feature_enabled === 'boolean') {
+          setIsGlobalAssistantEnabled(data.assistant_feature_enabled);
+        }
+        if (data.user?.assistant_preferences) {
+          setUserAssistantPrefs(data.user.assistant_preferences);
+        }
         setAllWorkspaces(data.workspaces || []);
         const currentWs = (data.workspaces || []).find((w: any) => w.slug === tenantSlug);
         const ws = currentWs || data.primary_workspace;
@@ -1566,6 +1617,12 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       if (tenantRes.ok) {
         const tData = await tenantRes.json();
         setCurrentUser(tData.user || null);
+        if (typeof tData.assistant_feature_enabled === 'boolean') {
+          setIsGlobalAssistantEnabled(tData.assistant_feature_enabled);
+        }
+        if (tData.user?.assistant_preferences) {
+          setUserAssistantPrefs(tData.user.assistant_preferences);
+        }
         setAllWorkspaces(tData.workspaces || []);
         const currentWs = (tData.workspaces || []).find((w: any) => w.slug === tenantSlug);
         const ws = currentWs || tData.primary_workspace;
@@ -4600,6 +4657,10 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
             tenantInfo={tenantInfo}
             onArchiveProject={() => setIsArchiveModalOpen(true)}
             onToggleMobileNav={() => setIsMobileNavOpen((prev) => !prev)}
+            isAssistantOpen={isAssistantOpen && isAssistantEnabled}
+            onToggleAssistant={
+              isAssistantEnabled ? () => setIsAssistantOpen((prev) => !prev) : undefined
+            }
           />
         }
         leftPane={
@@ -4947,6 +5008,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
                   onLoadColdArchive={loadColdArchive}
                   tenantSlug={tenantSlug}
                   projectSlug={projectSlug}
+                  onPlanWithGemini={isAssistantEnabled ? openAssistantWithContext : undefined}
                 />
               )}
 
@@ -5181,6 +5243,27 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
         isSearchOpen={isSearchOpen}
         setIsSearchOpen={setIsSearchOpen}
         onMintRetried={handleMintRetried}
+        onAssistWithGemini={
+          isAssistantEnabled &&
+          (!editingItem ||
+            (() => {
+              const itemProj = allProjects.find((p) => p.id === editingItem.project_id);
+              return itemProj ? isProjectAssistantEnabled(itemProj.settings) : true;
+            })())
+            ? (ctx) => {
+                const resolvedSlug =
+                  ctx.scope === 'project' && editingItem
+                    ? allProjects.find((p) => p.id === editingItem.project_id)?.slug ?? projectSlug
+                    : ctx.projectSlug;
+                openAssistantWithContext({
+                  ...ctx,
+                  ...(resolvedSlug && resolvedSlug !== 'all' && resolvedSlug !== 'portfolio'
+                    ? { projectSlug: resolvedSlug }
+                    : {}),
+                });
+              }
+            : undefined
+        }
       />
 
       {guardrailBarrierData && (
@@ -5307,6 +5390,25 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
           analyticsHref={`/${tenantSlug}/${projectSlug}/analytics`}
         />
       )}
+
+      {/* Dual-Scope Gemini Project Assistant Drawer */}
+      <AssistantDrawer
+        isOpen={isAssistantOpen && isAssistantEnabled}
+        onClose={() => setIsAssistantOpen(false)}
+        tenantSlug={tenantSlug}
+        activeProjectSlug={projectSlug}
+        availableProjects={allProjects}
+        isReadOnly={isReadOnly}
+        isWorkspaceAdmin={isWorkspaceAdmin}
+        enabledModels={enabledAssistantModels}
+        defaultModel={userAssistantPrefs.model ?? tenantInfo?.settings?.assistant?.default_model}
+        defaultThinkingLevel={userAssistantPrefs.thinking_level}
+        triggerContext={assistantTriggerContext}
+        onConsumeTrigger={() => setAssistantTriggerContext(null)}
+        onProposalApplied={async () => {
+          await fetchData();
+        }}
+      />
     </div>
   );
 }

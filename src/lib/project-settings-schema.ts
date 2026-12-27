@@ -139,6 +139,16 @@ export const ProjectSettingsSchema = z
       .passthrough()
       .nullable()
       .optional(),
+    assistant: z
+      .object({
+        enabled: z.boolean().optional(),
+        default_model: z
+          .enum(['gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'gemini-helium', 'gemini-4-neon'])
+          .optional(),
+      })
+      .passthrough()
+      .nullable()
+      .optional(),
   })
   .passthrough();
 

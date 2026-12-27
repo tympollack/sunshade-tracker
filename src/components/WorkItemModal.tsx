@@ -22,6 +22,7 @@ import {
   isApplicableIngestConflictField,
 } from '@/components/work-items/IngestConflictBanner';
 import { getWorkMetricConfig, type IngestConflictEntry } from '@/types/tracker';
+import type { AssistantTriggerContext } from '@/lib/assistant/types';
 import { isItemCompletedInSettings } from '@/lib/sprint-utils';
 
 export interface ProjectInfo {
@@ -58,6 +59,7 @@ export interface WorkItemModalProps {
   hideCompletedSprints?: boolean;
   onToggleHideCompletedSprints?: () => void;
   onMintRetried?: (updatedItem: WorkItem) => void;
+  onAssistWithGemini?: (ctx: AssistantTriggerContext) => void;
 }
 
 export function WorkItemModal(props: WorkItemModalProps) {
@@ -226,6 +228,7 @@ export function WorkItemModal(props: WorkItemModalProps) {
           onClose={onClose}
           onRequestDelete={() => setShowConfirmDelete(true)}
           onRefreshAuditLogs={fetchAuditLogs}
+          onAssistWithGemini={props.onAssistWithGemini}
         />
 
         <div className="p-6 space-y-5 overflow-y-auto overscroll-contain custom-scrollbar flex-1 min-h-0">

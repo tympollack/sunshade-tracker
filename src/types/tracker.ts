@@ -503,6 +503,10 @@ export interface ProjectSettings {
   workflow?: Record<string, any>;
   templates?: Record<string, ProjectTemplateItem[]> | any;
   release_notes_config?: ReleaseNotesConfig;
+  assistant?: {
+    enabled?: boolean;
+    default_model?: 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite' | 'gemini-helium' | 'gemini-4-neon';
+  };
   [key: string]: any;
 }
 
