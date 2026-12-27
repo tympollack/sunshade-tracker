@@ -4,13 +4,13 @@ export const HexColorRegex = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/
 
 export const HierarchyLevelSchema = z.object({
   type: z
-    .string({ error: 'Type is required' })
+    .string({ error: (issue) => (issue.input === undefined ? 'Type is required' : undefined) })
     .min(1, 'Type cannot be empty'),
   label: z
-    .string({ error: 'Label is required' })
+    .string({ error: (issue) => (issue.input === undefined ? 'Label is required' : undefined) })
     .min(1, 'Label cannot be empty'),
   level: z
-    .number({ error: 'Level is required' })
+    .number({ error: (issue) => (issue.input === undefined ? 'Level is required' : undefined) })
     .int('Level must be an integer')
     .min(0, 'Level must be >= 0'),
   allowed_parents: z.array(z.string(), {
@@ -32,15 +32,15 @@ export const LifecycleStageEnum = z.enum([
 
 export const StatusDefinitionSchema = z.object({
   id: z
-    .string({ error: 'Status ID is required' })
+    .string({ error: (issue) => (issue.input === undefined ? 'Status ID is required' : undefined) })
     .min(1, 'Status ID cannot be empty'),
   label: z
-    .string({ error: 'Status label is required' })
+    .string({ error: (issue) => (issue.input === undefined ? 'Status label is required' : undefined) })
     .min(1, 'Status label cannot be empty'),
   color: z
-    .string({ error: 'Status color is required' })
+    .string({ error: (issue) => (issue.input === undefined ? 'Status color is required' : undefined) })
     .regex(HexColorRegex, 'Color must be a valid hex string (e.g. #94a3b8)'),
-  order: z.number({ error: 'Status order is required' }),
+  order: z.number({ error: (issue) => (issue.input === undefined ? 'Status order is required' : undefined) }),
   is_completed: z.boolean().optional(),
   lifecycle_category: LifecycleStageEnum.optional(),
 });
