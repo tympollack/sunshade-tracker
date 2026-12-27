@@ -1189,8 +1189,7 @@ describe('BUG-TRK-SPRINT-MOVE-DB-REJECT: Sprint Batch Reassign & Active Lock Gua
       ).toBe(false);
     });
 
-    it('falls back to updating metadata without sprint_id when PostgREST schema cache lacks sprint_id column (Modality A)', () => {
-      return new Promise<void>(async (resolve) => {
+    it('falls back to updating metadata without sprint_id when PostgREST schema cache lacks sprint_id column (Modality A)', async () => {
         const tenantId = 'test-tenant-uuid';
         const projectId = 'test-proj-uuid';
         const attemptedCalls: any[] = [];
@@ -1284,12 +1283,9 @@ describe('BUG-TRK-SPRINT-MOVE-DB-REJECT: Sprint Batch Reassign & Active Lock Gua
         expect(attemptedCalls[1].sprint_id).toBeUndefined();
         expect(attemptedCalls[1].metadata.sprint).toBe('Sprint 2 (Planned)');
         expect(attemptedCalls[1].metadata.sprint_id).toBe('b2222222-2222-4222-8222-222222222222');
-        resolve();
-      });
     });
 
-    it('falls back to updating metadata without sprint_id when PostgREST schema cache lacks sprint_id column (Modality B)', () => {
-      return new Promise<void>(async (resolve) => {
+    it('falls back to updating metadata without sprint_id when PostgREST schema cache lacks sprint_id column (Modality B)', async () => {
         const tenantId = 'test-tenant-uuid';
         const projectId = 'test-proj-uuid';
         const attemptedCalls: any[] = [];
@@ -1381,8 +1377,6 @@ describe('BUG-TRK-SPRINT-MOVE-DB-REJECT: Sprint Batch Reassign & Active Lock Gua
         expect(attemptedCalls[1].sprint_id).toBeUndefined();
         expect(attemptedCalls[1].metadata.sprint).toBe('Sprint 2 (Planned)');
         expect(attemptedCalls[1].metadata.sprint_id).toBe('b2222222-2222-4222-8222-222222222222');
-        resolve();
-      });
     });
   });
 

@@ -36,6 +36,13 @@ jobs:
           set -o pipefail
           npx tsc --noEmit 2>&1 | tee typecheck-output.log
 
+      - name: Lint
+        id: lint
+        shell: bash
+        run: |
+          set -o pipefail
+          npm run lint 2>&1 | tee lint-output.log
+
       - name: Run Test Suite
         id: test
         if: success() || failure()

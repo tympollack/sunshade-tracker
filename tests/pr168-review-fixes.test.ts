@@ -457,7 +457,7 @@ describe('PR #168 Review Fixes & Cross-Project Move 304 Cache Invalidation', () 
       const { PATCH: tenantMePatch } = await import('@/app/api/v1/tenants/me/route');
       const { NextRequest } = await import('next/server');
 
-      let savedMetadata: any = {
+      const savedMetadata: any = {
         efficiency_dashboard_preferences: {
           sunshade: {
             schema_version: '1.0',

@@ -501,7 +501,7 @@ export async function PATCH(req: NextRequest) {
       'default';
     const cleanTenantSlug = rawTenantSlug.replace(/^@/, '').trim() || 'default';
 
-    let updatedDashboardPrefsMap = normalizeDashboardPrefsMap(
+    const updatedDashboardPrefsMap = normalizeDashboardPrefsMap(
       currentMeta.efficiency_dashboard_preferences
     );
     if ('efficiency_dashboard_preferences' in body) {

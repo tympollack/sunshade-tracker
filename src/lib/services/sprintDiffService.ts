@@ -249,7 +249,9 @@ export async function extractSnapshotItems(
       itemsQuery = itemsQuery.in('id', snapshot.committed_item_ids);
     }
 
-    let { data: itemsFromDb, error: itemsErr } = await itemsQuery;
+    const itemsRes = await itemsQuery;
+    let itemsFromDb = itemsRes.data;
+    const itemsErr = itemsRes.error;
     if (itemsErr && isMissingSprintIdColumnError(itemsErr)) {
       let fallbackQuery: any = supabaseAdmin
         .from('work_items')
@@ -475,7 +477,9 @@ export async function getSprintSnapshotDiff(
         itemsQuery = itemsQuery.is('deleted_at', null);
       }
 
-      let { data: allItems, error: itemsErr } = await itemsQuery;
+      const allItemsRes = await itemsQuery;
+      let allItems = allItemsRes.data;
+      const itemsErr = allItemsRes.error;
       if (itemsErr && isMissingSprintIdColumnError(itemsErr)) {
         let fallbackQuery: any = supabaseAdmin
           .from('work_items')

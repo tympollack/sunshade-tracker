@@ -273,7 +273,9 @@ export class SprintRelationalService {
 
       query = query.order('created_at', { ascending: false });
 
-      let { data, error } = await query;
+      const queryRes = await query;
+      let data = queryRes.data;
+      const error = queryRes.error;
       if (error) {
         return { data: null, error: error.message };
       }

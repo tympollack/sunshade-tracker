@@ -879,6 +879,7 @@ describe('FEAT-TRK-PORTFOLIO-SPRINT-INHERITANCE: Portfolio Sprint Inheritance', 
       vi.stubGlobal('fetch', fetchMock);
 
       const initialSprints: SprintDefinition[] = [];
+      // eslint-disable-next-line prefer-const -- assigned once after capture by the onInherited closure; const requires initializer
       let rerenderFn!: (ui: React.ReactElement) => void;
 
       const onInherited = vi.fn(async (inherited: SprintDefinition[]) => {
