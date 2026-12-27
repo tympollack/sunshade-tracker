@@ -299,7 +299,9 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
     }
   };
 
-  return (
+  if (typeof document === 'undefined') return null;
+
+  return createPortal(
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-xs animate-in fade-in duration-150"
       onClick={(e) => {
@@ -355,7 +357,7 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
             e.preventDefault();
             handleSubmit(false);
           }}
-          className="p-6 space-y-4 flex-1 min-h-0 overflow-y-auto overscroll-contain pb-6"
+          className="p-6 space-y-4 flex-1 min-h-0 overflow-y-auto overscroll-contain scrollbar-thin scrollbar-thumb-slate-700 scrollbar-thumb-hover-orange-500 scrollbar-track-transparent pb-6"
         >
           {/* Project Selector (Portfolio / All Projects mode) */}
           {isAllProjects && allProjects.length > 0 && (
@@ -634,6 +636,7 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
           </div>
         </form>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 };

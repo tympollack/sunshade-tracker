@@ -1,6 +1,8 @@
 'use client';
 
 import React, { useState, useEffect } from 'react';
+import { createPortal } from 'react-dom';
+import { useModalScrollLock } from '@/hooks/useModalScrollLock';
 import { AlertTriangle, ArrowRight, Loader2, Layers, CheckCircle2, X } from 'lucide-react';
 import { ProjectSettings, StatusDefinition, HierarchyLevel, WorkItem } from '@/types/tracker';
 
@@ -58,7 +60,9 @@ export function SchemaKeyCascadeModal({
     }
   }, [isOpen, orphanStatuses, orphanHierarchies, newSettings]);
 
-  if (!isOpen) return null;
+  useModalScrollLock(isOpen);
+
+  if (!isOpen || typeof document === 'undefined') return null;
 
   const totalAffectedItems =
     orphanStatuses.reduce((acc, curr) => acc + curr.items.length, 0) +
@@ -72,14 +76,17 @@ export function SchemaKeyCascadeModal({
     });
   };
 
-  return (
+  return createPortal(
     <div
       role="dialog"
       aria-modal="true"
       aria-labelledby="cascade-modal-title"
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm animate-in fade-in duration-200"
     >
-      <div className="w-full max-w-xl bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[85dvh]">
+      <div
+        data-modal-content="true"
+        className="w-full max-w-xl bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[85dvh]"
+      >
         {/* Header */}
         <div className="px-6 py-4 border-b border-slate-800 flex items-center justify-between bg-slate-950">
           <div className="flex items-center space-x-2.5">
@@ -107,7 +114,7 @@ export function SchemaKeyCascadeModal({
         </div>
 
         {/* Content Body */}
-        <form onSubmit={handleSubmit} className="p-6 space-y-6 overflow-y-auto custom-scrollbar flex-1">
+        <form onSubmit={handleSubmit} className="p-6 space-y-6 overflow-y-auto overscroll-contain custom-scrollbar flex-1">
           <div className="p-3.5 rounded-xl bg-amber-950/20 border border-amber-900/40 text-amber-200/90 text-xs leading-relaxed">
             The changes you are saving alter or remove keys that active work items currently depend on.
             Select a target replacement from the new schema for each affected key before persisting the schema.
@@ -242,6 +249,7 @@ export function SchemaKeyCascadeModal({
           </div>
         </form>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }

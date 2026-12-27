@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Calendar,
   X,
@@ -574,7 +575,9 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
       )
     : sortedLocalSprints;
 
-  return (
+  if (typeof document === 'undefined') return null;
+
+  return createPortal(
     <div
       role="dialog"
       aria-modal="true"
@@ -615,7 +618,7 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
         </div>
 
         {/* Content */}
-        <div className="p-6 overflow-y-auto space-y-6 flex-1 custom-scrollbar">
+        <div className="p-6 overflow-y-auto overscroll-contain space-y-6 flex-1 custom-scrollbar">
           {error && (
             <div className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-center space-x-2">
               <AlertCircle className="w-4 h-4 shrink-0 text-rose-400" />
@@ -1118,6 +1121,7 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
           </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 };

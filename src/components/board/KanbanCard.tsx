@@ -422,7 +422,7 @@ export const KanbanCard: React.FC<KanbanCardProps> = ({
       onDoubleClick={() => onEditItem?.(item)}
       data-testid={`kanban-card-${item.id}`}
       data-guard-rejected={isGuardRejected ? 'true' : undefined}
-      className={`w-full min-w-0 overflow-hidden relative p-2.5 rounded-lg border border-slate-800 bg-slate-900/90 transition-all space-y-1.5 shadow-sm group hover:border-slate-700 max-h-[380px] overflow-y-auto overscroll-contain custom-scrollbar ${
+      className={`w-full min-w-0 overflow-hidden relative p-2.5 rounded-lg border border-slate-800 bg-slate-900/90 transition-all space-y-1.5 shadow-sm group hover:border-slate-700 max-h-[380px] overflow-y-auto custom-scrollbar ${
         isCardImmutable || isReadOnly ? 'cursor-default' : 'cursor-grab active:cursor-grabbing'
       } ${
         isGuardRejected ? 'ring-2 ring-rose-500 border-rose-500/80 ' : ''

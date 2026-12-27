@@ -71,5 +71,10 @@ describe('BUG-TRK-BOARD-SCROLL, TASK-TRK-BOARD-RESPONSIVE-LAYOUT, and TASK-TRK-B
       expect(cssContent).toContain('overflow-x: hidden !important');
       expect(cssContent).toContain('max-height: none !important');
     });
+
+    it('removes unscoped global scrollbar rules from globals.css', () => {
+      expect(cssContent).not.toMatch(/^::-webkit-scrollbar/m);
+      expect(cssContent).not.toMatch(/^\*\s*\{[^}]*scrollbar-width/ms);
+    });
   });
 });
