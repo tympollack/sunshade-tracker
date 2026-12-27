@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Calendar,
   X,
@@ -574,7 +575,9 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
       )
     : sortedLocalSprints;
 
-  return (
+  if (typeof document === 'undefined') return null;
+
+  return createPortal(
     <div
       role="dialog"
       aria-modal="true"
@@ -1118,6 +1121,7 @@ export const ManageSprintsModal: React.FC<ManageSprintsModalProps> = ({
           </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 };

@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { ArrowRightCircle, CheckCircle2, X } from 'lucide-react';
 import { WorkItem } from '@/types/tracker';
 
@@ -34,11 +35,11 @@ export const CascadePromptModal: React.FC<CascadePromptModalProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, onCancel]);
 
-  if (!isOpen || !targetItem) return null;
+  if (!isOpen || !targetItem || typeof document === 'undefined') return null;
 
   const isChildrenAdvance = type === 'advance_children_to_in_progress';
 
-  return (
+  return createPortal(
     <div
       role="dialog"
       aria-modal="true"
@@ -147,6 +148,7 @@ export const CascadePromptModal: React.FC<CascadePromptModalProps> = ({
           </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 };

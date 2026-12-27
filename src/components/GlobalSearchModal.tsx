@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { createPortal } from 'react-dom';
 import { Search, X, Hash, User, Calendar, Layers, CornerDownLeft } from 'lucide-react';
 import { WorkItem, ProjectSettings } from '@/types/tracker';
 import { getHierarchyLevelColor } from '@/lib/hierarchy-colors';
@@ -24,17 +25,44 @@ export function GlobalSearchModal({
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const previousFocusedElementRef = useRef<HTMLElement | null>(null);
 
-  // Auto-focus input when opened
+  // Auto-focus input when opened and restore focus on close
   useEffect(() => {
     if (isOpen) {
+      previousFocusedElementRef.current =
+        typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
       setQuery('');
       setSelectedIndex(0);
-      setTimeout(() => {
+      const timer = setTimeout(() => {
         inputRef.current?.focus();
       }, 50);
+      return () => {
+        clearTimeout(timer);
+        const prev = previousFocusedElementRef.current;
+        previousFocusedElementRef.current = null;
+        if (prev && typeof prev.focus === 'function') {
+          try {
+            prev.focus();
+          } catch {}
+        }
+      };
     }
   }, [isOpen]);
+
+  // Capture-phase Escape so closing search does not dismiss underlying drawers/modals
+  useEffect(() => {
+    if (!isOpen || typeof window === 'undefined') return;
+    const handleGlobalEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleGlobalEscape, true);
+    return () => window.removeEventListener('keydown', handleGlobalEscape, true);
+  }, [isOpen, onClose]);
 
   // Filter items
   const filteredItems = useMemo(() => {
@@ -96,9 +124,9 @@ export function GlobalSearchModal({
     }
   }, [selectedIndex]);
 
-  if (!isOpen) return null;
+  if (!isOpen || typeof document === 'undefined') return null;
 
-  return (
+  return createPortal(
     <div
       role="dialog"
       aria-modal="true"
@@ -253,6 +281,7 @@ export function GlobalSearchModal({
           <span>{filteredItems.length} {filteredItems.length === 1 ? 'item' : 'items'}</span>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }

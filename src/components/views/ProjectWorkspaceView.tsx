@@ -5062,7 +5062,7 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
       />
 
       {/* Mobile Drawer Bottom Sheet (< 768px) */}
-      {selectedDrawerItem && (
+      {!isDesktopOrTablet && selectedDrawerItem && (
         <MobileItemBottomSheet
           item={selectedDrawerItem}
           isOpen={true}

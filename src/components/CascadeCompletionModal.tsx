@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { AlertTriangle, X, CheckCircle2 } from 'lucide-react';
 import { WorkItem } from '@/types/tracker';
 
@@ -36,9 +37,9 @@ export const CascadeCompletionModal: React.FC<CascadeCompletionModalProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, onCancel]);
 
-  if (!isOpen || !parentItem) return null;
+  if (!isOpen || !parentItem || typeof document === 'undefined') return null;
 
-  return (
+  return createPortal(
     <div
       role="dialog"
       aria-modal="true"
@@ -136,6 +137,7 @@ export const CascadeCompletionModal: React.FC<CascadeCompletionModalProps> = ({
           </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 };
