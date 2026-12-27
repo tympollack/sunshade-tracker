@@ -9,6 +9,8 @@ import {
 import { getVotarySentimentAction } from '@/app/actions/votaryActions';
 
 export interface VotarySentimentCardProps {
+  tenantSlug?: string;
+  itemId?: string;
   pollId?: string | null;
   patchworkPortId?: string | null;
   initialSummary?: VotaryStanceSummary | null;
@@ -16,13 +18,17 @@ export interface VotarySentimentCardProps {
 }
 
 export function VotarySentimentCard({
+  tenantSlug,
+  itemId,
   pollId,
   patchworkPortId,
   initialSummary = null,
   className = '',
 }: VotarySentimentCardProps) {
   const [summary, setSummary] = useState<VotaryStanceSummary | null>(initialSummary);
-  const [loading, setLoading] = useState<boolean>(!initialSummary && Boolean(pollId || patchworkPortId));
+  const [loading, setLoading] = useState<boolean>(
+    !initialSummary && Boolean(tenantSlug && itemId && (pollId || patchworkPortId))
+  );
   const [countdown, setCountdown] = useState<string>('');
 
   useEffect(() => {
@@ -31,7 +37,7 @@ export function VotarySentimentCard({
       setLoading(false);
       return;
     }
-    if (!pollId && !patchworkPortId) {
+    if (!tenantSlug || !itemId || (!pollId && !patchworkPortId)) {
       setSummary(null);
       setLoading(false);
       return;
@@ -40,7 +46,7 @@ export function VotarySentimentCard({
     let cancelled = false;
     setLoading(true);
 
-    getVotarySentimentAction({ pollId, patchworkPortId })
+    getVotarySentimentAction({ tenantSlug, itemId, pollId, patchworkPortId })
       .then((res) => {
         if (cancelled) return;
         if (res.success && res.found && res.summary) {
@@ -182,15 +188,15 @@ export function VotarySentimentCard({
         </div>
       )}
 
-      {/* Sample Count & MRP Margin of Error */}
+      {/* Sample Count & Sampling Margin of Error */}
       <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-slate-400 border-t border-slate-800/80 pt-2">
         <span className="inline-flex items-center gap-1" data-testid="votary-sample-count">
           <Users className="w-3 h-3 text-slate-500" />
           N = {summary.sampleCount.toLocaleString()}
         </span>
-        {summary.mrpMarginOfErrorPct !== null ? (
-          <span data-testid="votary-mrp-moe">
-            Census MRP MoE ±{summary.mrpMarginOfErrorPct.toFixed(1)}%
+        {summary.marginOfErrorPct !== null ? (
+          <span data-testid="votary-sampling-moe">
+            Est. Sampling MoE ±{summary.marginOfErrorPct.toFixed(1)}%
           </span>
         ) : (
           <span>No verified stances yet</span>

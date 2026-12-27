@@ -103,9 +103,11 @@ export async function getEntitySubscriptionStateAction(
     }
 
     let isMember = false;
+    let memberRole: string | null = null;
     if (user) {
       if (tenant.owner_id === user.id) {
         isMember = true;
+        memberRole = 'owner';
       } else {
         const { data: member, error: memberErr } = await supabaseAdmin
           .from('tenant_members')
@@ -121,8 +123,11 @@ export async function getEntitySubscriptionStateAction(
           };
         }
         isMember = Boolean(member);
+        memberRole = member?.role ?? null;
       }
     }
+
+    const canWriteSubscription = Boolean(user && isMember && memberRole !== 'viewer');
 
     if (!isPublic && !isMember) {
       return {
@@ -147,7 +152,7 @@ export async function getEntitySubscriptionStateAction(
       if (isMissingSubscriptionsSchemaError(countErr)) {
         return {
           success: true,
-          state: { ...emptyState, canSubscribe: Boolean(user && isMember) },
+          state: { ...emptyState, canSubscribe: canWriteSubscription },
           error: null,
         };
       }
@@ -190,7 +195,7 @@ export async function getEntitySubscriptionStateAction(
           ? existing.urgency_preference
           : 'TIER_2_DIGEST',
         subscribedEvents: normalizeEvents(existing?.subscribed_events),
-        canSubscribe: Boolean(user && isMember),
+        canSubscribe: canWriteSubscription,
       },
       error: null,
     };
@@ -272,6 +277,12 @@ export async function toggleEntitySubscriptionAction(
         return {
           success: false,
           error: 'Forbidden: You must be a workspace member to follow entities.',
+        };
+      }
+      if (member.role === 'viewer') {
+        return {
+          success: false,
+          error: 'Forbidden: Viewer role cannot modify subscriptions.',
         };
       }
     }

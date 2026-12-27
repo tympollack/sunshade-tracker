@@ -44,6 +44,7 @@ import { TransitionChecklist } from '@/components/work-items/TransitionChecklist
 import { MintAttestationBanner } from '@/components/work-items/MintAttestationBanner';
 import { FollowEntityButton } from '@/components/notifications/FollowEntityButton';
 import { VotarySentimentCard } from '@/components/votary/VotarySentimentCard';
+import { resolveVotaryLinkage } from '@/lib/services/votaryService';
 import {
   IngestConflictBanner,
   IngestConflictChip,
@@ -1365,14 +1366,18 @@ export function WorkItemInspectorDrawer({
         }}
       />
 
-      {(localMeta?.votary_poll_id || localMeta?.patchwork_port_id) && (
-        <VotarySentimentCard
-          pollId={typeof localMeta.votary_poll_id === 'string' ? localMeta.votary_poll_id : null}
-          patchworkPortId={
-            typeof localMeta.patchwork_port_id === 'string' ? localMeta.patchwork_port_id : null
-          }
-        />
-      )}
+      {(() => {
+        const linkage = resolveVotaryLinkage(localMeta);
+        if (!linkage.pollId && !linkage.patchworkPortId) return null;
+        return (
+          <VotarySentimentCard
+            tenantSlug={tenantSlug}
+            itemId={activeItem.id}
+            pollId={linkage.pollId}
+            patchworkPortId={linkage.patchworkPortId}
+          />
+        );
+      })()}
 
       <TransitionGuardWarningBanner
         item={{

@@ -27,7 +27,7 @@ export interface VotaryStanceSummary {
   equilibriumPct: number;
   skepticismPct: number;
   consensusSharePct: number;
-  mrpMarginOfErrorPct: number | null;
+  marginOfErrorPct: number | null;
   supermajorityReached: boolean;
   decree: VotaryDecreeSummary | null;
   hasCastStance: boolean;
@@ -44,8 +44,43 @@ export interface StanceDistributionResult {
   equilibriumPct: number;
   skepticismPct: number;
   consensusSharePct: number;
-  mrpMarginOfErrorPct: number | null;
+  marginOfErrorPct: number | null;
   supermajorityReached: boolean;
+}
+
+export interface VotaryLinkage {
+  pollId: string | null;
+  patchworkPortId: string | null;
+}
+
+function normalizeLinkageId(val: unknown): string | null {
+  if (typeof val === 'string' && val.trim()) return val.trim();
+  if (typeof val === 'number' && Number.isFinite(val)) return String(val);
+  return null;
+}
+
+/**
+ * Shared resolver extracting Valerie poll and PatchWork port linkage from work item metadata.
+ * Supports explicit `votary_poll_id`, ecosystem webhook items (`ecosystem_source: 'valerie'` + `poll_id`),
+ * and `patchwork_port_id`.
+ */
+export function resolveVotaryLinkage(metadata?: Record<string, any> | null): VotaryLinkage {
+  if (!metadata || typeof metadata !== 'object') {
+    return { pollId: null, patchworkPortId: null };
+  }
+  const explicitPollId = normalizeLinkageId(metadata.votary_poll_id);
+  const ecosystemSource =
+    typeof metadata.ecosystem_source === 'string'
+      ? metadata.ecosystem_source.trim().toLowerCase()
+      : '';
+  const webhookPollId =
+    ecosystemSource === 'valerie' ? normalizeLinkageId(metadata.poll_id) : null;
+  const patchworkPortId = normalizeLinkageId(metadata.patchwork_port_id);
+
+  return {
+    pollId: explicitPollId || webhookPollId,
+    patchworkPortId,
+  };
 }
 
 const BEDROCK_CONFIDENCE_THRESHOLD = 70;
@@ -53,8 +88,8 @@ const EQUILIBRIUM_CONFIDENCE_THRESHOLD = 40;
 const SUPERMAJORITY_PCT = 70;
 
 /**
- * Computes Census MRP-style bivariate stance distribution while honoring
- * Valerie's 24-hour blind commit lockbox. When any response has a future
+ * Computes bivariate stance distribution and simple-random-sample margin of error
+ * while honoring Valerie's 24-hour blind commit lockbox. When any response has a future
  * `locked_until`, stance percentages are withheld (all 0) until reveal.
  */
 export function computeVotaryStanceDistribution(
@@ -75,7 +110,8 @@ export function computeVotaryStanceDistribution(
   }
 
   const isLocked = latestLockMs > nowMs;
-  const mrpMarginOfErrorPct =
+  // Simple binomial worst-case sampling approximation (p=0.5, z=1.96); not Census MRP post-stratified.
+  const marginOfErrorPct =
     sampleCount > 0
       ? Number((1.96 * Math.sqrt(0.25 / sampleCount) * 100).toFixed(1))
       : null;
@@ -90,7 +126,7 @@ export function computeVotaryStanceDistribution(
       equilibriumPct: 0,
       skepticismPct: 0,
       consensusSharePct: 0,
-      mrpMarginOfErrorPct,
+      marginOfErrorPct,
       supermajorityReached: false,
     };
   }
@@ -121,11 +157,15 @@ export function computeVotaryStanceDistribution(
   const equilibriumPct = toPct(equilibrium);
   const skepticismPct = toPct(skepticism);
 
-  const computedConsensus = Math.max(bedrockSupportPct, bedrockDissentPct);
-  const consensusSharePct =
+  // Compare supermajority threshold using unrounded ratios so e.g. 142/203 (69.95%) never rounds up to pass.
+  const rawComputedConsensusPct = (Math.max(bedrockSupport, bedrockDissent) / sampleCount) * 100;
+  const rawConsensusSharePct =
     typeof decreeConsensusShare === 'number' && Number.isFinite(decreeConsensusShare)
-      ? Number((decreeConsensusShare <= 1 ? decreeConsensusShare * 100 : decreeConsensusShare).toFixed(1))
-      : computedConsensus;
+      ? decreeConsensusShare <= 1
+        ? decreeConsensusShare * 100
+        : decreeConsensusShare
+      : rawComputedConsensusPct;
+  const consensusSharePct = Number(rawConsensusSharePct.toFixed(1));
 
   return {
     sampleCount,
@@ -136,8 +176,8 @@ export function computeVotaryStanceDistribution(
     equilibriumPct,
     skepticismPct,
     consensusSharePct,
-    mrpMarginOfErrorPct,
-    supermajorityReached: consensusSharePct >= SUPERMAJORITY_PCT,
+    marginOfErrorPct,
+    supermajorityReached: rawConsensusSharePct >= SUPERMAJORITY_PCT,
   };
 }
 

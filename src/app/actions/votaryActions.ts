@@ -2,8 +2,11 @@
 
 import { createServiceClient as createCanopyServiceClient } from '@digitalcanopy/supabase/server';
 import { createServerClient } from '@/lib/supabase-server';
+import { supabaseAdmin } from '@/lib/db';
+import { fetchAllRows } from '@/lib/services/postgrest-pagination';
 import {
   computeVotaryStanceDistribution,
+  resolveVotaryLinkage,
   type VotaryStanceSummary,
 } from '@/lib/services/votaryService';
 
@@ -34,9 +37,13 @@ function isMissingValerieObjectError(err: any): boolean {
 
 /**
  * Resolves live Votary consensus & bivariate stance distribution strictly on the server.
+ * Requires authorized access to the owning tenant & linked work item so callers cannot
+ * probe arbitrary Valerie poll identifiers through the service-role client.
  * Never returns raw voter identifiers or locked blind-commit scores.
  */
 export async function getVotarySentimentAction(params: {
+  tenantSlug?: string | null;
+  itemId?: string | null;
   pollId?: string | null;
   patchworkPortId?: string | null;
 }): Promise<{
@@ -45,24 +52,126 @@ export async function getVotarySentimentAction(params: {
   summary: VotaryStanceSummary | null;
   error: string | null;
 }> {
-  const rawPollId = params.pollId?.trim() || null;
-  const rawPortId = params.patchworkPortId?.trim() || null;
+  const cleanTenantSlug = params.tenantSlug?.replace(/^@/, '').trim() || '';
+  const cleanItemId = params.itemId?.trim() || '';
 
-  if (!rawPollId && !rawPortId) {
-    return { success: true, found: false, summary: null, error: null };
+  if (!cleanTenantSlug || !cleanItemId) {
+    return {
+      success: false,
+      found: false,
+      summary: null,
+      error: 'Workspace and work item context are required to load Votary sentiment.',
+    };
   }
 
   try {
+    // 1. Resolve tenant & verify caller read access (public workspace OR authenticated member/owner)
+    const { data: tenant, error: tenantErr } = await supabaseAdmin
+      .from('tenants')
+      .select('id, slug, tier, owner_id, metadata')
+      .eq('slug', cleanTenantSlug)
+      .is('deleted_at', null)
+      .maybeSingle();
+
+    if (tenantErr || !tenant) {
+      return {
+        success: false,
+        found: false,
+        summary: null,
+        error: tenantErr?.message || `Workspace "@${cleanTenantSlug}" not found.`,
+      };
+    }
+
+    const isPublic =
+      tenant.slug === 'sunshade' ||
+      tenant.tier === 'demo' ||
+      Boolean(tenant.metadata?.is_public);
+
+    let user: any = null;
+    try {
+      const supabase = await createServerClient();
+      const authRes = await supabase?.auth?.getUser?.();
+      user = authRes?.data?.user ?? null;
+    } catch {
+      user = null;
+    }
+
+    let hasAccess = isPublic;
+    if (!hasAccess && user) {
+      if (tenant.owner_id === user.id) {
+        hasAccess = true;
+      } else {
+        const { data: member, error: memberErr } = await supabaseAdmin
+          .from('tenant_members')
+          .select('role')
+          .eq('tenant_id', tenant.id)
+          .eq('user_id', user.id)
+          .maybeSingle();
+        if (memberErr) {
+          return {
+            success: false,
+            found: false,
+            summary: null,
+            error: `Failed to verify workspace membership: ${memberErr.message}`,
+          };
+        }
+        hasAccess = Boolean(member);
+      }
+    }
+
+    if (!hasAccess) {
+      return {
+        success: false,
+        found: false,
+        summary: null,
+        error: 'Unauthorized: Access denied for this workspace.',
+      };
+    }
+
+    // 2. Load the work item strictly inside the authorized tenant and derive linkage server-side
+    const { data: item, error: itemErr } = await supabaseAdmin
+      .from('work_items')
+      .select('id, tenant_id, metadata')
+      .eq('id', cleanItemId)
+      .eq('tenant_id', tenant.id)
+      .is('deleted_at', null)
+      .maybeSingle();
+
+    if (itemErr) {
+      return {
+        success: false,
+        found: false,
+        summary: null,
+        error: `Failed to load work item linkage: ${itemErr.message}`,
+      };
+    }
+
+    if (!item) {
+      return {
+        success: false,
+        found: false,
+        summary: null,
+        error: 'Work item not found in workspace.',
+      };
+    }
+
+    const linkage = resolveVotaryLinkage(item.metadata);
+    let resolvedPollId = linkage.pollId;
+    const rawPortId = linkage.patchworkPortId;
+
+    if (!resolvedPollId && !rawPortId) {
+      return { success: true, found: false, summary: null, error: null };
+    }
+
     const valerie = getValerieServiceClient();
     if (!valerie) {
       return { success: true, found: false, summary: null, error: null };
     }
 
-    let resolvedPollId = rawPollId;
     let auditStatus: string | null = null;
     let resolvedPortId: string | null = rawPortId;
 
-    // 1. Resolve via valerie.ad_compliance_audits if linked by patchwork_port_id
+    // 3. Resolve via valerie.ad_compliance_audits if linked by patchwork_port_id
     if (rawPortId) {
       const { data: audit, error: auditErr } = await valerie
         .from('ad_compliance_audits')
@@ -97,7 +206,7 @@ export async function getVotarySentimentAction(params: {
       return { success: true, found: false, summary: null, error: null };
     }
 
-    // 2. Fetch poll metadata
+    // 4. Fetch poll metadata
     const { data: poll, error: pollErr } = await valerie
       .from('polls')
       .select('id, question_text, is_active')
@@ -120,11 +229,14 @@ export async function getVotarySentimentAction(params: {
       return { success: true, found: false, summary: null, error: null };
     }
 
-    // 3. Fetch responses (aggregate server-side; never return raw voter IDs)
-    const { data: responses, error: respErr } = await valerie
+    // 5. Fetch ALL responses paginated past PostgREST 1,000-row cap (never return raw voter IDs)
+    const responsesQuery = valerie
       .from('poll_responses')
-      .select('likert_score, confidence_score, locked_until')
-      .eq('poll_id', resolvedPollId);
+      .select('id, likert_score, confidence_score, locked_until')
+      .eq('poll_id', resolvedPollId)
+      .order('id', { ascending: true });
+
+    const { data: responses, error: respErr } = await fetchAllRows(responsesQuery);
 
     if (respErr) {
       return {
@@ -135,7 +247,7 @@ export async function getVotarySentimentAction(params: {
       };
     }
 
-    // 4. Fetch sealed sovereign decree if one exists
+    // 6. Fetch sealed sovereign decree if one exists
     const { data: decree, error: decreeErr } = await valerie
       .from('sovereign_decrees')
       .select('id, decree_title, calibrated_consensus_share, verified_citizen_count, merkle_root_hash, status')
@@ -157,28 +269,21 @@ export async function getVotarySentimentAction(params: {
       decree ? Number(decree.calibrated_consensus_share) : null
     );
 
-    // 5. Check whether authenticated caller has cast a stance
+    // 7. Check whether authenticated caller has cast a stance
     let isAuthenticated = false;
     let hasCastStance = false;
-    try {
-      const supabase = await createServerClient();
-      const authRes = await supabase?.auth?.getUser?.();
-      const user = authRes?.data?.user ?? null;
-      if (user?.id) {
-        isAuthenticated = true;
-        const { data: existingVote, error: voteErr } = await valerie
-          .from('poll_responses')
-          .select('id')
-          .eq('poll_id', resolvedPollId)
-          .eq('user_id', user.id)
-          .limit(1)
-          .maybeSingle();
-        if (!voteErr && existingVote) {
-          hasCastStance = true;
-        }
+    if (user?.id) {
+      isAuthenticated = true;
+      const { data: existingVote, error: voteErr } = await valerie
+        .from('poll_responses')
+        .select('id')
+        .eq('poll_id', resolvedPollId)
+        .eq('user_id', user.id)
+        .limit(1)
+        .maybeSingle();
+      if (!voteErr && existingVote) {
+        hasCastStance = true;
       }
-    } catch {
-      // Unauthenticated / non-cookie context
     }
 
     const decreeShareRaw = decree ? Number(decree.calibrated_consensus_share) : 0;

@@ -3,12 +3,32 @@ import { render, screen } from '@testing-library/react';
 import {
   computeVotaryStanceDistribution,
   formatLockboxCountdown,
+  resolveVotaryLinkage,
   type VotaryStanceSummary,
 } from '@/lib/services/votaryService';
 import { VotarySentimentCard } from '@/components/votary/VotarySentimentCard';
 
 describe('Votary Sentiment Service & Card', () => {
-  it('computes bivariate stance distribution and MRP margin of error accurately', () => {
+  it('resolves explicit votary_poll_id, Valerie ecosystem webhook poll_id, and patchwork_port_id', () => {
+    expect(resolveVotaryLinkage({ votary_poll_id: 'abc' })).toEqual({
+      pollId: 'abc',
+      patchworkPortId: null,
+    });
+    expect(resolveVotaryLinkage({ ecosystem_source: 'valerie', poll_id: '884' })).toEqual({
+      pollId: '884',
+      patchworkPortId: null,
+    });
+    expect(resolveVotaryLinkage({ ecosystem_source: 'patchwork', poll_id: '999' })).toEqual({
+      pollId: null,
+      patchworkPortId: null,
+    });
+    expect(resolveVotaryLinkage({ patchwork_port_id: 'port-42' })).toEqual({
+      pollId: null,
+      patchworkPortId: 'port-42',
+    });
+  });
+
+  it('computes bivariate stance distribution and sampling margin of error accurately', () => {
     const past = '2026-01-01T00:00:00.000Z';
     const responses = [
       { likert_score: 2, confidence_score: 90, locked_until: past },
@@ -31,7 +51,22 @@ describe('Votary Sentiment Service & Card', () => {
     expect(dist.equilibriumPct).toBe(10);
     expect(dist.skepticismPct).toBe(10);
     expect(dist.supermajorityReached).toBe(true);
-    expect(dist.mrpMarginOfErrorPct).toBeCloseTo(31.0, 1);
+    expect(dist.marginOfErrorPct).toBeCloseTo(31.0, 1);
+  });
+
+  it('tests supermajority threshold using unrounded ratios (142/203 = 69.95% must NOT pass)', () => {
+    const past = '2026-01-01T00:00:00.000Z';
+    const responses = [
+      ...Array.from({ length: 142 }, () => ({ likert_score: 2, confidence_score: 90, locked_until: past })),
+      ...Array.from({ length: 61 }, () => ({ likert_score: -2, confidence_score: 90, locked_until: past })),
+    ];
+
+    const dist = computeVotaryStanceDistribution(responses, new Date('2026-02-01T00:00:00.000Z').getTime());
+    expect(dist.bedrockSupportPct).toBe(70.0);
+    expect(dist.supermajorityReached).toBe(false);
+
+    const decreeBelow = computeVotaryStanceDistribution(responses, new Date('2026-02-01T00:00:00.000Z').getTime(), 0.6995);
+    expect(decreeBelow.supermajorityReached).toBe(false);
   });
 
   it('withholds stance percentages during active 24-hour blind commit lockbox', () => {
@@ -62,7 +97,7 @@ describe('Votary Sentiment Service & Card', () => {
       equilibriumPct: 10.0,
       skepticismPct: 5.0,
       consensusSharePct: 74.5,
-      mrpMarginOfErrorPct: 5.7,
+      marginOfErrorPct: 5.7,
       supermajorityReached: true,
       decree: {
         id: 'decree-1',
@@ -80,7 +115,7 @@ describe('Votary Sentiment Service & Card', () => {
 
     render(<VotarySentimentCard initialSummary={summary} />);
     expect(screen.getByTestId('votary-bedrock-support').textContent).toBe('74.5%');
-    expect(screen.getByTestId('votary-mrp-moe').textContent).toContain('±5.7%');
+    expect(screen.getByTestId('votary-sampling-moe').textContent).toContain('Est. Sampling MoE ±5.7%');
     expect(screen.getByTestId('votary-download-decree-btn')).toBeInTheDocument();
     expect(screen.getByTestId('votary-cast-stance-link')).toBeInTheDocument();
   });
@@ -100,7 +135,7 @@ describe('Votary Sentiment Service & Card', () => {
       equilibriumPct: 0,
       skepticismPct: 0,
       consensusSharePct: 0,
-      mrpMarginOfErrorPct: 28.3,
+      marginOfErrorPct: 28.3,
       supermajorityReached: false,
       decree: null,
       hasCastStance: true,

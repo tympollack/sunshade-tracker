@@ -17,6 +17,7 @@ import { WorkItemComments } from '@/components/WorkItemComments';
 import { getCommentCount } from '@/app/actions/commentActions';
 import { MintAttestationBanner } from '@/components/work-items/MintAttestationBanner';
 import { VotarySentimentCard } from '@/components/votary/VotarySentimentCard';
+import { resolveVotaryLinkage } from '@/lib/services/votaryService';
 import {
   IngestConflictBanner,
   getIngestConflicts,
@@ -218,6 +219,7 @@ export function WorkItemModal(props: WorkItemModalProps) {
           itemType={form.itemType}
           levelColor={form.levelColor}
           isLocked={form.isLocked}
+          isReadOnly={isReadOnly}
           activeTab={activeTab}
           onTabChange={setActiveTab}
           childCount={childItems.length}
@@ -372,20 +374,18 @@ export function WorkItemModal(props: WorkItemModalProps) {
                   props.onMintRetried?.(updatedItem);
                 }}
               />
-              {(form.metadata?.votary_poll_id || form.metadata?.patchwork_port_id) && (
-                <VotarySentimentCard
-                  pollId={
-                    typeof form.metadata.votary_poll_id === 'string'
-                      ? form.metadata.votary_poll_id
-                      : null
-                  }
-                  patchworkPortId={
-                    typeof form.metadata.patchwork_port_id === 'string'
-                      ? form.metadata.patchwork_port_id
-                      : null
-                  }
-                />
-              )}
+              {(() => {
+                const linkage = resolveVotaryLinkage(form.metadata);
+                if (!linkage.pollId && !linkage.patchworkPortId) return null;
+                return (
+                  <VotarySentimentCard
+                    tenantSlug={tenantSlug}
+                    itemId={item.id}
+                    pollId={linkage.pollId}
+                    patchworkPortId={linkage.patchworkPortId}
+                  />
+                );
+              })()}
               <ItemDetailsTab
                 item={item}
               title={form.title}

@@ -48,7 +48,12 @@ export function FollowEntityButton({
   const [isPending, setIsPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [mounted, setMounted] = useState(false);
-  const [coords, setCoords] = useState<{ top: number; right: number } | null>(null);
+  const [coords, setCoords] = useState<{
+    top?: number;
+    bottom?: number;
+    right: number;
+    maxHeight: number;
+  } | null>(null);
 
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
@@ -82,10 +87,25 @@ export function FollowEntityButton({
   const updatePosition = useCallback(() => {
     if (!triggerRef.current) return;
     const rect = triggerRef.current.getBoundingClientRect();
-    setCoords({
-      top: rect.bottom + 8,
-      right: Math.max(12, window.innerWidth - rect.right),
-    });
+    const pad = 12;
+    const gap = 8;
+    const spaceBelow = window.innerHeight - rect.bottom - gap - pad;
+    const spaceAbove = rect.top - gap - pad;
+    const right = Math.max(pad, window.innerWidth - rect.right);
+
+    if (spaceBelow < 260 && spaceAbove > spaceBelow) {
+      setCoords({
+        bottom: Math.max(pad, window.innerHeight - rect.top + gap),
+        right,
+        maxHeight: Math.max(160, spaceAbove),
+      });
+    } else {
+      setCoords({
+        top: Math.max(pad, rect.bottom + gap),
+        right,
+        maxHeight: Math.max(160, Math.min(window.innerHeight - pad * 2, spaceBelow)),
+      });
+    }
   }, []);
 
   useEffect(() => {
@@ -258,10 +278,12 @@ export function FollowEntityButton({
             data-testid="follow-entity-popover"
             style={{
               position: 'fixed',
-              top: coords ? `${coords.top}px` : undefined,
+              top: coords?.top !== undefined ? `${coords.top}px` : undefined,
+              bottom: coords?.bottom !== undefined ? `${coords.bottom}px` : undefined,
               right: coords ? `${coords.right}px` : undefined,
+              maxHeight: coords ? `${coords.maxHeight}px` : 'calc(100dvh - 24px)',
             }}
-            className="w-72 rounded-xl bg-slate-900 border border-slate-700/80 shadow-2xl z-[110] p-4 space-y-4 text-slate-100"
+            className="w-72 max-w-[calc(100vw-24px)] overflow-y-auto overscroll-contain rounded-xl bg-slate-900 border border-slate-700/80 shadow-2xl z-[110] p-4 space-y-4 text-slate-100"
           >
             <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-2.5">
               <div>

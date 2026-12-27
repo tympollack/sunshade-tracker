@@ -26,6 +26,7 @@ export interface WorkItemModalHeaderProps {
   itemType: string;
   levelColor: { hex: string; badgeBg: string; badgeText: string; badgeBorder: string };
   isLocked: boolean;
+  isReadOnly?: boolean;
   activeTab: 'details' | 'associated' | 'children' | 'comments' | 'activity';
   onTabChange: (tab: 'details' | 'associated' | 'children' | 'comments' | 'activity') => void;
   childCount: number;
@@ -46,6 +47,7 @@ export function WorkItemModalHeader({
   itemType,
   levelColor,
   isLocked,
+  isReadOnly = false,
   activeTab,
   onTabChange,
   childCount,
@@ -136,7 +138,7 @@ export function WorkItemModalHeader({
               tenantSlug={tenantSlug}
               scope="ITEM"
               targetId={item.id}
-              disabled={isLocked}
+              disabled={isReadOnly}
             />
           )}
           {/* Assist with Gemini Context Menu */}
