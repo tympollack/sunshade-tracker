@@ -1,7 +1,8 @@
 import type { EfficiencyDashboardSchema } from '@/types/efficiency-dashboard';
 import type { ReleaseNotesConfig } from '@/types/release-notes';
+import type { EfficiencyStatementConfig } from '@/lib/services/valueLedgerService';
 
-export type { EfficiencyDashboardSchema, ReleaseNotesConfig };
+export type { EfficiencyDashboardSchema, ReleaseNotesConfig, EfficiencyStatementConfig };
 
 export type LifecycleStage = 'unstarted' | 'execution' | 'verification' | 'staging' | 'terminal';
 
@@ -36,6 +37,7 @@ export const DEFAULT_LIVE_DASHBOARD_SETTINGS: LiveDashboardSettings = {
 export interface TenantSettings {
   live_dashboard_settings?: Partial<LiveDashboardSettings>;
   efficiency_dashboard_settings?: Partial<EfficiencyDashboardSchema>;
+  efficiency_statement?: Partial<EfficiencyStatementConfig>;
   velocity_conversion?: {
     default_hours_per_point?: number;
     [key: string]: any;
@@ -507,6 +509,7 @@ export interface ProjectSettings {
     enabled?: boolean;
     default_model?: 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite' | 'gemini-helium' | 'gemini-4-neon';
   };
+  efficiency_statement?: Partial<EfficiencyStatementConfig>;
   [key: string]: any;
 }
 

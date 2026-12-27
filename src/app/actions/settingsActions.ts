@@ -18,6 +18,13 @@ import {
   resolveEfficiencyDashboardConfig,
   validateEfficiencyDashboardSchema,
 } from '@/lib/efficiency-dashboard-schema';
+import {
+  buildSparseProjectEfficiencyOverride,
+  mergeEfficiencyConfigs,
+  type EfficiencyStatementConfig,
+} from '@/lib/services/valueLedgerService';
+import { EfficiencyStatementSchema } from '@/lib/project-settings-schema';
+import { buildTenantEfficiencyDefaults } from '@/lib/services/valueLedgerServer';
 
 export interface ProjectVelocityOverride {
   projectId: string;
@@ -323,7 +330,7 @@ export async function updateLiveDashboardSettingsAction(
     const cleanSlug = tenantSlug.replace(/^@/, '').trim();
     const { data: tenant, error: tenantErr } = await supabaseAdmin
       .from('tenants')
-      .select('id, slug, owner_id, settings')
+      .select('id, slug, owner_id, settings, metadata')
       .eq('slug', cleanSlug)
       .is('deleted_at', null)
       .maybeSingle();
@@ -544,7 +551,7 @@ export async function updateEfficiencyDashboardSchemaAction(
     const cleanSlug = tenantSlug.replace(/^@/, '').trim();
     const { data: tenant, error: tenantErr } = await supabaseAdmin
       .from('tenants')
-      .select('id, slug, owner_id, settings')
+      .select('id, slug, owner_id, settings, metadata')
       .eq('slug', cleanSlug)
       .is('deleted_at', null)
       .maybeSingle();
@@ -665,6 +672,331 @@ export async function updateEfficiencyDashboardSchemaAction(
       schema: fallbackSchema,
       resolved: fallbackResolved,
       error: err.message || 'Failed to update efficiency dashboard schema.',
+    };
+  }
+}
+
+export interface EfficiencyStatementConfigResult {
+  success: boolean;
+  config: EfficiencyStatementConfig;
+  workspaceDefaults: EfficiencyStatementConfig;
+  rawOverride: Partial<EfficiencyStatementConfig> | null;
+  projectStatuses: Array<{ id: string; label: string }>;
+  projectHierarchy: Array<{ type: string; label: string }>;
+  projects: Array<{ id: string; slug: string; name: string }>;
+  canEdit: boolean;
+  error: string | null;
+}
+
+/**
+ * Loads workspace default and optional project-level efficiency statement config.
+ */
+export async function getEfficiencyStatementConfigAction(
+  tenantSlug: string,
+  projectSlug?: string
+): Promise<EfficiencyStatementConfigResult> {
+  const defaults = mergeEfficiencyConfigs();
+  const emptyResult: EfficiencyStatementConfigResult = {
+    success: false,
+    config: defaults,
+    workspaceDefaults: defaults,
+    rawOverride: null,
+    projectStatuses: [],
+    projectHierarchy: [],
+    projects: [],
+    canEdit: false,
+    error: null,
+  };
+
+  try {
+    const cleanSlug = tenantSlug.replace(/^@/, '').trim();
+    const { data: tenant, error: tenantErr } = await supabaseAdmin
+      .from('tenants')
+      .select('id, slug, tier, owner_id, settings, metadata')
+      .eq('slug', cleanSlug)
+      .is('deleted_at', null)
+      .maybeSingle();
+
+    if (tenantErr || !tenant) {
+      return {
+        ...emptyResult,
+        error: tenantErr?.message || `Workspace "@${cleanSlug}" not found.`,
+      };
+    }
+
+    const isPublicWorkspace =
+      tenant.slug === 'sunshade' ||
+      tenant.tier === 'demo' ||
+      Boolean(tenant.metadata?.is_public);
+
+    let canEdit = false;
+    let user: any = null;
+    try {
+      const supabase = await createServerClient();
+      const authRes = await supabase?.auth?.getUser?.();
+      user = authRes?.data?.user ?? null;
+    } catch {
+      user = null;
+    }
+
+    if (user) {
+      if (tenant.owner_id === user.id) {
+        canEdit = !isPublicWorkspace || tenant.owner_id === user.id;
+      } else {
+        const { data: member, error: memberErr } = await supabaseAdmin
+          .from('tenant_members')
+          .select('role')
+          .eq('tenant_id', tenant.id)
+          .eq('user_id', user.id)
+          .maybeSingle();
+
+        if (!memberErr && member) {
+          canEdit = member.role !== 'viewer';
+        } else if (!isPublicWorkspace) {
+          return {
+            ...emptyResult,
+            error: 'Forbidden: You do not have membership access to this workspace.',
+          };
+        }
+      }
+    } else if (!isPublicWorkspace) {
+      return {
+        ...emptyResult,
+        error: 'Unauthorized: Session required to view private workspace settings.',
+      };
+    }
+
+    const { data: projectsData, error: projListErr } = await supabaseAdmin
+      .from('projects')
+      .select('id, slug, name, settings')
+      .eq('tenant_id', tenant.id)
+      .is('deleted_at', null)
+      .order('order_index', { ascending: true });
+
+    if (projListErr) {
+      return {
+        ...emptyResult,
+        error: `Failed to load projects: ${projListErr.message}`,
+      };
+    }
+
+    const allProjects = Array.isArray(projectsData) ? projectsData : [];
+    const workspaceDefaults = buildTenantEfficiencyDefaults(tenant);
+
+    const targetProject = projectSlug
+      ? allProjects.find((p: any) => p.slug === projectSlug.trim() || p.id === projectSlug.trim())
+      : undefined;
+
+    if (projectSlug && !targetProject) {
+      return {
+        ...emptyResult,
+        workspaceDefaults,
+        projects: allProjects.map((p: any) => ({ id: p.id, slug: p.slug, name: p.name })),
+        error: `Project "${projectSlug}" not found in workspace "@${cleanSlug}".`,
+      };
+    }
+
+    const rawProjectOverride = targetProject?.settings?.efficiency_statement ?? null;
+    const resolvedConfig = targetProject
+      ? mergeEfficiencyConfigs(tenant.settings?.efficiency_statement ?? null, rawProjectOverride)
+      : workspaceDefaults;
+
+    const projectStatuses = Array.isArray(targetProject?.settings?.statuses)
+      ? targetProject.settings.statuses.map((s: any) => ({
+          id: String(s.id),
+          label: String(s.label || s.id),
+        }))
+      : [];
+
+    const projectHierarchy = Array.isArray(targetProject?.settings?.hierarchy)
+      ? targetProject.settings.hierarchy.map((h: any) => ({
+          type: String(h.type),
+          label: String(h.label || h.type),
+        }))
+      : [];
+
+    return {
+      success: true,
+      config: resolvedConfig,
+      workspaceDefaults,
+      rawOverride: targetProject ? rawProjectOverride : (tenant.settings?.efficiency_statement ?? null),
+      projectStatuses,
+      projectHierarchy,
+      projects: allProjects.map((p: any) => ({ id: p.id, slug: p.slug, name: p.name })),
+      canEdit,
+      error: null,
+    };
+  } catch (err: any) {
+    return {
+      ...emptyResult,
+      error: err.message || 'Failed to load efficiency statement configuration.',
+    };
+  }
+}
+
+/**
+ * Persists efficiency statement formula config to tracker.tenants.settings (workspace defaults)
+ * or tracker.projects.settings (project override when projectSlug is supplied).
+ */
+export async function updateEfficiencyStatementConfigAction(
+  tenantSlug: string,
+  config: Partial<EfficiencyStatementConfig>,
+  projectSlug?: string
+): Promise<{ success: boolean; config?: EfficiencyStatementConfig; error: string | null }> {
+  try {
+    const supabase = await createServerClient();
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+
+    if (!user) {
+      return { success: false, error: 'Unauthorized: Session required to modify settings.' };
+    }
+
+    const cleanSlug = tenantSlug.replace(/^@/, '').trim();
+    const { data: tenant, error: tenantErr } = await supabaseAdmin
+      .from('tenants')
+      .select('id, slug, owner_id, settings, metadata')
+      .eq('slug', cleanSlug)
+      .is('deleted_at', null)
+      .maybeSingle();
+
+    if (tenantErr || !tenant) {
+      return { success: false, error: `Workspace "@${cleanSlug}" not found.` };
+    }
+
+    if (tenant.owner_id !== user.id) {
+      const { data: member, error: memberErr } = await supabaseAdmin
+        .from('tenant_members')
+        .select('role')
+        .eq('tenant_id', tenant.id)
+        .eq('user_id', user.id)
+        .maybeSingle();
+
+      if (memberErr || !member || member.role === 'viewer') {
+        return {
+          success: false,
+          error: 'Forbidden: You do not have permissions to edit efficiency configuration.',
+        };
+      }
+    }
+
+    const parsed = EfficiencyStatementSchema.safeParse(config);
+    if (!parsed.success) {
+      const msg = parsed.error.issues
+        .map((i) => `${i.path.join('.') || 'config'}: ${i.message}`)
+        .join('; ');
+      return {
+        success: false,
+        error: `Invalid efficiency configuration: ${msg}`,
+      };
+    }
+
+    const workspaceDefaults = buildTenantEfficiencyDefaults(tenant);
+    const normalized = mergeEfficiencyConfigs(
+      projectSlug ? workspaceDefaults : null,
+      parsed.data
+    );
+
+    if (projectSlug && projectSlug.trim()) {
+      const cleanProjSlug = projectSlug.trim();
+      const { data: projectList, error: projErr } = await supabaseAdmin
+        .from('projects')
+        .select('id, slug, settings')
+        .eq('tenant_id', tenant.id)
+        .is('deleted_at', null);
+
+      if (projErr) {
+        return {
+          success: false,
+          error: `Failed to resolve project "${cleanProjSlug}": ${projErr.message}`,
+        };
+      }
+
+      const project = (projectList || []).find(
+        (p: any) => p.slug === cleanProjSlug || p.id === cleanProjSlug
+      );
+
+      if (!project) {
+        return {
+          success: false,
+          error: `Project "${cleanProjSlug}" not found.`,
+        };
+      }
+
+      const payloadToSave = buildSparseProjectEfficiencyOverride(
+        workspaceDefaults,
+        parsed.data,
+        normalized
+      );
+
+      const nextProjectSettings = {
+        ...(project.settings || {}),
+        efficiency_statement: payloadToSave,
+      };
+
+      const { error: updateErr } = await supabaseAdmin
+        .from('projects')
+        .update({ settings: nextProjectSettings, updated_at: new Date().toISOString() })
+        .eq('id', project.id)
+        .eq('tenant_id', tenant.id);
+
+      if (updateErr) {
+        return {
+          success: false,
+          error: `Failed to save project efficiency config: ${updateErr.message}`,
+        };
+      }
+
+      try {
+        revalidatePath(`/${cleanSlug}/${cleanProjSlug}`);
+        revalidatePath(`/${cleanSlug}/settings/efficiency`);
+        revalidatePath(`/${cleanSlug}/settings/efficiency-config`);
+        revalidatePath(`/${cleanSlug}/statements`);
+      } catch {
+        // Safe catch outside request context
+      }
+
+      return { success: true, config: normalized, error: null };
+    }
+
+    const nextTenantSettings = {
+      ...(tenant.settings || {}),
+      efficiency_statement: {
+        baseline_hourly_rate: normalized.baseline_hourly_rate,
+        currency_symbol: normalized.currency_symbol,
+        work_unit_field: normalized.work_unit_field,
+        default_hours_per_unit: normalized.default_hours_per_unit,
+        platform_subscription_fee: normalized.platform_subscription_fee,
+        categories: normalized.categories,
+      },
+    };
+
+    const { error: updateErr } = await supabaseAdmin
+      .from('tenants')
+      .update({ settings: nextTenantSettings, updated_at: new Date().toISOString() })
+      .eq('id', tenant.id);
+
+    if (updateErr) {
+      return {
+        success: false,
+        error: `Failed to save workspace efficiency config: ${updateErr.message}`,
+      };
+    }
+
+    try {
+      revalidatePath(`/${cleanSlug}/settings/efficiency`);
+      revalidatePath(`/${cleanSlug}/settings/efficiency-config`);
+      revalidatePath(`/${cleanSlug}/statements`);
+    } catch {
+      // Safe catch outside request context
+    }
+
+    return { success: true, config: normalized, error: null };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err.message || 'Failed to update efficiency statement configuration.',
     };
   }
 }

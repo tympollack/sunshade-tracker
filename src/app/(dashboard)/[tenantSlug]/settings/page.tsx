@@ -851,6 +851,13 @@ export default function WorkspaceSettingsPage(props: PageProps) {
             </div>
             <div className="flex items-center space-x-2 self-start sm:self-center flex-shrink-0">
               <Link
+                href={`/${tenantSlug}/settings/efficiency-config`}
+                className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs flex items-center space-x-1.5 transition-colors"
+              >
+                <Settings className="w-3.5 h-3.5 text-emerald-400" />
+                <span>Configure Rules</span>
+              </Link>
+              <Link
                 href={`/${tenantSlug}/statements`}
                 className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs flex items-center space-x-1.5 transition-colors"
               >

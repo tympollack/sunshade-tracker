@@ -168,6 +168,7 @@ export async function GET(req: NextRequest) {
         ? 'weekly'
         : 'custom';
 
+    const projectSlug = searchParams.get('project_slug') || undefined;
     const forceRefresh = searchParams.get('force_refresh') === 'true';
     const format = searchParams.get('format');
     const ifNoneMatch = format === 'csv' ? null : req.headers.get('if-none-match');
@@ -176,6 +177,7 @@ export async function GET(req: NextRequest) {
       startDate,
       endDate,
       period,
+      projectSlug,
       periodMultiplier:
         periodParam === 'year'
           ? 12
