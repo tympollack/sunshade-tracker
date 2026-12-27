@@ -42,6 +42,9 @@ import { TransitionGuardWarningBanner } from '@/components/board/TransitionGuard
 import { InlineMutationErrorBanner } from '@/components/board/MutationErrorFeedback';
 import { TransitionChecklist } from '@/components/work-items/TransitionChecklist';
 import { MintAttestationBanner } from '@/components/work-items/MintAttestationBanner';
+import { FollowEntityButton } from '@/components/notifications/FollowEntityButton';
+import { VotarySentimentCard } from '@/components/votary/VotarySentimentCard';
+import { resolveVotaryLinkage } from '@/lib/services/votaryService';
 import {
   IngestConflictBanner,
   IngestConflictChip,
@@ -1363,6 +1366,19 @@ export function WorkItemInspectorDrawer({
         }}
       />
 
+      {(() => {
+        const linkage = resolveVotaryLinkage(localMeta);
+        if (!linkage.pollId && !linkage.patchworkPortId) return null;
+        return (
+          <VotarySentimentCard
+            tenantSlug={tenantSlug}
+            itemId={activeItem.id}
+            pollId={linkage.pollId}
+            patchworkPortId={linkage.patchworkPortId}
+          />
+        );
+      })()}
+
       <TransitionGuardWarningBanner
         item={{
           ...activeItem,
@@ -2084,6 +2100,15 @@ export function WorkItemInspectorDrawer({
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
+          {tenantSlug && activeItem?.id && (
+            <FollowEntityButton
+              tenantSlug={tenantSlug}
+              scope="ITEM"
+              targetId={activeItem.id}
+              disabled={isReadOnly}
+            />
+          )}
+
           {/* Copy Link */}
           <button
             type="button"

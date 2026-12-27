@@ -16,6 +16,8 @@ import { useModalScrollLock } from '@/hooks/useModalScrollLock';
 import { WorkItemComments } from '@/components/WorkItemComments';
 import { getCommentCount } from '@/app/actions/commentActions';
 import { MintAttestationBanner } from '@/components/work-items/MintAttestationBanner';
+import { VotarySentimentCard } from '@/components/votary/VotarySentimentCard';
+import { resolveVotaryLinkage } from '@/lib/services/votaryService';
 import {
   IngestConflictBanner,
   getIngestConflicts,
@@ -217,6 +219,7 @@ export function WorkItemModal(props: WorkItemModalProps) {
           itemType={form.itemType}
           levelColor={form.levelColor}
           isLocked={form.isLocked}
+          isReadOnly={isReadOnly}
           activeTab={activeTab}
           onTabChange={setActiveTab}
           childCount={childItems.length}
@@ -371,6 +374,18 @@ export function WorkItemModal(props: WorkItemModalProps) {
                   props.onMintRetried?.(updatedItem);
                 }}
               />
+              {(() => {
+                const linkage = resolveVotaryLinkage(form.metadata);
+                if (!linkage.pollId && !linkage.patchworkPortId) return null;
+                return (
+                  <VotarySentimentCard
+                    tenantSlug={tenantSlug}
+                    itemId={item.id}
+                    pollId={linkage.pollId}
+                    patchworkPortId={linkage.patchworkPortId}
+                  />
+                );
+              })()}
               <ItemDetailsTab
                 item={item}
               title={form.title}
