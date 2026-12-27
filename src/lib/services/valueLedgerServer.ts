@@ -7,12 +7,76 @@ import {
   computeEfficiencyMetrics,
   deriveEfficiencyPeriodKey,
   EfficiencyMetricsPayload,
+  EfficiencyStatementConfig,
   hasVerifiableArtifactProof,
   inspectFullUtcDayRange,
   isEfficiencyPeriodClosed,
   matchesIfNoneMatch,
+  mergeEfficiencyConfigs,
   resolveProjectCompletionStatuses,
 } from './valueLedgerService';
+
+/**
+ * Resolves the effective efficiency statement configuration by cascading:
+ *   DEFAULT_EFFICIENCY_STATEMENT_CONFIG -> tenant.settings.efficiency_statement
+ *   -> project.settings.efficiency_statement (when projectSlug is provided and
+ *   inherit_workspace_defaults !== false).
+ *
+ * Preserves soft-delete filtering and checks every Supabase { error }.
+ */
+export async function resolveEfficiencyConfig(
+  tenantSlug: string,
+  projectSlug?: string
+): Promise<EfficiencyStatementConfig> {
+  const cleanTenantSlug = (tenantSlug || '').replace(/^@/, '').trim();
+  if (!cleanTenantSlug) {
+    return mergeEfficiencyConfigs();
+  }
+
+  let tenantQuery: any = supabaseAdmin
+    .from('tenants')
+    .select('id, slug, settings')
+    .eq('slug', cleanTenantSlug);
+  if (typeof tenantQuery.is === 'function') {
+    tenantQuery = tenantQuery.is('deleted_at', null);
+  }
+  const { data: tenant, error: tenantErr } = await tenantQuery.maybeSingle();
+
+  if (tenantErr) {
+    throw new Error(
+      `Failed to resolve tenant efficiency config for "@${cleanTenantSlug}": ${tenantErr.message}`
+    );
+  }
+  if (!tenant) {
+    return mergeEfficiencyConfigs();
+  }
+
+  const tenantEffConfig = tenant.settings?.efficiency_statement ?? null;
+
+  if (!projectSlug || !projectSlug.trim()) {
+    return mergeEfficiencyConfigs(tenantEffConfig, null);
+  }
+
+  const cleanProjectSlug = projectSlug.trim();
+  let projectQuery: any = supabaseAdmin
+    .from('projects')
+    .select('id, slug, settings')
+    .eq('tenant_id', tenant.id)
+    .eq('slug', cleanProjectSlug);
+  if (typeof projectQuery.is === 'function') {
+    projectQuery = projectQuery.is('deleted_at', null);
+  }
+  const { data: project, error: projErr } = await projectQuery.maybeSingle();
+
+  if (projErr) {
+    throw new Error(
+      `Failed to resolve project efficiency config for "${cleanProjectSlug}": ${projErr.message}`
+    );
+  }
+
+  const projectEffConfig = project?.settings?.efficiency_statement ?? null;
+  return mergeEfficiencyConfigs(tenantEffConfig, projectEffConfig);
+}
 
 export interface GetEfficiencyOptions {
   startDate?: string;
@@ -79,11 +143,12 @@ export function computeEfficiencyConfigVersion(params: {
     });
 
   const canonical = JSON.stringify({
-    v: 1,
+    v: 2,
     tenantName: params.tenantName ?? '',
     tenantTier: params.tenantTier ?? '',
     rate: params.hourlyRate ?? 125,
     velocity: params.velocityFactor ?? '+18%',
+    efficiencyStatement: (params as any).efficiencyStatement ?? null,
     projects: canonicalProjects,
   });
 
@@ -546,6 +611,7 @@ export async function getTenantEfficiencyMetricsWithCache(
 
   // Resolve optional tenant-level valuation config overrides
   const rawRate =
+    tenant.settings?.efficiency_statement?.baseline_hourly_rate ??
     tenant.settings?.efficiency?.hourly_rate ??
     tenant.metadata?.efficiency?.hourly_rate;
   const hourlyRate =
@@ -567,7 +633,10 @@ export async function getTenantEfficiencyMetricsWithCache(
     velocityFactor,
     projects: projectList,
     projectCompletionMap,
-  });
+    ...(tenant.settings?.efficiency_statement
+      ? { efficiencyStatement: tenant.settings.efficiency_statement }
+      : {}),
+  } as any);
 
   // 4. Lightweight watermark + dirty-date check
   const watermarkState = await checkSourceWatermarkAndDirtyState(
