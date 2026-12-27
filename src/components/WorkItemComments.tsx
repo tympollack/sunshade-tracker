@@ -106,7 +106,7 @@ export function MarkdownRenderer({ content }: { content: string }) {
       }
 
       // 5. Normal text character
-      const nextSpecial = remaining.search(/[`*_\[]/);
+      const nextSpecial = remaining.search(/[`*_[]/);
       if (nextSpecial === -1) {
         tokens.push(remaining);
         break;

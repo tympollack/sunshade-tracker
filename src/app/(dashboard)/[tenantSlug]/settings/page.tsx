@@ -754,7 +754,7 @@ export default function WorkspaceSettingsPage(props: PageProps) {
                 Public Guest Access
               </h2>
             </div>
-            {Boolean(tenantInfo?.metadata?.is_public || tenantInfo?.tier === 'demo' || tenantInfo?.slug === 'sunshade') ? (
+            {tenantInfo?.metadata?.is_public || tenantInfo?.tier === 'demo' || tenantInfo?.slug === 'sunshade' ? (
               <span className="text-xs px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 font-semibold flex items-center space-x-1">
                 <Check className="w-3 h-3" />
                 <span>Publicly Accessible</span>
@@ -786,14 +786,14 @@ export default function WorkspaceSettingsPage(props: PageProps) {
               onClick={handleTogglePublic}
               disabled={isTogglingPublic || tenantInfo?.slug === 'sunshade' || tenantInfo?.tier === 'demo'}
               className={`w-11 h-6 flex items-center rounded-full p-1 transition-colors ${
-                Boolean(tenantInfo?.metadata?.is_public || tenantInfo?.tier === 'demo' || tenantInfo?.slug === 'sunshade')
+                tenantInfo?.metadata?.is_public || tenantInfo?.tier === 'demo' || tenantInfo?.slug === 'sunshade'
                   ? 'bg-emerald-500'
                   : 'bg-slate-700'
               } disabled:opacity-50`}
             >
               <div
                 className={`bg-white w-4 h-4 rounded-full shadow-md transform transition-transform ${
-                  Boolean(tenantInfo?.metadata?.is_public || tenantInfo?.tier === 'demo' || tenantInfo?.slug === 'sunshade')
+                  tenantInfo?.metadata?.is_public || tenantInfo?.tier === 'demo' || tenantInfo?.slug === 'sunshade'
                     ? 'translate-x-5'
                     : 'translate-x-0'
                 }`}

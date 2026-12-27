@@ -233,7 +233,7 @@ export async function authenticateApiKey(req: NextRequest): Promise<AuthResult> 
       };
     }
 
-    if (/[,\(\)"'\r\n\t]/.test(apiKey)) {
+    if (/[,()"'\r\n\t]/.test(apiKey)) {
       return {
         context: null,
         errorResponse: NextResponse.json(

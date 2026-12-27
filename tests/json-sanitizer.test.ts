@@ -17,7 +17,7 @@ describe('TASK-TRK-INGEST-ESCAPE-NORMALIZER: jsonSanitizer utility', () => {
         project_slug: 'core-app',
         message: 'Hello world',
         count: 42,
-        escaped: 'Quote: \" and backslash: \\ and newline: \n',
+        escaped: 'Quote: " and backslash: \\ and newline: \n',
         unicode: 'Check: \u0041',
       });
       expect(sanitizeJsonString(valid)).toBe(valid);

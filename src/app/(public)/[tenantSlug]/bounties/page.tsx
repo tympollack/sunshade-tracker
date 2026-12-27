@@ -1,5 +1,6 @@
 import React from 'react';
 import { headers } from 'next/headers';
+import Link from 'next/link';
 import { supabaseAdmin } from '@/lib/db';
 import {
   ShieldAlert,
@@ -65,12 +66,12 @@ export default async function PublicBountiesPage({ params }: PageProps) {
           <p className="text-sm text-slate-400 mb-6">
             {t('bounty.gateway.privateDescription', { tenantSlug }, locale)}
           </p>
-          <a
+          <Link
             href="/login"
             className="inline-flex items-center justify-center px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-medium text-sm transition-colors"
           >
             {t('bounty.gateway.signIn', undefined, locale)}
-          </a>
+          </Link>
         </div>
       </main>
     );

@@ -381,7 +381,7 @@ export async function getPortfolioHealthReport(
   // Track which projects actually participate in this sprint
   const participatingProjectIds = new Set<string>();
   try {
-    let sprintRowsQuery: any = supabaseAdmin
+    const sprintRowsQuery: any = supabaseAdmin
       .from('sprints')
       .select('project_id, name, id')
       .eq('tenant_id', tenant.id);

@@ -12,6 +12,7 @@ import { isAnalyticsRoute } from '@/components/NavToolsDropdown';
 function useSafePathname(): string | null {
   try {
     if (typeof NextNav.usePathname === 'function') {
+    // eslint-disable-next-line react-hooks/rules-of-hooks -- deliberate: renders outside App Router in tests; the typeof guard is stable per-runtime
       return NextNav.usePathname();
     }
   } catch {

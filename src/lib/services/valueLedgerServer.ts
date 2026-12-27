@@ -428,7 +428,7 @@ async function readMatchingSnapshot(
   endDate: string
 ): Promise<EfficiencyMetricsPayload | null> {
   try {
-    let q: any = service
+    const q: any = service
       .from('efficiency_statement_snapshots')
       .select('start_date, end_date, source_max_updated_at, payload, is_closed, computed_at')
       .eq('tenant_id', tenantId)

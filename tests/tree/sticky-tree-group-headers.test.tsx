@@ -597,7 +597,7 @@ describe('TASK-TRK-STICKY-TREE-GROUP-HEADERS', () => {
       }),
     ];
 
-    let resizeCallbacks: Array<() => void> = [];
+    const resizeCallbacks: Array<() => void> = [];
     const OriginalRO = globalThis.ResizeObserver;
     globalThis.ResizeObserver = class MockRO {
       private cb: () => void;

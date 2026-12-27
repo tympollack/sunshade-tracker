@@ -23,7 +23,7 @@ describe('TASK-TRK-EVENT-BRIDGES: Cross-Utility Webhook Dispatcher for Ecosystem
 
   function createMockSupabase(itemsStore: Map<string, any>) {
     return (table: string) => {
-      let currentFilter: { id?: string; external_ref_id?: string; slug?: string } = {};
+      const currentFilter: { id?: string; external_ref_id?: string; slug?: string } = {};
 
       const builder: any = {
         select: vi.fn(() => builder),

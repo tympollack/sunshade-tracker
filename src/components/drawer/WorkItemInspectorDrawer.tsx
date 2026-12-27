@@ -1608,7 +1608,7 @@ export function WorkItemInspectorDrawer({
   );
 
   const renderAgentPromptSpec = () =>
-    Boolean(localMeta.agent_prompt) ? (
+    localMeta.agent_prompt ? (
       <div className="space-y-1.5 pt-2 border-t border-slate-800/80">
         <div className="flex items-center justify-between">
           <label className="text-xs font-medium text-slate-400">

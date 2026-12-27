@@ -96,7 +96,7 @@ describe('FEAT-TRK-NOTIFICATIONS-DELTA-POLL: Delta Polling & 2-Minute Interval',
   });
 
   it('does not advance checkpoint when notifications list fetch fails on has_new', async () => {
-    let unreadCountResponse = { unread_count: 3, has_new: true, latest_at: '2026-09-19T10:02:00.000Z' };
+    const unreadCountResponse = { unread_count: 3, has_new: true, latest_at: '2026-09-19T10:02:00.000Z' };
     let failNotifications = false;
 
     const mockFetch = vi.fn().mockImplementation((url: string) => {

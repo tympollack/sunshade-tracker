@@ -10,7 +10,7 @@ vi.mock('@/lib/db', () => ({
   supabaseAdmin: {
     from: (table: string) => {
       const filters: Array<[string, any]> = [];
-      let isNullCols: string[] = [];
+      const isNullCols: string[] = [];
       let pendingUpdate: any = null;
       const builder: any = {
         select: () => builder,

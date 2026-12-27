@@ -10,7 +10,7 @@ let mockWorkItems: any[] = [];
 
 function createChainableQuery(rows: any[], tableName: string) {
   let filtered = [...rows];
-  let rangeBounds: [number, number] | null = null;
+  const rangeBounds: [number, number] | null = null;
   const resolveRows = () => {
     if (rangeBounds) {
       return filtered.slice(rangeBounds[0], rangeBounds[1] + 1);
