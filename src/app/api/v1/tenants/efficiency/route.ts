@@ -52,6 +52,7 @@ export async function GET(req: NextRequest) {
 
     const startDate = searchParams.get('start_date') || undefined;
     const endDate = searchParams.get('end_date') || undefined;
+    const projectSlug = searchParams.get('project_slug') || undefined;
     const forceRefresh = searchParams.get('force_refresh') === 'true';
     const format = searchParams.get('format');
     const ifNoneMatch = format === 'csv' ? null : req.headers.get('if-none-match');
@@ -60,6 +61,7 @@ export async function GET(req: NextRequest) {
       period,
       startDate,
       endDate,
+      projectSlug,
       forceRefresh,
       ifNoneMatch,
     });

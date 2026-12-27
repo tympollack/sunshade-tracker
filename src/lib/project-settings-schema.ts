@@ -78,6 +78,40 @@ export const RowColumnConfigSchema = z.object({
   views: z.array(z.enum(['tree', 'table'])).optional(),
 });
 
+export const EfficiencyStatementSchema = z
+  .object({
+    inherit_workspace_defaults: z.boolean().optional(),
+    baseline_hourly_rate: z.number().finite().positive().optional(),
+    currency_symbol: z.string().min(1).max(8).optional(),
+    work_unit_field: z.string().min(1).max(64).optional(),
+    default_hours_per_unit: z.number().finite().min(0).optional(),
+    platform_subscription_fee: z.number().finite().min(0).optional(),
+    categories: z
+      .array(
+        z
+          .object({
+            id: z.string().min(1),
+            label: z.string().min(1),
+            description: z.string().optional(),
+            hours_per_item: z.number().finite().min(0),
+            hourly_rate_override: z.number().finite().min(0).nullable().optional(),
+            formula: z.string().max(256).nullable().optional(),
+            match: z
+              .object({
+                item_types: z.array(z.string()).optional(),
+                statuses: z.array(z.string()).optional(),
+                metadata_tags: z
+                  .record(z.string(), z.union([z.string(), z.number(), z.boolean()]))
+                  .optional(),
+              })
+              .optional(),
+          })
+          .passthrough()
+      )
+      .optional(),
+  })
+  .passthrough();
+
 export const ProjectSettingsSchema = z
   .object({
     schema_version: z.string().optional().default('1.0'),
@@ -149,41 +183,7 @@ export const ProjectSettingsSchema = z
       .passthrough()
       .nullable()
       .optional(),
-    efficiency_statement: z
-      .object({
-        inherit_workspace_defaults: z.boolean().optional(),
-        baseline_hourly_rate: z.number().finite().positive().optional(),
-        currency_symbol: z.string().min(1).max(8).optional(),
-        work_unit_field: z.string().min(1).max(64).optional(),
-        default_hours_per_unit: z.number().finite().min(0).optional(),
-        platform_subscription_fee: z.number().finite().min(0).optional(),
-        categories: z
-          .array(
-            z
-              .object({
-                id: z.string().min(1),
-                label: z.string().min(1),
-                description: z.string().optional(),
-                hours_per_item: z.number().finite().min(0),
-                hourly_rate_override: z.number().finite().positive().nullable().optional(),
-                formula: z.string().max(256).nullable().optional(),
-                match: z
-                  .object({
-                    item_types: z.array(z.string()).optional(),
-                    statuses: z.array(z.string()).optional(),
-                    metadata_tags: z
-                      .record(z.string(), z.union([z.string(), z.number(), z.boolean()]))
-                      .optional(),
-                  })
-                  .optional(),
-              })
-              .passthrough()
-          )
-          .optional(),
-      })
-      .passthrough()
-      .nullable()
-      .optional(),
+    efficiency_statement: EfficiencyStatementSchema.nullable().optional(),
   })
   .passthrough();
 

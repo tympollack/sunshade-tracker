@@ -1,13 +1,19 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
   DEFAULT_EFFICIENCY_STATEMENT_CONFIG,
+  buildSparseProjectEfficiencyOverride,
   evaluateSafeFormula,
   mergeEfficiencyConfigs,
   matchesCategoryCriteria,
   calculateStatementMetrics,
   type EfficiencyStatementConfig,
 } from '@/lib/services/valueLedgerService';
-import { resolveEfficiencyConfig } from '@/lib/services/valueLedgerServer';
+import {
+  buildTenantEfficiencyDefaults,
+  getTenantEfficiencyMetricsWithCache,
+  resolveEfficiencyConfig,
+} from '@/lib/services/valueLedgerServer';
+import { EfficiencyStatementSchema } from '@/lib/project-settings-schema';
 import { supabaseAdmin } from '@/lib/db';
 
 vi.mock('@/lib/db', () => ({
@@ -254,6 +260,186 @@ describe('Cascading Efficiency Formula Resolver', () => {
       }));
 
       await expect(resolveEfficiencyConfig('acme')).rejects.toThrow('db down');
+    });
+  });
+
+  describe('PR #251 review fixes', () => {
+    it('preserves hourly_rate_override of 0 instead of reverting to baseline', () => {
+      const merged = mergeEfficiencyConfigs({
+        baseline_hourly_rate: 150,
+        categories: [
+          { id: 'non-billable', label: 'Internal Chore', hours_per_item: 2, hourly_rate_override: 0 },
+        ],
+      });
+      expect(merged.categories[0].hourly_rate_override).toBe(0);
+
+      const calc = calculateStatementMetrics(
+        [{ item_type: 'task', status: 'complete' }],
+        merged
+      );
+      expect(calc.categories[0].hourly_rate).toBe(0);
+      expect(calc.categories[0].realized_value).toBe(0);
+      expect(EfficiencyStatementSchema.safeParse(merged).success).toBe(true);
+    });
+
+    it('stores only sparse overridden fields when inherit_workspace_defaults is true', () => {
+      const ws = mergeEfficiencyConfigs({
+        baseline_hourly_rate: 150,
+        currency_symbol: '$',
+        work_unit_field: 'story_points',
+        default_hours_per_unit: 2,
+        platform_subscription_fee: 0,
+        categories: [{ id: 'base', label: 'Base', hours_per_item: 1 }],
+      });
+      const submitted: EfficiencyStatementConfig = {
+        ...ws,
+        inherit_workspace_defaults: true,
+        baseline_hourly_rate: 210,
+      };
+      const sparse = buildSparseProjectEfficiencyOverride(ws, submitted, submitted);
+      expect(sparse).toEqual({
+        inherit_workspace_defaults: true,
+        baseline_hourly_rate: 210,
+      });
+    });
+
+    it('preserves legacy settings.efficiency.hourly_rate when efficiency_statement omits it', () => {
+      const defaults = buildTenantEfficiencyDefaults({
+        settings: { efficiency: { hourly_rate: 195 } },
+      });
+      expect(defaults.baseline_hourly_rate).toBe(195);
+    });
+
+    it('rejects formulas over 256 chars and work_unit_field over 64 chars via Zod', () => {
+      const invalid = EfficiencyStatementSchema.safeParse({
+        work_unit_field: 'x'.repeat(65),
+        categories: [{ id: 'c1', label: 'Too long', hours_per_item: 1, formula: '1+'.repeat(130) + '1' }],
+      });
+      expect(invalid.success).toBe(false);
+    });
+
+    it('applies custom project rules, overrides, currency, and fees in getTenantEfficiencyMetricsWithCache', async () => {
+      const nowIso = new Date().toISOString();
+      (supabaseAdmin.from as any).mockImplementation((table: string) => {
+        if (table === 'tenants') {
+          return {
+            select: () => ({
+              eq: () => ({
+                is: () => ({
+                  maybeSingle: async () => ({
+                    data: {
+                      id: 't-1',
+                      name: 'Acme',
+                      slug: 'acme',
+                      tier: 'Pro',
+                      created_at: '2026-01-01T00:00:00.000Z',
+                      settings: {
+                        efficiency_statement: {
+                          baseline_hourly_rate: 100,
+                          currency_symbol: '€',
+                          platform_subscription_fee: 25,
+                          categories: [
+                            {
+                              id: 'bugs',
+                              label: 'Resolved Bugs',
+                              hours_per_item: 2,
+                              match: { item_types: ['bug'], statuses: ['resolved'] },
+                            },
+                          ],
+                        },
+                      },
+                      metadata: {},
+                    },
+                    error: null,
+                  }),
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'projects') {
+          return {
+            select: () => ({
+              eq: () => ({
+                is: () => ({
+                  order: () =>
+                    Promise.resolve({
+                      data: [
+                        {
+                          id: 'p-1',
+                          slug: 'core',
+                          name: 'Core',
+                          settings: {
+                            efficiency_statement: {
+                              inherit_workspace_defaults: true,
+                              baseline_hourly_rate: 200,
+                            },
+                          },
+                        },
+                      ],
+                      error: null,
+                    }),
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'work_items') {
+          return {
+            select: () => ({
+              eq: () => ({
+                is: () => ({
+                  order: () =>
+                    Promise.resolve({
+                      data: [
+                        {
+                          id: 'w-1',
+                          project_id: 'p-1',
+                          item_type: 'bug',
+                          status: 'resolved',
+                          created_at: nowIso,
+                          updated_at: nowIso,
+                          metadata: { completed_at: nowIso },
+                        },
+                      ],
+                      error: null,
+                    }),
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'audit_logs') {
+          return {
+            select: () => ({
+              eq: () => ({
+                in: () => ({
+                  order: () => Promise.resolve({ data: [], error: null }),
+                }),
+              }),
+            }),
+          };
+        }
+        return {
+          upsert: async () => ({ error: null }),
+        };
+      });
+
+      const res = await getTenantEfficiencyMetricsWithCache('acme', {
+        period: 'month',
+        startDate: nowIso.slice(0, 7) + '-01T00:00:00.000Z',
+        endDate: nowIso,
+      });
+
+      expect(res.payload).not.toBeNull();
+      expect(res.payload!.itemizedYields).toHaveLength(1);
+      expect(res.payload!.itemizedYields[0].frictionPoint).toBe('Resolved Bugs');
+      expect(res.payload!.itemizedYields[0].hoursReclaimed).toBe(2);
+      expect(res.payload!.itemizedYields[0].ratePerHour).toBe(200);
+      expect(res.payload!.kpis.grossRealizedValue).toBe(400);
+      expect(res.payload!.kpis.platformSubscriptionFee).toBe(25);
+      expect(res.payload!.kpis.netRealizedSavings).toBe(375);
+      expect(res.payload!.kpis.currencySymbol).toBe('€');
     });
   });
 });

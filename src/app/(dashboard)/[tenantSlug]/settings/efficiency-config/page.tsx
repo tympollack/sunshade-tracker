@@ -6,11 +6,7 @@ import { useSearchParams, useRouter } from 'next/navigation';
 import { ArrowLeft, Sliders, Loader2, AlertCircle } from 'lucide-react';
 import { SunShadeLogo } from '@/components/SunShadeLogo';
 import { EfficiencyRuleEditor } from '@/components/settings/EfficiencyRuleEditor';
-import {
-  getEfficiencyStatementConfigAction,
-  updateEfficiencyStatementConfigAction,
-  type EfficiencyStatementConfigResult,
-} from '@/app/actions/settingsActions';
+import type { EfficiencyStatementConfigResult } from '@/app/actions/settingsActions';
 import type { EfficiencyStatementConfig } from '@/lib/services/valueLedgerService';
 
 function EfficiencyConfigPageInner({ tenantSlug }: { tenantSlug: string }) {
@@ -25,15 +21,35 @@ function EfficiencyConfigPageInner({ tenantSlug }: { tenantSlug: string }) {
   const loadConfig = useCallback(async () => {
     setLoading(true);
     setLoadError(null);
-    const res = await getEfficiencyStatementConfigAction(
-      tenantSlug,
-      selectedProject || undefined
-    );
-    if (!res.success && res.error) {
-      setLoadError(res.error);
+    try {
+      const params = new URLSearchParams({ tenant_slug: tenantSlug });
+      if (selectedProject) params.set('project_slug', selectedProject);
+      const res = await fetch(`/api/v1/tenants/efficiency-config?${params.toString()}`, {
+        headers: { 'x-tenant-slug': tenantSlug },
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) {
+        setLoadError(json?.error || `Failed to load efficiency configuration (${res.status}).`);
+        setState(null);
+      } else {
+        setState({
+          success: true,
+          config: json.config,
+          workspaceDefaults: json.workspaceDefaults,
+          rawOverride: json.rawOverride ?? null,
+          projectStatuses: json.projectStatuses || [],
+          projectHierarchy: json.projectHierarchy || [],
+          projects: json.projects || [],
+          canEdit: Boolean(json.canEdit),
+          error: null,
+        });
+      }
+    } catch (err: any) {
+      setLoadError(err?.message || 'Failed to load efficiency configuration.');
+      setState(null);
+    } finally {
+      setLoading(false);
     }
-    setState(res);
-    setLoading(false);
   }, [tenantSlug, selectedProject]);
 
   useEffect(() => {
@@ -48,15 +64,26 @@ function EfficiencyConfigPageInner({ tenantSlug }: { tenantSlug: string }) {
   };
 
   const handleSave = async (config: EfficiencyStatementConfig) => {
-    const result = await updateEfficiencyStatementConfigAction(
-      tenantSlug,
-      config,
-      selectedProject || undefined
-    );
-    if (result.success) {
-      await loadConfig();
+    const res = await fetch('/api/v1/tenants/efficiency-config', {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-tenant-slug': tenantSlug,
+      },
+      body: JSON.stringify({
+        project_slug: selectedProject || undefined,
+        config,
+      }),
+    });
+    const json = await res.json().catch(() => null);
+    if (!res.ok || !json?.success) {
+      return {
+        success: false,
+        error: json?.error || `Failed to save efficiency configuration (${res.status}).`,
+      };
     }
-    return result;
+    await loadConfig();
+    return { success: true, error: null };
   };
 
   return (

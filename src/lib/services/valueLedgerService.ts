@@ -274,7 +274,7 @@ function sanitizeCategoryRule(raw: any, index: number, defaultHours: number): Ef
       ? null
       : typeof raw.hourly_rate_override === 'number' &&
         Number.isFinite(raw.hourly_rate_override) &&
-        raw.hourly_rate_override > 0
+        raw.hourly_rate_override >= 0
       ? raw.hourly_rate_override
       : null;
 
@@ -287,6 +287,57 @@ function sanitizeCategoryRule(raw: any, index: number, defaultHours: number): Ef
     formula: typeof raw.formula === 'string' && raw.formula.trim() ? raw.formula.trim() : null,
     match,
   };
+}
+
+/**
+ * Builds a sparse project-level override containing only fields that differ
+ * from the effective workspace defaults when `inherit_workspace_defaults !== false`.
+ * Prevents project saves from freezing inherited workspace defaults.
+ */
+export function buildSparseProjectEfficiencyOverride(
+  workspaceDefaults: EfficiencyStatementConfig,
+  submitted: Partial<EfficiencyStatementConfig>,
+  normalized: EfficiencyStatementConfig
+): Partial<EfficiencyStatementConfig> {
+  if (submitted.inherit_workspace_defaults === false) {
+    return {
+      inherit_workspace_defaults: false,
+      baseline_hourly_rate: normalized.baseline_hourly_rate,
+      currency_symbol: normalized.currency_symbol,
+      work_unit_field: normalized.work_unit_field,
+      default_hours_per_unit: normalized.default_hours_per_unit,
+      platform_subscription_fee: normalized.platform_subscription_fee,
+      categories: normalized.categories,
+    };
+  }
+
+  const sparse: Partial<EfficiencyStatementConfig> = {
+    inherit_workspace_defaults: true,
+  };
+
+  if (normalized.baseline_hourly_rate !== workspaceDefaults.baseline_hourly_rate) {
+    sparse.baseline_hourly_rate = normalized.baseline_hourly_rate;
+  }
+  if (normalized.currency_symbol !== workspaceDefaults.currency_symbol) {
+    sparse.currency_symbol = normalized.currency_symbol;
+  }
+  if (normalized.work_unit_field !== workspaceDefaults.work_unit_field) {
+    sparse.work_unit_field = normalized.work_unit_field;
+  }
+  if (normalized.default_hours_per_unit !== workspaceDefaults.default_hours_per_unit) {
+    sparse.default_hours_per_unit = normalized.default_hours_per_unit;
+  }
+  if (normalized.platform_subscription_fee !== workspaceDefaults.platform_subscription_fee) {
+    sparse.platform_subscription_fee = normalized.platform_subscription_fee;
+  }
+
+  const sameCategories =
+    JSON.stringify(normalized.categories) === JSON.stringify(workspaceDefaults.categories);
+  if (!sameCategories) {
+    sparse.categories = normalized.categories;
+  }
+
+  return sparse;
 }
 
 /**
@@ -512,6 +563,7 @@ export interface EfficiencySummaryKPIs {
   totalItemsCount: number;
   totalHoursReclaimed: number;
   hourlyRate: number;
+  currencySymbol?: string;
   velocityFactor: string;
   grossRealizedValue: number;
   platformSubscriptionFee: number;
@@ -1081,10 +1133,10 @@ export function formatEfficiencyStatementCSV(payload: EfficiencyMetricsPayload):
     ['Total Work Items', String(payload.kpis.totalItemsCount)],
     ['Hours Reclaimed', `${payload.kpis.totalHoursReclaimed} hrs`],
     ['Velocity Factor', payload.kpis.velocityFactor],
-    ['Hourly Valuation Baseline', `$${payload.kpis.hourlyRate.toFixed(2)}/hr`],
-    ['Gross Realized Value', `$${payload.kpis.grossRealizedValue.toFixed(2)}`],
-    ['Platform Subscription Fee', `$${payload.kpis.platformSubscriptionFee.toFixed(2)}`],
-    ['Net Realized Savings', `$${payload.kpis.netRealizedSavings.toFixed(2)}`],
+    ['Hourly Valuation Baseline', `${payload.kpis.currencySymbol || '$'}${payload.kpis.hourlyRate.toFixed(2)}/hr`],
+    ['Gross Realized Value', `${payload.kpis.currencySymbol || '$'}${payload.kpis.grossRealizedValue.toFixed(2)}`],
+    ['Platform Subscription Fee', `${payload.kpis.currencySymbol || '$'}${payload.kpis.platformSubscriptionFee.toFixed(2)}`],
+    ['Net Realized Savings', `${payload.kpis.currencySymbol || '$'}${payload.kpis.netRealizedSavings.toFixed(2)}`],
     [],
     ['Itemized Yield Breakdown'],
     ['Friction Point', 'Metric', 'Hours Reclaimed', 'Hourly Rate', 'Realized Value', 'Description'],
@@ -1092,8 +1144,8 @@ export function formatEfficiencyStatementCSV(payload: EfficiencyMetricsPayload):
       yieldItem.frictionPoint,
       yieldItem.metric,
       `${yieldItem.hoursReclaimed} hrs`,
-      `$${yieldItem.ratePerHour.toFixed(2)}/hr`,
-      `$${yieldItem.realizedValue.toFixed(2)}`,
+      `${payload.kpis.currencySymbol || '$'}${yieldItem.ratePerHour.toFixed(2)}/hr`,
+      `${payload.kpis.currencySymbol || '$'}${yieldItem.realizedValue.toFixed(2)}`,
       yieldItem.description,
     ]),
     [],

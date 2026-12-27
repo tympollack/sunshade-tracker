@@ -76,6 +76,8 @@ export function EfficiencyRuleEditor({
   const [error, setError] = useState<string | null>(null);
   const [previewCountInput, setPreviewCountInput] = useState<number>(1);
   const [tagDrafts, setTagDrafts] = useState<Record<string, { key: string; value: string }>>({});
+  const [statusDrafts, setStatusDrafts] = useState<Record<string, string>>({});
+  const [itemTypeDrafts, setItemTypeDrafts] = useState<Record<string, string>>({});
 
   const effectivePreviewConfig = useMemo(() => {
     if (scope === 'project' && config.inherit_workspace_defaults && workspaceDefaults) {
@@ -517,19 +519,26 @@ export function EfficiencyRuleEditor({
                       ) : (
                         <input
                           type="text"
-                          value={(cat.match?.statuses || []).join(', ')}
+                          value={
+                            Object.prototype.hasOwnProperty.call(statusDrafts, cat.id)
+                              ? statusDrafts[cat.id]
+                              : (cat.match?.statuses || []).join(', ')
+                          }
                           disabled={readOnly}
-                          onChange={(e) =>
+                          data-testid={`category-statuses-input-${idx}`}
+                          onChange={(e) => {
+                            const raw = e.target.value;
+                            setStatusDrafts((prev) => ({ ...prev, [cat.id]: raw }));
                             updateCategory(idx, {
                               match: {
                                 ...(cat.match || {}),
-                                statuses: e.target.value
+                                statuses: raw
                                   .split(',')
                                   .map((s) => s.trim())
                                   .filter(Boolean),
                               },
-                            })
-                          }
+                            });
+                          }}
                           placeholder="e.g. complete, resolved"
                           className="w-full px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-xs font-mono text-slate-200 focus:outline-none focus:border-emerald-500"
                         />
@@ -564,19 +573,26 @@ export function EfficiencyRuleEditor({
                       ) : (
                         <input
                           type="text"
-                          value={(cat.match?.item_types || []).join(', ')}
+                          value={
+                            Object.prototype.hasOwnProperty.call(itemTypeDrafts, cat.id)
+                              ? itemTypeDrafts[cat.id]
+                              : (cat.match?.item_types || []).join(', ')
+                          }
                           disabled={readOnly}
-                          onChange={(e) =>
+                          data-testid={`category-item-types-input-${idx}`}
+                          onChange={(e) => {
+                            const raw = e.target.value;
+                            setItemTypeDrafts((prev) => ({ ...prev, [cat.id]: raw }));
                             updateCategory(idx, {
                               match: {
                                 ...(cat.match || {}),
-                                item_types: e.target.value
+                                item_types: raw
                                   .split(',')
                                   .map((t) => t.trim())
                                   .filter(Boolean),
                               },
-                            })
-                          }
+                            });
+                          }}
                           placeholder="e.g. story, task, bug"
                           className="w-full px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-xs font-mono text-slate-200 focus:outline-none focus:border-emerald-500"
                         />

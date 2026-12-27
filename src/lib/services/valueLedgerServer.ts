@@ -3,18 +3,53 @@ import { supabaseAdmin } from '@/lib/db';
 import { fetchAllRows } from './postgrest-pagination';
 import {
   buildEfficiencyCacheControl,
+  calculateStatementMetrics,
   COMPLETION_STATUSES as DEFAULT_COMPLETION_STATUSES,
   computeEfficiencyMetrics,
   deriveEfficiencyPeriodKey,
+  ECOSYSTEM_NOTE,
   EfficiencyMetricsPayload,
   EfficiencyStatementConfig,
   hasVerifiableArtifactProof,
   inspectFullUtcDayRange,
   isEfficiencyPeriodClosed,
+  type ItemizedYield,
   matchesIfNoneMatch,
   mergeEfficiencyConfigs,
   resolveProjectCompletionStatuses,
 } from './valueLedgerService';
+
+/**
+ * Extracts legacy workspace hourly rate if `efficiency_statement.baseline_hourly_rate` is unset.
+ */
+export function resolveLegacyTenantEfficiencyRate(tenant: any): number | undefined {
+  const raw =
+    tenant?.settings?.efficiency?.hourly_rate ??
+    tenant?.metadata?.efficiency?.hourly_rate;
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : undefined;
+}
+
+/**
+ * Builds effective workspace default efficiency statement config while honoring
+ * legacy `settings.efficiency.hourly_rate` / `metadata.efficiency.hourly_rate`.
+ */
+export function buildTenantEfficiencyDefaults(tenant: any): EfficiencyStatementConfig {
+  const rawStatement = tenant?.settings?.efficiency_statement ?? null;
+  const legacyRate = resolveLegacyTenantEfficiencyRate(tenant);
+  const seeded =
+    rawStatement && typeof rawStatement === 'object'
+      ? {
+          ...rawStatement,
+          ...(rawStatement.baseline_hourly_rate === undefined && legacyRate !== undefined
+            ? { baseline_hourly_rate: legacyRate }
+            : {}),
+        }
+      : legacyRate !== undefined
+      ? { baseline_hourly_rate: legacyRate }
+      : null;
+
+  return mergeEfficiencyConfigs(seeded, null);
+}
 
 /**
  * Resolves the effective efficiency statement configuration by cascading:
@@ -51,10 +86,10 @@ export async function resolveEfficiencyConfig(
     return mergeEfficiencyConfigs();
   }
 
-  const tenantEffConfig = tenant.settings?.efficiency_statement ?? null;
+  const tenantEffConfig = buildTenantEfficiencyDefaults(tenant);
 
   if (!projectSlug || !projectSlug.trim()) {
-    return mergeEfficiencyConfigs(tenantEffConfig, null);
+    return tenantEffConfig;
   }
 
   const cleanProjectSlug = projectSlug.trim();
@@ -84,6 +119,7 @@ export interface GetEfficiencyOptions {
   period?: 'monthly' | 'all-time' | 'month' | 'quarter' | 'year' | 'week' | 'weekly' | 'custom';
   periodMultiplier?: number;
   periodLabel?: string;
+  projectSlug?: string;
   forceRefresh?: boolean;
   ifNoneMatch?: string | null;
 }
@@ -128,6 +164,8 @@ export function computeEfficiencyConfigVersion(params: {
   tenantTier?: string;
   hourlyRate?: number;
   velocityFactor?: string;
+  projectSlug?: string;
+  efficiencyStatement?: any;
   projects: Array<{ id: string; ledger_mode?: string; settings?: any }>;
   projectCompletionMap: Map<string, Set<string>>;
 }): string {
@@ -139,16 +177,24 @@ export function computeEfficiencyConfigVersion(params: {
       const statuses = Array.from(
         params.projectCompletionMap.get(proj.id) || DEFAULT_COMPLETION_STATUSES
       ).sort();
-      return { id: proj.id, mode, statuses };
+      return {
+        id: proj.id,
+        mode,
+        statuses,
+        ...(proj.settings?.efficiency_statement
+          ? { efficiencyStatement: proj.settings.efficiency_statement }
+          : {}),
+      };
     });
 
   const canonical = JSON.stringify({
-    v: 2,
+    v: 3,
     tenantName: params.tenantName ?? '',
     tenantTier: params.tenantTier ?? '',
     rate: params.hourlyRate ?? 125,
     velocity: params.velocityFactor ?? '+18%',
-    efficiencyStatement: (params as any).efficiencyStatement ?? null,
+    ...(params.projectSlug ? { projectSlug: params.projectSlug } : {}),
+    efficiencyStatement: params.efficiencyStatement ?? null,
     projects: canonicalProjects,
   });
 
@@ -609,11 +655,44 @@ export async function getTenantEfficiencyMetricsWithCache(
     options?.periodLabel ||
     buildDefaultPeriodLabel(periodType, startDate, endDate, isExplicitBounds);
 
+  const cleanProjectSlug = options?.projectSlug?.trim() || undefined;
+  const scopedProjects = cleanProjectSlug
+    ? projectList.filter((p: any) => p.slug === cleanProjectSlug || p.id === cleanProjectSlug)
+    : projectList;
+  const scopedProjectIds = new Set(scopedProjects.map((p: any) => p.id));
+
+  const tenantEffDefaults = buildTenantEfficiencyDefaults(tenant);
+  const effectiveProjectConfigMap = new Map<string, EfficiencyStatementConfig>();
+  let hasCustomEfficiencyRules = false;
+  let hasProjectEffOverrides = false;
+  for (const proj of scopedProjects) {
+    const rawProjEff = proj.settings?.efficiency_statement ?? null;
+    if (rawProjEff && typeof rawProjEff === 'object') {
+      hasProjectEffOverrides = true;
+    }
+    const mergedProjEff = mergeEfficiencyConfigs(tenantEffDefaults, rawProjEff);
+    effectiveProjectConfigMap.set(proj.id, mergedProjEff);
+    if (mergedProjEff.categories.length > 0) {
+      hasCustomEfficiencyRules = true;
+    }
+  }
+  const hasCustomStatementConfig =
+    hasCustomEfficiencyRules ||
+    hasProjectEffOverrides ||
+    Boolean(tenant.settings?.efficiency_statement?.categories?.length) ||
+    Boolean(
+      tenant.settings?.efficiency_statement?.platform_subscription_fee &&
+        tenant.settings.efficiency_statement.platform_subscription_fee > 0
+    ) ||
+    Boolean(
+      tenant.settings?.efficiency_statement?.currency_symbol &&
+        tenant.settings.efficiency_statement.currency_symbol !== '$'
+    );
+
   // Resolve optional tenant-level valuation config overrides
   const rawRate =
     tenant.settings?.efficiency_statement?.baseline_hourly_rate ??
-    tenant.settings?.efficiency?.hourly_rate ??
-    tenant.metadata?.efficiency?.hourly_rate;
+    resolveLegacyTenantEfficiencyRate(tenant);
   const hourlyRate =
     typeof rawRate === 'number' && Number.isFinite(rawRate) && rawRate > 0
       ? rawRate
@@ -631,12 +710,13 @@ export async function getTenantEfficiencyMetricsWithCache(
     tenantTier: tenant.tier,
     hourlyRate,
     velocityFactor,
-    projects: projectList,
+    ...(cleanProjectSlug ? { projectSlug: cleanProjectSlug } : {}),
+    projects: scopedProjects,
     projectCompletionMap,
     ...(tenant.settings?.efficiency_statement
       ? { efficiencyStatement: tenant.settings.efficiency_statement }
       : {}),
-  } as any);
+  });
 
   // 4. Lightweight watermark + dirty-date check
   const watermarkState = await checkSourceWatermarkAndDirtyState(
@@ -734,12 +814,12 @@ export async function getTenantEfficiencyMetricsWithCache(
     else if (periodType === 'week') periodMultiplier = 0.25;
   }
 
-  // 7. Cache-miss rebuild: prefer clean daily rollups when available (no 1,000-row cap)
+  // 7. Cache-miss rebuild: prefer clean daily rollups when no custom category rules/project overrides apply
   let metricsPayload: EfficiencyMetricsPayload | null = null;
   let cacheSource: 'rollup' | 'live' = 'live';
   let computedMaxUpdatedAt: string | null = watermarkState.sourceMaxUpdatedAt;
 
-  if (canUseCache) {
+  if (canUseCache && !hasCustomStatementConfig && !cleanProjectSlug) {
     const rollupRows = await readCleanDailyRollups(service, tenant.id, startDate, endDate);
     if (rollupRows !== null) {
       let completedItemsCount = 0;
@@ -896,7 +976,7 @@ export async function getTenantEfficiencyMetricsWithCache(
   if (!metricsPayload) {
     let itemsQuery: any = service
       .from('work_items')
-      .select('id, project_id, status, created_at, updated_at, metadata')
+      .select('id, project_id, item_type, status, created_at, updated_at, metadata')
       .eq('tenant_id', tenant.id);
 
     if (typeof itemsQuery.is === 'function') {
@@ -912,7 +992,9 @@ export async function getTenantEfficiencyMetricsWithCache(
       throw new Error(`Failed to load work items for workspace: ${itemsErr.message}`);
     }
 
-    const itemList = items || [];
+    const itemList = cleanProjectSlug
+      ? (items || []).filter((item: any) => scopedProjectIds.has(item.project_id))
+      : items || [];
     const startMs = new Date(startDate).getTime();
     const endMs = new Date(endDate).getTime();
 
@@ -1122,21 +1204,128 @@ export async function getTenantEfficiencyMetricsWithCache(
         ? Number((qualifyingProjectsCount * periodMultiplier).toFixed(2))
         : totalQualifyingProjectMonths;
 
-    metricsPayload = computeEfficiencyMetrics({
-      tenantSlug: tenant.slug,
-      tenantName: tenant.name,
-      tier: tenant.tier,
-      hourlyRate,
-      velocityFactor,
-      completedItemsCount: completedCount,
-      activeProjectsCount,
-      totalItemsCount,
-      items: periodItems,
-      startDate,
-      endDate,
-      periodMultiplier,
-      projectMonths: effectiveProjectMonths,
-    });
+    if (hasCustomEfficiencyRules) {
+      const windowItems = itemList.filter((item: any) => {
+        const compMs = getCompletionTimestamp(item);
+        const createdMs = normalizeIsoTimestampEpoch(item.created_at);
+        const updatedMs = normalizeIsoTimestampEpoch(item.updated_at);
+        const effectiveMs = compMs ?? updatedMs ?? createdMs;
+        return effectiveMs !== null && effectiveMs >= startMs && effectiveMs <= endMs;
+      });
+
+      let totalHours = 0;
+      let grossValue = 0;
+      let totalFee = 0;
+      let matchedProjects = 0;
+      const categoryAgg = new Map<string, ItemizedYield & { matchedCount: number }>();
+
+      for (const proj of scopedProjects) {
+        const projConfig = effectiveProjectConfigMap.get(proj.id) || tenantEffDefaults;
+        const projItems = windowItems.filter((it: any) => it.project_id === proj.id);
+        if (projItems.length > 0) matchedProjects++;
+        const calc = calculateStatementMetrics(projItems, projConfig);
+        totalHours += calc.total_hours_reclaimed;
+        grossValue += calc.gross_realized_value;
+        if (cleanProjectSlug) {
+          totalFee += calc.platform_subscription_fee;
+        }
+        for (const cat of calc.categories) {
+          const existing = categoryAgg.get(cat.id);
+          if (existing) {
+            existing.matchedCount += cat.matched_count;
+            existing.hoursReclaimed = Number((existing.hoursReclaimed + cat.hours_reclaimed).toFixed(2));
+            existing.realizedValue = Number((existing.realizedValue + cat.realized_value).toFixed(2));
+            existing.metric = `${existing.matchedCount} matched item${existing.matchedCount === 1 ? '' : 's'}`;
+          } else {
+            categoryAgg.set(cat.id, {
+              id: cat.id,
+              frictionPoint: cat.label,
+              description: cat.description,
+              metric: `${cat.matched_count} matched item${cat.matched_count === 1 ? '' : 's'}`,
+              hoursReclaimed: cat.hours_reclaimed,
+              ratePerHour: cat.hourly_rate,
+              realizedValue: cat.realized_value,
+              matchedCount: cat.matched_count,
+            });
+          }
+        }
+      }
+
+      if (!cleanProjectSlug) {
+        totalFee = tenantEffDefaults.platform_subscription_fee;
+      }
+
+      const activeEffConfig =
+        cleanProjectSlug && scopedProjects.length === 1
+          ? effectiveProjectConfigMap.get(scopedProjects[0].id) || tenantEffDefaults
+          : tenantEffDefaults;
+      const roundedHours = Number(totalHours.toFixed(2));
+      const roundedGross = Number(grossValue.toFixed(2));
+      const roundedFee = Number(totalFee.toFixed(2));
+      const netSavings = Number((roundedGross - roundedFee).toFixed(2));
+
+      metricsPayload = {
+        tenant: {
+          slug: tenant.slug,
+          name: tenant.name,
+          tier: tenant.tier,
+        },
+        dateRange: {
+          periodLabel: resolvedPeriodLabel,
+          startDate,
+          endDate,
+        },
+        kpis: {
+          completedItemsCount: completedCount,
+          activeProjectsCount: matchedProjects,
+          totalItemsCount,
+          totalHoursReclaimed: roundedHours,
+          hourlyRate: activeEffConfig.baseline_hourly_rate,
+          currencySymbol: activeEffConfig.currency_symbol,
+          velocityFactor: velocityFactor ?? (completedCount === 0 ? '0%' : '+18%'),
+          grossRealizedValue: roundedGross,
+          platformSubscriptionFee: roundedFee,
+          netRealizedSavings: netSavings,
+        },
+        itemizedYields: Array.from(categoryAgg.values()).map(({ matchedCount: _m, ...rest }) => rest),
+        ecosystemNote: ECOSYSTEM_NOTE,
+        generatedAt: now.toISOString(),
+      };
+    } else {
+      const effectiveRate =
+        cleanProjectSlug && scopedProjects.length === 1
+          ? effectiveProjectConfigMap.get(scopedProjects[0].id)?.baseline_hourly_rate ?? hourlyRate
+          : hourlyRate;
+      const effectiveConfig =
+        cleanProjectSlug && scopedProjects.length === 1
+          ? effectiveProjectConfigMap.get(scopedProjects[0].id) || tenantEffDefaults
+          : tenantEffDefaults;
+
+      metricsPayload = computeEfficiencyMetrics({
+        tenantSlug: tenant.slug,
+        tenantName: tenant.name,
+        tier: tenant.tier,
+        hourlyRate: effectiveRate,
+        velocityFactor,
+        completedItemsCount: completedCount,
+        activeProjectsCount,
+        totalItemsCount,
+        items: periodItems,
+        startDate,
+        endDate,
+        periodMultiplier,
+        projectMonths: effectiveProjectMonths,
+      });
+      if (effectiveConfig.currency_symbol && effectiveConfig.currency_symbol !== '$') {
+        metricsPayload.kpis.currencySymbol = effectiveConfig.currency_symbol;
+      }
+      if (effectiveConfig.platform_subscription_fee > 0) {
+        metricsPayload.kpis.platformSubscriptionFee = effectiveConfig.platform_subscription_fee;
+        metricsPayload.kpis.netRealizedSavings = Number(
+          (metricsPayload.kpis.grossRealizedValue - effectiveConfig.platform_subscription_fee).toFixed(2)
+        );
+      }
+    }
     cacheSource = 'live';
   }
 

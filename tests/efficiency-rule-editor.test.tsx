@@ -92,4 +92,22 @@ describe('EfficiencyRuleEditor', () => {
     fireEvent.click(screen.getByTestId('remove-category-0'));
     expect(screen.getByText('No custom categories configured.')).toBeInTheDocument();
   });
+
+  it('preserves trailing comma separators in workspace filter text inputs', () => {
+    render(
+      <EfficiencyRuleEditor
+        scope="workspace"
+        initialConfig={baseConfig}
+        onSave={vi.fn(async () => ({ success: true }))}
+      />
+    );
+
+    const statusInput = screen.getByTestId('category-statuses-input-0') as HTMLInputElement;
+    fireEvent.change(statusInput, { target: { value: 'complete, ' } });
+    expect(statusInput.value).toBe('complete, ');
+
+    const typeInput = screen.getByTestId('category-item-types-input-0') as HTMLInputElement;
+    fireEvent.change(typeInput, { target: { value: 'task, ' } });
+    expect(typeInput.value).toBe('task, ');
+  });
 });

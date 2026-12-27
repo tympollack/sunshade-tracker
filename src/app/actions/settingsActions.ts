@@ -19,9 +19,12 @@ import {
   validateEfficiencyDashboardSchema,
 } from '@/lib/efficiency-dashboard-schema';
 import {
+  buildSparseProjectEfficiencyOverride,
   mergeEfficiencyConfigs,
   type EfficiencyStatementConfig,
 } from '@/lib/services/valueLedgerService';
+import { EfficiencyStatementSchema } from '@/lib/project-settings-schema';
+import { buildTenantEfficiencyDefaults } from '@/lib/services/valueLedgerServer';
 
 export interface ProjectVelocityOverride {
   projectId: string;
@@ -327,7 +330,7 @@ export async function updateLiveDashboardSettingsAction(
     const cleanSlug = tenantSlug.replace(/^@/, '').trim();
     const { data: tenant, error: tenantErr } = await supabaseAdmin
       .from('tenants')
-      .select('id, slug, owner_id, settings')
+      .select('id, slug, owner_id, settings, metadata')
       .eq('slug', cleanSlug)
       .is('deleted_at', null)
       .maybeSingle();
@@ -548,7 +551,7 @@ export async function updateEfficiencyDashboardSchemaAction(
     const cleanSlug = tenantSlug.replace(/^@/, '').trim();
     const { data: tenant, error: tenantErr } = await supabaseAdmin
       .from('tenants')
-      .select('id, slug, owner_id, settings')
+      .select('id, slug, owner_id, settings, metadata')
       .eq('slug', cleanSlug)
       .is('deleted_at', null)
       .maybeSingle();
@@ -778,10 +781,7 @@ export async function getEfficiencyStatementConfigAction(
     }
 
     const allProjects = Array.isArray(projectsData) ? projectsData : [];
-    const workspaceDefaults = mergeEfficiencyConfigs(
-      tenant.settings?.efficiency_statement ?? null,
-      null
-    );
+    const workspaceDefaults = buildTenantEfficiencyDefaults(tenant);
 
     const targetProject = projectSlug
       ? allProjects.find((p: any) => p.slug === projectSlug.trim() || p.id === projectSlug.trim())
@@ -856,7 +856,7 @@ export async function updateEfficiencyStatementConfigAction(
     const cleanSlug = tenantSlug.replace(/^@/, '').trim();
     const { data: tenant, error: tenantErr } = await supabaseAdmin
       .from('tenants')
-      .select('id, slug, owner_id, settings')
+      .select('id, slug, owner_id, settings, metadata')
       .eq('slug', cleanSlug)
       .is('deleted_at', null)
       .maybeSingle();
@@ -881,9 +881,21 @@ export async function updateEfficiencyStatementConfigAction(
       }
     }
 
+    const parsed = EfficiencyStatementSchema.safeParse(config);
+    if (!parsed.success) {
+      const msg = parsed.error.issues
+        .map((i) => `${i.path.join('.') || 'config'}: ${i.message}`)
+        .join('; ');
+      return {
+        success: false,
+        error: `Invalid efficiency configuration: ${msg}`,
+      };
+    }
+
+    const workspaceDefaults = buildTenantEfficiencyDefaults(tenant);
     const normalized = mergeEfficiencyConfigs(
-      projectSlug ? tenant.settings?.efficiency_statement ?? null : null,
-      config
+      projectSlug ? workspaceDefaults : null,
+      parsed.data
     );
 
     if (projectSlug && projectSlug.trim()) {
@@ -912,15 +924,11 @@ export async function updateEfficiencyStatementConfigAction(
         };
       }
 
-      const payloadToSave: Partial<EfficiencyStatementConfig> = {
-        inherit_workspace_defaults: config.inherit_workspace_defaults !== false,
-        baseline_hourly_rate: normalized.baseline_hourly_rate,
-        currency_symbol: normalized.currency_symbol,
-        work_unit_field: normalized.work_unit_field,
-        default_hours_per_unit: normalized.default_hours_per_unit,
-        platform_subscription_fee: normalized.platform_subscription_fee,
-        categories: normalized.categories,
-      };
+      const payloadToSave = buildSparseProjectEfficiencyOverride(
+        workspaceDefaults,
+        parsed.data,
+        normalized
+      );
 
       const nextProjectSettings = {
         ...(project.settings || {}),
