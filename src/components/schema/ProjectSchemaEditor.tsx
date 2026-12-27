@@ -667,6 +667,28 @@ export function ProjectSchemaEditor({
         onChange={onChange}
         readOnly={readOnly}
       />
+
+      {/* 8. Efficiency Statement Rule Overrides */}
+      {tenantSlug && (
+        <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-0.5">
+            <h4 className="text-xs font-bold uppercase text-slate-300 tracking-wider">
+              Efficiency Statement Overrides
+            </h4>
+            <p className="text-[11px] text-slate-500">
+              Configure project-specific hourly rates, category match predicates, or workspace inheritance.
+            </p>
+          </div>
+          <a
+            href={`/${encodeURIComponent(tenantSlug)}/settings/efficiency-config${
+              projectId ? `?project=${encodeURIComponent(projectId)}` : ''
+            }`}
+            className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-medium text-emerald-300 transition-colors shrink-0 text-center"
+          >
+            Configure Efficiency Rules
+          </a>
+        </div>
+      )}
     </div>
   );
 }
