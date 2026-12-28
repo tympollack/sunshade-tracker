@@ -189,7 +189,7 @@ export function computeEfficiencyConfigVersion(params: {
     });
 
   const canonical = JSON.stringify({
-    v: 3,
+    v: 4,
     tenantName: params.tenantName ?? '',
     tenantTier: params.tenantTier ?? '',
     rate: params.hourlyRate ?? 125,
@@ -1234,7 +1234,16 @@ export async function getTenantEfficiencyMetricsWithCache(
         if (ledgerMode === 'personal_organizer') continue;
         commercialProjectsVisited++;
 
-        const projConfig = effectiveProjectConfigMap.get(proj.id) || tenantEffDefaults;
+        const rawProjConfig = effectiveProjectConfigMap.get(proj.id) || tenantEffDefaults;
+        // Guard against legacy mixed-currency project overrides during workspace rollups
+        const projConfig =
+          !cleanProjectSlug && rawProjConfig.currency_symbol !== tenantEffDefaults.currency_symbol
+            ? {
+                ...rawProjConfig,
+                baseline_hourly_rate: tenantEffDefaults.baseline_hourly_rate,
+                currency_symbol: tenantEffDefaults.currency_symbol,
+              }
+            : rawProjConfig;
         const projItems = windowItems.filter((it: any) => it.project_id === proj.id);
         if (projItems.length > 0) matchedProjects++;
         const calc = calculateStatementMetrics(projItems, projConfig);
@@ -1311,16 +1320,28 @@ export async function getTenantEfficiencyMetricsWithCache(
           ? effectiveProjectConfigMap.get(scopedProjects[0].id) || tenantEffDefaults
           : tenantEffDefaults;
 
+      const resolveProjectRateForScope = (projId: string): number => {
+        const projEff = effectiveProjectConfigMap.get(projId);
+        if (
+          !cleanProjectSlug &&
+          projEff &&
+          projEff.currency_symbol !== tenantEffDefaults.currency_symbol
+        ) {
+          // Never mix foreign-currency project overrides into a single-currency workspace statement
+          return tenantEffDefaults.baseline_hourly_rate;
+        }
+        return (
+          projEff?.baseline_hourly_rate ??
+          hourlyRate ??
+          DEFAULT_EFFICIENCY_STATEMENT_CONFIG.baseline_hourly_rate
+        );
+      };
+
       const commercialScopedProjects = scopedProjects.filter(
         (proj: any) => (projectLedgerModeMap.get(proj.id) || 'standard_workspace') !== 'personal_organizer'
       );
       const distinctCommercialRates = new Set(
-        commercialScopedProjects.map(
-          (proj: any) =>
-            effectiveProjectConfigMap.get(proj.id)?.baseline_hourly_rate ??
-            hourlyRate ??
-            DEFAULT_EFFICIENCY_STATEMENT_CONFIG.baseline_hourly_rate
-        )
+        commercialScopedProjects.map((proj: any) => resolveProjectRateForScope(proj.id))
       );
 
       if (!cleanProjectSlug && distinctCommercialRates.size > 1) {
@@ -1335,10 +1356,7 @@ export async function getTenantEfficiencyMetricsWithCache(
 
         const yieldAgg = new Map<string, ItemizedYield>();
         for (const proj of commercialScopedProjects) {
-          const projRate =
-            effectiveProjectConfigMap.get(proj.id)?.baseline_hourly_rate ??
-            hourlyRate ??
-            DEFAULT_EFFICIENCY_STATEMENT_CONFIG.baseline_hourly_rate;
+          const projRate = resolveProjectRateForScope(proj.id);
           const projPeriodItems = periodItems.filter((it: any) => it.project_id === proj.id);
           const projActiveCount = allActiveProjectsMap.has(proj.id) ? 1 : 0;
           const projQualifyingMonths = !qualifyingProjectIds.has(proj.id)
@@ -1450,7 +1468,7 @@ export async function getTenantEfficiencyMetricsWithCache(
           cleanProjectSlug && scopedProjects.length === 1
             ? effectiveProjectConfigMap.get(scopedProjects[0].id)?.baseline_hourly_rate ?? hourlyRate
             : commercialScopedProjects.length > 0
-            ? effectiveProjectConfigMap.get(commercialScopedProjects[0].id)?.baseline_hourly_rate ?? hourlyRate
+            ? resolveProjectRateForScope(commercialScopedProjects[0].id)
             : hourlyRate;
 
         metricsPayload = computeEfficiencyMetrics({

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import React from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
@@ -7,6 +8,7 @@ const {
   mockAuthenticate,
   mockFrom,
   mockSchema,
+  mockRpc,
   mockGenerateContentStream,
   mockGetUser,
   mockValerieFrom,
@@ -14,6 +16,7 @@ const {
   mockAuthenticate: vi.fn(),
   mockFrom: vi.fn(),
   mockSchema: vi.fn(),
+  mockRpc: vi.fn(),
   mockGenerateContentStream: vi.fn(),
   mockGetUser: vi.fn(),
   mockValerieFrom: vi.fn(),
@@ -27,6 +30,7 @@ vi.mock('@/lib/db', () => ({
   supabaseAdmin: {
     from: (...args: any[]) => mockFrom(...args),
     schema: (...args: any[]) => mockSchema(...args),
+    rpc: (...args: any[]) => mockRpc(...args),
   },
 }));
 
@@ -61,7 +65,12 @@ import {
   buildFallbackExternalRefId,
 } from '@/components/assistant/ProposalDiffCard';
 import { executeAssistantTool } from '@/lib/assistant/toolExecutor';
-import { getTenantEfficiencyMetricsWithCache } from '@/lib/services/valueLedgerServer';
+import {
+  buildEfficiencyEtag,
+  computeEfficiencyConfigVersion,
+  getTenantEfficiencyMetricsWithCache,
+} from '@/lib/services/valueLedgerServer';
+import { PUT as efficiencyConfigPut } from '@/app/api/v1/tenants/efficiency-config/route';
 import { getVotarySentimentAction } from '@/app/actions/votaryActions';
 import { POST as chatPost } from '@/app/api/v1/assistant/chat/route';
 
@@ -692,5 +701,374 @@ describe('PR #253 review fixes', () => {
     expect(statuses).toEqual([200, 429]);
     expect(mockGenerateContentStream).toHaveBeenCalledTimes(1);
     expect(usageDb.rows).toHaveLength(2);
+  });
+
+  it('6. invalidates pre-PR-254 cached snapshots and ETags after bumping configVersion to v4', async () => {
+    const startDate = '2026-11-01T00:00:00.000Z';
+    const endDate = '2026-11-30T23:59:59.999Z';
+    const midDate = '2026-11-15T12:00:00.000Z';
+
+    const tenantEff = {
+      baseline_hourly_rate: 125,
+      currency_symbol: '$',
+      categories: [],
+    };
+    const projA = {
+      id: 'p-a',
+      slug: 'alpha',
+      name: 'Alpha',
+      ledger_mode: 'standard_workspace',
+      settings: { efficiency_statement: { inherit_workspace_defaults: true, baseline_hourly_rate: 125 } },
+    };
+    const projB = {
+      id: 'p-b',
+      slug: 'beta',
+      name: 'Beta',
+      ledger_mode: 'standard_workspace',
+      settings: { efficiency_statement: { inherit_workspace_defaults: true, baseline_hourly_rate: 200 } },
+    };
+
+    // Simulate pre-PR-254 (v: 3) config version and ETag for the exact same tenant/projects
+    const completionStatuses = [
+      'closed',
+      'complete',
+      'completed',
+      'done',
+      'released',
+      'resolved',
+      'shipped',
+    ];
+    const oldCanonical = JSON.stringify({
+      v: 3,
+      tenantName: 'Acme',
+      tenantTier: 'Pro',
+      rate: 125,
+      velocity: '+18%',
+      efficiencyStatement: tenantEff,
+      projects: [
+        { id: 'p-a', mode: 'standard_workspace', statuses: completionStatuses, efficiencyStatement: projA.settings.efficiency_statement },
+        { id: 'p-b', mode: 'standard_workspace', statuses: completionStatuses, efficiencyStatement: projB.settings.efficiency_statement },
+      ],
+    });
+    const oldConfigVersion = createHash('sha256').update(oldCanonical).digest('hex').slice(0, 16);
+    const currentConfigVersion = computeEfficiencyConfigVersion({
+      tenantName: 'Acme',
+      tenantTier: 'Pro',
+      hourlyRate: 125,
+      efficiencyStatement: tenantEff,
+      projects: [projA, projB],
+      projectCompletionMap: new Map([
+        ['p-a', new Set(completionStatuses)],
+        ['p-b', new Set(completionStatuses)],
+      ]),
+    });
+    expect(currentConfigVersion).not.toBe(oldConfigVersion);
+
+    const oldEtag = buildEfficiencyEtag({
+      tenantId: 't-1',
+      periodType: 'month',
+      periodKey: '2026-11',
+      startDate,
+      endDate,
+      sourceMaxUpdatedAt: midDate,
+      configVersion: oldConfigVersion,
+      hasDirtyDates: false,
+    });
+
+    mockRpc.mockResolvedValue({
+      data: [{ source_max_updated_at: midDate, has_dirty_dates: false }],
+      error: null,
+    });
+
+    mockFrom.mockImplementation((table: string) => {
+      if (table === 'tenants') {
+        return {
+          select: () => ({
+            eq: () => ({
+              is: () => ({
+                maybeSingle: async () => ({
+                  data: {
+                    id: 't-1',
+                    name: 'Acme',
+                    slug: 'acme',
+                    tier: 'Pro',
+                    created_at: '2026-01-01T00:00:00.000Z',
+                    settings: { efficiency_statement: tenantEff },
+                    metadata: {},
+                  },
+                  error: null,
+                }),
+              }),
+            }),
+          }),
+        };
+      }
+      if (table === 'projects') {
+        return {
+          select: () => ({
+            eq: () => ({
+              is: () => ({
+                order: () => Promise.resolve({ data: [projA, projB], error: null }),
+              }),
+            }),
+          }),
+        };
+      }
+      if (table === 'efficiency_statement_snapshots') {
+        const filters: Record<string, any> = {};
+        const chain: any = {
+          select: () => chain,
+          eq: (col: string, val: any) => {
+            filters[col] = val;
+            return chain;
+          },
+          maybeSingle: async () => {
+            // Only return stale snapshot for old v3 configVersion
+            if (filters.config_version === oldConfigVersion) {
+              return { data: { payload: { kpis: { grossRealizedValue: 750 } } }, error: null };
+            }
+            return { data: null, error: null };
+          },
+          upsert: async () => ({ error: null }),
+        };
+        return chain;
+      }
+      if (table === 'work_items') {
+        return {
+          select: () => ({
+            eq: () => ({
+              is: () => ({
+                order: () =>
+                  Promise.resolve({
+                    data: [
+                      ...Array.from({ length: 4 }, (_, i) => ({
+                        id: `a-${i}`,
+                        project_id: 'p-a',
+                        item_type: 'task',
+                        status: 'complete',
+                        created_at: midDate,
+                        updated_at: midDate,
+                        metadata: { completed_at: midDate, commit_sha: 'a1b2c3d4' },
+                      })),
+                      ...Array.from({ length: 4 }, (_, i) => ({
+                        id: `b-${i}`,
+                        project_id: 'p-b',
+                        item_type: 'task',
+                        status: 'complete',
+                        created_at: midDate,
+                        updated_at: midDate,
+                        metadata: { completed_at: midDate, commit_sha: 'e5f6a7b8' },
+                      })),
+                    ],
+                    error: null,
+                  }),
+              }),
+            }),
+          }),
+        };
+      }
+      if (table === 'audit_logs') {
+        return {
+          select: () => ({
+            eq: () => ({
+              in: () => ({
+                order: () => Promise.resolve({ data: [], error: null }),
+              }),
+            }),
+          }),
+        };
+      }
+      return { upsert: async () => ({ error: null }) };
+    });
+
+    const res = await getTenantEfficiencyMetricsWithCache('acme', {
+      period: 'month',
+      startDate,
+      endDate,
+      ifNoneMatch: oldEtag,
+    });
+
+    expect(res.notModified).toBe(false);
+    expect(res.payload).not.toBeNull();
+    expect(res.payload!.cache?.hit).toBe(false);
+    expect(res.payload!.kpis.grossRealizedValue).toBe(975);
+  });
+
+  it('7. rejects mixed-currency project overrides and refuses to mix foreign rates in workspace rollups', async () => {
+    mockAuthenticate.mockResolvedValue({
+      context: {
+        tenant: { id: 't-usd', slug: 'usd-co', name: 'USD Co', tier: 'pro' },
+        userId: 'user-1',
+        role: 'admin',
+      },
+      errorResponse: null,
+    });
+
+    mockFrom.mockImplementation((table: string) => {
+      if (table === 'tenants') {
+        return {
+          select: () => ({
+            eq: () => ({
+              is: () => ({
+                maybeSingle: async () => ({
+                  data: {
+                    id: 't-usd',
+                    slug: 'usd-co',
+                    name: 'USD Co',
+                    tier: 'pro',
+                    created_at: '2026-01-01T00:00:00.000Z',
+                    settings: { efficiency_statement: { baseline_hourly_rate: 125, currency_symbol: '$' } },
+                    metadata: {},
+                  },
+                  error: null,
+                }),
+              }),
+            }),
+          }),
+        };
+      }
+      if (table === 'projects') {
+        return {
+          select: () => ({
+            eq: () => ({
+              is: () => Promise.resolve({
+                data: [{ id: 'p-eu', slug: 'eu-proj', name: 'EU Proj', settings: {} }],
+                error: null,
+              }),
+            }),
+          }),
+        };
+      }
+      return { upsert: async () => ({ error: null }) };
+    });
+
+    const saveRes = await efficiencyConfigPut(
+      new NextRequest('http://localhost/api/v1/tenants/efficiency-config', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          project_slug: 'eu-proj',
+          config: { baseline_hourly_rate: 200, currency_symbol: '€' },
+        }),
+      })
+    );
+    expect(saveRes.status).toBe(400);
+    expect((await saveRes.json()).error).toContain('currency overrides are not supported');
+
+    // Legacy pre-existing mixed-currency project must not add €200/hr as $200/hr
+    const nowIso = new Date().toISOString();
+    mockRpc.mockResolvedValue({ data: null, error: { message: 'missing rpc' } });
+    mockFrom.mockImplementation((table: string) => {
+      if (table === 'tenants') {
+        return {
+          select: () => ({
+            eq: () => ({
+              is: () => ({
+                maybeSingle: async () => ({
+                  data: {
+                    id: 't-usd',
+                    name: 'USD Co',
+                    slug: 'usd-co',
+                    tier: 'pro',
+                    created_at: '2026-01-01T00:00:00.000Z',
+                    settings: {
+                      efficiency_statement: { baseline_hourly_rate: 125, currency_symbol: '$', categories: [] },
+                    },
+                    metadata: {},
+                  },
+                  error: null,
+                }),
+              }),
+            }),
+          }),
+        };
+      }
+      if (table === 'projects') {
+        return {
+          select: () => ({
+            eq: () => ({
+              is: () => ({
+                order: () =>
+                  Promise.resolve({
+                    data: [
+                      {
+                        id: 'p-us',
+                        slug: 'us',
+                        name: 'US',
+                        ledger_mode: 'standard_workspace',
+                        settings: { efficiency_statement: { baseline_hourly_rate: 125, currency_symbol: '$' } },
+                      },
+                      {
+                        id: 'p-eu',
+                        slug: 'eu',
+                        name: 'EU',
+                        ledger_mode: 'standard_workspace',
+                        settings: { efficiency_statement: { baseline_hourly_rate: 200, currency_symbol: '€' } },
+                      },
+                    ],
+                    error: null,
+                  }),
+              }),
+            }),
+          }),
+        };
+      }
+      if (table === 'work_items') {
+        return {
+          select: () => ({
+            eq: () => ({
+              is: () => ({
+                order: () =>
+                  Promise.resolve({
+                    data: [
+                      ...Array.from({ length: 4 }, (_, i) => ({
+                        id: `us-${i}`,
+                        project_id: 'p-us',
+                        item_type: 'task',
+                        status: 'complete',
+                        created_at: nowIso,
+                        updated_at: nowIso,
+                        metadata: { completed_at: nowIso, commit_sha: 'a1b2c3d4' },
+                      })),
+                      ...Array.from({ length: 4 }, (_, i) => ({
+                        id: `eu-${i}`,
+                        project_id: 'p-eu',
+                        item_type: 'task',
+                        status: 'complete',
+                        created_at: nowIso,
+                        updated_at: nowIso,
+                        metadata: { completed_at: nowIso, commit_sha: 'e5f6a7b8' },
+                      })),
+                    ],
+                    error: null,
+                  }),
+              }),
+            }),
+          }),
+        };
+      }
+      if (table === 'audit_logs') {
+        return {
+          select: () => ({
+            eq: () => ({
+              in: () => ({
+                order: () => Promise.resolve({ data: [], error: null }),
+              }),
+            }),
+          }),
+        };
+      }
+      return { upsert: async () => ({ error: null }) };
+    });
+
+    const stmt = await getTenantEfficiencyMetricsWithCache('usd-co', {
+      period: 'month',
+      startDate: nowIso.slice(0, 7) + '-01T00:00:00.000Z',
+      endDate: nowIso,
+    });
+    // Both projects valued in workspace currency $125/hr (6.0h * $125 = $750, NOT $975)
+    expect(stmt.payload!.kpis.currencySymbol ?? '$').toBe('$');
+    expect(stmt.payload!.kpis.totalHoursReclaimed).toBe(6);
+    expect(stmt.payload!.kpis.grossRealizedValue).toBe(750);
   });
 });

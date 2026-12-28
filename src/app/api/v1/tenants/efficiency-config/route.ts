@@ -171,6 +171,14 @@ export async function PUT(req: NextRequest) {
       }
 
       const normalized = mergeEfficiencyConfigs(workspaceDefaults, parsed.data);
+      if (normalized.currency_symbol !== workspaceDefaults.currency_symbol) {
+        return NextResponse.json(
+          {
+            error: `Project currency overrides are not supported in workspace statements. Use workspace currency "${workspaceDefaults.currency_symbol}" (received "${normalized.currency_symbol}").`,
+          },
+          { status: 400 }
+        );
+      }
       const sparseOverride = buildSparseProjectEfficiencyOverride(
         workspaceDefaults,
         parsed.data,
