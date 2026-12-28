@@ -14,7 +14,7 @@ import {
   checkTenantDailyAssistantQuota,
   estimateAssistantCostUsd,
   logAssistantUsage,
-  reserveAssistantQuotaSlot,
+  reserveAndVerifyAssistantQuotaSlot,
   resolveGeminiApiKey,
 } from '@/lib/assistant/usageLogger';
 import {
@@ -249,7 +249,7 @@ export async function POST(req: NextRequest) {
   const effectiveThinkingLevel: AssistantThinkingLevel | undefined =
     body.thinking_level ?? userPrefs.thinking_level ?? undefined;
 
-  // Enforce per-tenant daily quota (including in-flight reservations)
+  // Fast pre-check before reserving (avoids insert/delete churn once quota is already exhausted)
   const quota = await checkTenantDailyAssistantQuota({
     tenantId: authCtx.tenant.id,
     tenantSettings: authCtx.tenant.settings ?? null,
@@ -282,16 +282,34 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  // Reserve in-flight quota slot BEFORE invoking Gemini
-  const reservationId = await reserveAssistantQuotaSlot({
+  // Reserve and verify slot rank atomically BEFORE invoking Gemini so concurrent calls
+  // racing on the final slot cannot both proceed.
+  const reservation = await reserveAndVerifyAssistantQuotaSlot({
     tenantId: authCtx.tenant.id,
     projectId: activeProject?.id ?? null,
     userId: authCtx.userId,
+    tenantSettings: authCtx.tenant.settings ?? null,
     model: selectedModel,
     scope,
     mode: body.mode,
     thinkingLevel: effectiveThinkingLevel,
   });
+  if (!reservation.allowed) {
+    return NextResponse.json(
+      {
+        error: reservation.reason || 'Daily assistant quota exceeded',
+        code: 'ASSISTANT_QUOTA_EXCEEDED',
+        details: {
+          requests_today: reservation.requestsToday,
+          tokens_today: reservation.tokensToday,
+          request_limit: reservation.requestLimit,
+          token_limit: reservation.tokenLimit,
+        },
+      },
+      { status: 429 }
+    );
+  }
+  const reservationId = reservation.reservationId;
 
   const portfolioRegistry =
     scope === 'portfolio'

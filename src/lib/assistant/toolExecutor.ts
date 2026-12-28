@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { supabaseAdmin } from '@/lib/db';
 import {
   getWorkMetricConfig,
@@ -608,17 +609,23 @@ export async function executeAssistantTool(
             },
           };
         }
+        const proposal = {
+          ...parsed.data,
+          proposal_id:
+            parsed.data.proposal_id || `prop-${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+        };
         return {
           ok: true,
-          proposal: parsed.data,
+          proposal,
           data: {
             accepted: true,
-            summary: parsed.data.summary,
+            proposal_id: proposal.proposal_id,
+            summary: proposal.summary,
             counts: {
-              ingest_items: parsed.data.ingest_items.length,
-              patch_items: parsed.data.patch_items.length,
-              archive_items: parsed.data.archive_items.length,
-              duplicate_pairs: parsed.data.duplicate_pairs?.length ?? 0,
+              ingest_items: proposal.ingest_items.length,
+              patch_items: proposal.patch_items.length,
+              archive_items: proposal.archive_items.length,
+              duplicate_pairs: proposal.duplicate_pairs?.length ?? 0,
             },
             note: 'Proposal streamed to the user for explicit approval. No database writes were performed.',
           },

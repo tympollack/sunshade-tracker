@@ -261,6 +261,194 @@ export async function checkTenantDailyAssistantQuota(params: {
   }
 }
 
+export async function releaseAssistantQuotaSlot(
+  reservationId: string | null | undefined,
+  tenantId: string
+): Promise<void> {
+  if (!reservationId) return;
+  try {
+    const table = getAiUsageTable();
+    if (!table || typeof table.delete !== 'function') return;
+    let q: any = table.delete();
+    if (typeof q?.eq === 'function') q = q.eq('id', reservationId);
+    if (typeof q?.eq === 'function') q = q.eq('tenant_id', tenantId);
+    const res = await q;
+    if (res?.error) {
+      console.warn(
+        '[assistant/usageLogger] Failed to release rejected quota reservation:',
+        res.error.message ?? res.error
+      );
+    }
+  } catch (err) {
+    console.warn('[assistant/usageLogger] Error releasing rejected quota reservation:', err);
+  }
+}
+
+export interface ReserveAndVerifyQuotaResult extends TenantQuotaCheckResult {
+  reservationId: string | null;
+}
+
+/**
+ * Atomically reserves an in-flight quota slot FIRST and then verifies the caller's
+ * deterministic rank `(created_at ASC, id ASC)` inside the daily window.
+ * If concurrent requests push total usage over `requestLimit` (or tokens are already
+ * exhausted), the losing request deletes its own reservation and returns `allowed: false`
+ * so concurrent chats cannot both invoke Gemini with one slot left.
+ */
+export async function reserveAndVerifyAssistantQuotaSlot(params: {
+  tenantId: string;
+  projectId?: string | null;
+  userId?: string | null;
+  tenantSettings?: Record<string, any> | null;
+  model: string;
+  scope: AssistantScope;
+  mode: AssistantMode;
+  thinkingLevel?: AssistantThinkingLevel;
+}): Promise<ReserveAndVerifyQuotaResult> {
+  const assistantCfg = params.tenantSettings?.assistant;
+  const requestLimit = parsePositiveInt(
+    assistantCfg?.daily_request_limit ?? process.env.GEMINI_DAILY_REQUEST_LIMIT,
+    DEFAULT_DAILY_REQUEST_LIMIT
+  );
+  const tokenLimit = parsePositiveInt(
+    assistantCfg?.daily_token_limit ?? process.env.GEMINI_DAILY_TOKEN_LIMIT,
+    DEFAULT_DAILY_TOKEN_LIMIT
+  );
+
+  const reservationId = await reserveAssistantQuotaSlot({
+    tenantId: params.tenantId,
+    projectId: params.projectId,
+    userId: params.userId,
+    model: params.model,
+    scope: params.scope,
+    mode: params.mode,
+    thinkingLevel: params.thinkingLevel,
+  });
+
+  try {
+    const startOfDay = new Date();
+    startOfDay.setUTCHours(0, 0, 0, 0);
+
+    const table = getAiUsageTable();
+    if (!table || typeof table.select !== 'function') {
+      return {
+        allowed: true,
+        reservationId,
+        requestsToday: 0,
+        tokensToday: 0,
+        requestLimit,
+        tokenLimit,
+      };
+    }
+
+    let q: any = table.select('id, created_at, input_tokens, output_tokens, metadata');
+    if (typeof q?.eq === 'function') q = q.eq('tenant_id', params.tenantId);
+    if (typeof q?.gte === 'function') q = q.gte('created_at', startOfDay.toISOString());
+    if (typeof q?.order === 'function') {
+      q = q.order('created_at', { ascending: true });
+      q = q.order('id', { ascending: true });
+    }
+
+    const { data, error } = await q;
+    if (error || !Array.isArray(data)) {
+      return {
+        allowed: true,
+        reservationId,
+        requestsToday: 0,
+        tokensToday: 0,
+        requestLimit,
+        tokenLimit,
+      };
+    }
+
+    const assistantRows = data
+      .filter((row: any) => row?.metadata?.source === 'gemini_assistant')
+      .slice()
+      .sort((a: any, b: any) => {
+        const aTime = String(a?.created_at ?? '');
+        const bTime = String(b?.created_at ?? '');
+        if (aTime !== bTime) return aTime.localeCompare(bTime);
+        return String(a?.id ?? '').localeCompare(String(b?.id ?? ''));
+      });
+
+    const requestsToday = assistantRows.length;
+    const tokensToday = assistantRows.reduce(
+      (sum: number, row: any) =>
+        sum + Number(row?.input_tokens ?? 0) + Number(row?.output_tokens ?? 0),
+      0
+    );
+
+    if (tokensToday >= tokenLimit) {
+      await releaseAssistantQuotaSlot(reservationId, params.tenantId);
+      return {
+        allowed: false,
+        reservationId: null,
+        reason: `Daily assistant token budget reached (${tokensToday}/${tokenLimit}).`,
+        requestsToday,
+        tokensToday,
+        requestLimit,
+        tokenLimit,
+      };
+    }
+
+    if (reservationId) {
+      const slotIndex = assistantRows.findIndex((row: any) => String(row?.id ?? '') === reservationId);
+      if (slotIndex !== -1 && slotIndex >= requestLimit) {
+        await releaseAssistantQuotaSlot(reservationId, params.tenantId);
+        return {
+          allowed: false,
+          reservationId: null,
+          reason: `Daily assistant request limit reached (${Math.min(requestsToday - 1, requestLimit)}/${requestLimit}).`,
+          requestsToday: Math.max(0, requestsToday - 1),
+          tokensToday,
+          requestLimit,
+          tokenLimit,
+        };
+      }
+      if (slotIndex === -1 && requestsToday >= requestLimit) {
+        await releaseAssistantQuotaSlot(reservationId, params.tenantId);
+        return {
+          allowed: false,
+          reservationId: null,
+          reason: `Daily assistant request limit reached (${requestsToday}/${requestLimit}).`,
+          requestsToday,
+          tokensToday,
+          requestLimit,
+          tokenLimit,
+        };
+      }
+    } else if (requestsToday >= requestLimit) {
+      return {
+        allowed: false,
+        reservationId: null,
+        reason: `Daily assistant request limit reached (${requestsToday}/${requestLimit}).`,
+        requestsToday,
+        tokensToday,
+        requestLimit,
+        tokenLimit,
+      };
+    }
+
+    return {
+      allowed: true,
+      reservationId,
+      requestsToday,
+      tokensToday,
+      requestLimit,
+      tokenLimit,
+    };
+  } catch {
+    return {
+      allowed: true,
+      reservationId,
+      requestsToday: 0,
+      tokensToday: 0,
+      requestLimit,
+      tokenLimit,
+    };
+  }
+}
+
 /**
  * Resolves the server-side Gemini API key, supporting optional tenant BYOK override
  * stored in server-side tenant settings/metadata before falling back to `GEMINI_API_KEY`.
