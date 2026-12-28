@@ -7,6 +7,7 @@ import { SunShadeEmblem } from '@/components/SunShadeLogo';
 import { OnboardingStep1 } from '@/components/onboarding/OnboardingStep1';
 import { OnboardingStep2 } from '@/components/onboarding/OnboardingStep2';
 import { OnboardingStep3 } from '@/components/onboarding/OnboardingStep3';
+import type { ServiceTierLevel } from '@/types/tracker';
 
 type Step = 1 | 2 | 3;
 
@@ -43,6 +44,7 @@ export default function OnboardingPage() {
   const [projectSlug, setProjectSlug] = useState('');
   const [projectSlugManual, setProjectSlugManual] = useState(false);
   const [selectedTemplate, setSelectedTemplate] = useState<string>('software');
+  const [serviceTier, setServiceTier] = useState<ServiceTierLevel>('tier_1_sovereign');
 
   // Step 3 state
   const [result, setResult] = useState<{
@@ -98,6 +100,7 @@ export default function OnboardingPage() {
           project_name: projectName.trim(),
           project_slug: projectSlug.toLowerCase().replace(/[^a-z0-9-]/g, ''),
           template_id: selectedTemplate,
+          service_tier: serviceTier,
         }),
       });
 
@@ -196,12 +199,14 @@ export default function OnboardingPage() {
             projectName={projectName}
             projectSlug={projectSlug}
             selectedTemplate={selectedTemplate}
+            serviceTier={serviceTier}
             onProjectNameChange={handleProjectNameChange}
             onProjectSlugChange={(val) => {
               setProjectSlugManual(true);
               setProjectSlug(val.toLowerCase().replace(/[^a-z0-9-]/g, ''));
             }}
             onTemplateChange={setSelectedTemplate}
+            onServiceTierChange={setServiceTier}
             onBack={() => { setError(''); setStep(1); }}
             onSubmit={() => {
               if (!projectName.trim() || !projectSlug.trim()) {
