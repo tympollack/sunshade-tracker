@@ -55,7 +55,7 @@ import { WorkspaceSwitcher } from '@/components/WorkspaceSwitcher';
 import { SunShadeLogo } from '@/components/SunShadeLogo';
 import { NotificationBell } from '@/components/NotificationBell';
 import { AssistantWorkspaceSettingsCard } from '@/components/settings/AssistantWorkspaceSettingsCard';
-import { SCHEMA_TEMPLATES } from '@/lib/schema-templates';
+import { CreateProjectModal } from '@/components/modals/CreateProjectModal';
 import type { AssistantUserPreferences } from '@/lib/assistant/types';
 
 
@@ -63,16 +63,6 @@ interface PageProps {
   params: Promise<{
     tenantSlug: string;
   }>;
-}
-
-function slugify(str: string): string {
-  return str
-    .toLowerCase()
-    .trim()
-    .replace(/[^a-z0-9\s-]/g, '')
-    .replace(/\s+/g, '-')
-    .replace(/-+/g, '-')
-    .substring(0, 40);
 }
 
 interface SortableProjectItemProps {
@@ -218,14 +208,8 @@ export default function WorkspaceSettingsPage(props: PageProps) {
   const [restoringProjectId, setRestoringProjectId] = useState<string | null>(null);
   const [archiveRestoreSuccess, setArchiveRestoreSuccess] = useState<string | null>(null);
 
-  // Project creation state
+  // Project creation modal state
   const [showCreateProject, setShowCreateProject] = useState(false);
-  const [newProjName, setNewProjName] = useState('');
-  const [newProjSlug, setNewProjSlug] = useState('');
-  const [newProjDesc, setNewProjDesc] = useState('');
-  const [slugManuallyEdited, setSlugManuallyEdited] = useState(false);
-  const [isCreatingProject, setIsCreatingProject] = useState(false);
-  const [createProjectError, setCreateProjectError] = useState('');
 
   // Project manual reordering state (FEAT-TRK-PROJECT-MODAL-REORDER)
   const [projectList, setProjectList] = useState<any[]>([]);
@@ -570,52 +554,6 @@ export default function WorkspaceSettingsPage(props: PageProps) {
       alert(err.message || 'Error communicating with server.');
     } finally {
       setIsRegeneratingKey(false);
-    }
-  };
-
-  // Auto-slugify project name
-  const handleProjNameChange = (val: string) => {
-    setNewProjName(val);
-    if (!slugManuallyEdited) {
-      setNewProjSlug(slugify(val));
-    }
-  };
-
-  // Create project workflow
-  const handleCreateProject = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newProjName.trim() || !newProjSlug.trim()) return;
-
-    setIsCreatingProject(true);
-    setCreateProjectError('');
-
-    try {
-      const res = await apiFetch('/api/v1/projects', {
-        method: 'POST',
-        body: JSON.stringify({
-          name: newProjName.trim(),
-          slug: newProjSlug.trim(),
-          description: newProjDesc.trim() || null,
-          settings: SCHEMA_TEMPLATES[0].settings,
-        }),
-      });
-
-      const data = await res.json();
-      if (res.ok && data.project) {
-        setNewProjName('');
-        setNewProjSlug('');
-        setNewProjDesc('');
-        setSlugManuallyEdited(false);
-        setShowCreateProject(false);
-        // Refresh workspace data
-        await loadWorkspace();
-      } else {
-        setCreateProjectError(data.error || 'Failed to create project.');
-      }
-    } catch (err: any) {
-      setCreateProjectError(err.message || 'Failed to create project.');
-    } finally {
-      setIsCreatingProject(false);
     }
   };
 
@@ -1128,82 +1066,16 @@ export default function WorkspaceSettingsPage(props: PageProps) {
             )}
           </div>
 
-          {/* Project creation inline form */}
-          {showCreateProject && (
-            <form
-              onSubmit={handleCreateProject}
-              className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-3"
-            >
-              <h3 className="text-xs font-bold uppercase text-slate-300">Create New Project</h3>
-              <div className="grid md:grid-cols-2 gap-3">
-                <div className="space-y-1">
-                  <label className="text-[11px] text-slate-400">Project Name</label>
-                  <input
-                    type="text"
-                    placeholder="e.g. Core Platform"
-                    value={newProjName}
-                    onChange={(e) => handleProjNameChange(e.target.value)}
-                    required
-                    className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white focus:outline-none focus:border-emerald-500"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-[11px] text-slate-400">Project Slug</label>
-                  <input
-                    type="text"
-                    placeholder="e.g. core-platform"
-                    value={newProjSlug}
-                    onChange={(e) => {
-                      setSlugManuallyEdited(true);
-                      setNewProjSlug(e.target.value);
-                    }}
-                    required
-                    className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs font-mono text-emerald-400 focus:outline-none focus:border-emerald-500"
-                  />
-                </div>
-              </div>
-              <div className="space-y-1">
-                <label className="text-[11px] text-slate-400">Description (optional)</label>
-                <input
-                  type="text"
-                  placeholder="Short description of this project's scope"
-                  value={newProjDesc}
-                  onChange={(e) => setNewProjDesc(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white focus:outline-none focus:border-emerald-500"
-                />
-              </div>
-
-              {createProjectError && (
-                <p className="text-xs text-red-400 bg-red-950/40 border border-red-800/40 rounded p-2">
-                  {createProjectError}
-                </p>
-              )}
-
-              <div className="flex justify-end space-x-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => setShowCreateProject(false)}
-                  className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-xs text-slate-400"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={isCreatingProject || !newProjName.trim()}
-                  className="px-4 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs flex items-center space-x-1.5 disabled:opacity-50"
-                >
-                  {isCreatingProject ? (
-                    <>
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      <span>Creating…</span>
-                    </>
-                  ) : (
-                    <span>Create Project</span>
-                  )}
-                </button>
-              </div>
-            </form>
-          )}
+          {/* Project creation modal with Service & Support Tier selector */}
+          <CreateProjectModal
+            isOpen={showCreateProject}
+            tenantSlug={tenantSlug}
+            defaultServiceTier={tenantInfo?.settings?.service_tier || 'tier_1_sovereign'}
+            onClose={() => setShowCreateProject(false)}
+            onCreated={async () => {
+              await loadWorkspace();
+            }}
+          />
 
           <div className="space-y-2">
             {projectList.length ? (

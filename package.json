@@ -31,7 +31,7 @@
     "@digitalcanopy/health": "^0.2.1",
     "@digitalcanopy/security": "^0.2.0",
     "@digitalcanopy/supabase": "^0.3.0",
-    "@digitalcanopy/ui": "^0.7.1",
+    "@digitalcanopy/ui": "^0.7.2",
     "@dnd-kit/core": "^6.3.1",
     "@dnd-kit/sortable": "^10.0.0",
     "@dnd-kit/utilities": "^3.2.2",
@@ -49,7 +49,7 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@digitalcanopy/eslint-config": "^0.1.0",
+    "@digitalcanopy/eslint-config": "^0.2.0",
     "@testing-library/dom": "^10.4.0",
     "@testing-library/jest-dom": "8.0.0",
     "@testing-library/react": "^16.2.0",

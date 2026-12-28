@@ -34,10 +34,29 @@ export const DEFAULT_LIVE_DASHBOARD_SETTINGS: LiveDashboardSettings = {
   ],
 };
 
+export type ServiceTierLevel =
+  | 'tier_1_sovereign'
+  | 'tier_2_catalyst'
+  | 'tier_3_fractional';
+
+export type OnboardingStatus =
+  | 'discovery_pending'
+  | 'blueprint_generated'
+  | 'active_execution'
+  | 'completed';
+
+export interface DiagnosticMetadata {
+  baseline_employee_count?: number;
+  tech_stack?: string[];
+  primary_friction_domain?: string;
+  [key: string]: any;
+}
+
 export interface TenantSettings {
   live_dashboard_settings?: Partial<LiveDashboardSettings>;
   efficiency_dashboard_settings?: Partial<EfficiencyDashboardSchema>;
   efficiency_statement?: Partial<EfficiencyStatementConfig>;
+  service_tier?: ServiceTierLevel;
   velocity_conversion?: {
     default_hours_per_point?: number;
     [key: string]: any;
@@ -510,6 +529,10 @@ export interface ProjectSettings {
     default_model?: 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite' | 'gemini-helium' | 'gemini-4-neon';
   };
   efficiency_statement?: Partial<EfficiencyStatementConfig>;
+  service_tier?: ServiceTierLevel;
+  support_sla_hours?: number;
+  onboarding_status?: OnboardingStatus;
+  diagnostic_metadata?: DiagnosticMetadata;
   [key: string]: any;
 }
 
