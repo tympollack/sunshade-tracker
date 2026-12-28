@@ -163,6 +163,24 @@ export async function getVotarySentimentAction(params: {
       return { success: true, found: false, summary: null, error: null };
     }
 
+    // 2b. Verify workspace entitlement for Project Valerie ecosystem linkage
+    // (mirrors src/app/api/v1/webhooks/ecosystem/route.ts so arbitrary tenants cannot
+    // dereference Valerie records via ingested metadata links)
+    const isEcosystemAllowed =
+      tenant.slug === 'pym-energy' ||
+      tenant.slug === 'sunshade' ||
+      tenant.tier === 'demo' ||
+      Boolean(tenant.metadata?.ecosystem_enabled);
+
+    if (!isEcosystemAllowed) {
+      return {
+        success: false,
+        found: false,
+        summary: null,
+        error: `Unauthorized: Workspace "@${tenant.slug}" is not enabled for Project Valerie ecosystem links.`,
+      };
+    }
+
     const valerie = getValerieServiceClient();
     if (!valerie) {
       return { success: true, found: false, summary: null, error: null };
@@ -172,11 +190,13 @@ export async function getVotarySentimentAction(params: {
     let resolvedPortId: string | null = rawPortId;
 
     // 3. Resolve via valerie.ad_compliance_audits if linked by patchwork_port_id
+    // Restrict strictly to publicly visible statuses matching Valerie RLS (`ad_compliance_audits_select`).
     if (rawPortId) {
       const { data: audit, error: auditErr } = await valerie
         .from('ad_compliance_audits')
         .select('id, patchwork_port_id, decomposed_poll_id, status')
         .eq('patchwork_port_id', rawPortId)
+        .in('status', ['NORMALIZED', 'DELIBERATING', 'RESOLVED'])
         .order('created_at', { ascending: false })
         .limit(1)
         .maybeSingle();
@@ -206,7 +226,7 @@ export async function getVotarySentimentAction(params: {
       return { success: true, found: false, summary: null, error: null };
     }
 
-    // 4. Fetch poll metadata
+    // 4. Fetch poll metadata and public sealed decree (if any) before reading responses
     const { data: poll, error: pollErr } = await valerie
       .from('polls')
       .select('id, question_text, is_active')
@@ -229,6 +249,28 @@ export async function getVotarySentimentAction(params: {
       return { success: true, found: false, summary: null, error: null };
     }
 
+    // 4b. Fetch sealed sovereign decree (public read per Valerie RLS)
+    const { data: decree, error: decreeErr } = await valerie
+      .from('sovereign_decrees')
+      .select('id, decree_title, calibrated_consensus_share, verified_citizen_count, merkle_root_hash, status')
+      .eq('poll_id', resolvedPollId)
+      .maybeSingle();
+
+    if (decreeErr && !isMissingValerieObjectError(decreeErr)) {
+      return {
+        success: false,
+        found: false,
+        summary: null,
+        error: `Failed to fetch sovereign decree: ${decreeErr.message}`,
+      };
+    }
+
+    // Mirror Valerie RLS (`valerie_polls: authenticated read active`): never expose inactive
+    // polls unless backed by a public sovereign decree.
+    if (!poll.is_active && !decree) {
+      return { success: true, found: false, summary: null, error: null };
+    }
+
     // 5. Fetch ALL responses paginated past PostgREST 1,000-row cap (never return raw voter IDs)
     const responsesQuery = valerie
       .from('poll_responses')
@@ -244,22 +286,6 @@ export async function getVotarySentimentAction(params: {
         found: false,
         summary: null,
         error: `Failed to load Votary stance responses: ${respErr.message}`,
-      };
-    }
-
-    // 6. Fetch sealed sovereign decree if one exists
-    const { data: decree, error: decreeErr } = await valerie
-      .from('sovereign_decrees')
-      .select('id, decree_title, calibrated_consensus_share, verified_citizen_count, merkle_root_hash, status')
-      .eq('poll_id', resolvedPollId)
-      .maybeSingle();
-
-    if (decreeErr && !isMissingValerieObjectError(decreeErr)) {
-      return {
-        success: false,
-        found: false,
-        summary: null,
-        error: `Failed to fetch sovereign decree: ${decreeErr.message}`,
       };
     }
 

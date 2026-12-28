@@ -50,6 +50,42 @@ interface ActionRow {
   data: ProposedIngestItem | ProposedPatchItem | ProposedArchiveItem;
 }
 
+const MAX_EXTERNAL_REF_LEN = 48;
+
+function shortDeterministicHash(input: string): string {
+  // FNV-1a 32-bit hash for collision-resistant fallback prefixes when long IDs are bounded
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0').toUpperCase();
+}
+
+function generateFallbackProposalId(): string {
+  const rand =
+    typeof globalThis.crypto?.randomUUID === 'function'
+      ? globalThis.crypto.randomUUID().replace(/-/g, '').slice(0, 12)
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  return `prop-${rand}`;
+}
+
+export function buildFallbackExternalRefId(actionKey: string, index: number): string {
+  const suffix = `-INGEST-${index}`;
+  const stripped = actionKey.replace(new RegExp(`:ingest:${index}$`), '');
+  const sanitizedPrefix = stripped
+    .replace(/[^A-Za-z0-9-]/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .toUpperCase();
+  const maxPrefixLen = Math.max(8, MAX_EXTERNAL_REF_LEN - 3 - suffix.length);
+  const boundedPrefix =
+    sanitizedPrefix.length <= maxPrefixLen
+      ? sanitizedPrefix || 'BATCH'
+      : `${sanitizedPrefix.slice(0, maxPrefixLen - 9)}-${shortDeterministicHash(stripped)}`;
+  return `AI-${boundedPrefix}${suffix}`;
+}
+
 export function ProposalDiffCard({
   proposal,
   availableProjects,
@@ -59,10 +95,8 @@ export function ProposalDiffCard({
   onApplied,
   className,
 }: ProposalDiffCardProps) {
-  const proposalPrefix = useMemo(
-    () => proposal.proposal_id || `prop-${proposal.summary.slice(0, 12).replace(/\W+/g, '') || 'batch'}`,
-    [proposal.proposal_id, proposal.summary]
-  );
+  const [fallbackProposalId] = useState<string>(() => generateFallbackProposalId());
+  const proposalPrefix = proposal.proposal_id || fallbackProposalId;
 
   // Track inline target project & taxonomy overrides for newly drafted ingest items
   const [projectOverrides, setProjectOverrides] = useState<Record<string, string>>({});
@@ -117,9 +151,10 @@ export function ProposalDiffCard({
           ...(effectiveStatus !== undefined ? { status: effectiveStatus } : {}),
           ...(effectiveType !== undefined ? { item_type: effectiveType } : {}),
           // Deterministic ref ID prevents duplicate creation when retrying without an explicit ref
+          // while preserving proposal uniqueness and action index
           ...(item.external_ref_id
             ? { external_ref_id: item.external_ref_id }
-            : { external_ref_id: `AI-${actionKey.replace(/[^A-Za-z0-9-]/g, '-').toUpperCase().slice(0, 32)}` }),
+            : { external_ref_id: buildFallbackExternalRefId(actionKey, index) }),
         },
       });
     });
@@ -263,7 +298,7 @@ export function ProposalDiffCard({
         method: 'POST',
         headers,
         body: JSON.stringify({
-          proposal_id: proposal.proposal_id,
+          proposal_id: proposalPrefix,
           mode: proposal.mode,
           override_guard: overrideGuard || undefined,
           ingest_items,

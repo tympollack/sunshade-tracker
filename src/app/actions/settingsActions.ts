@@ -924,6 +924,13 @@ export async function updateEfficiencyStatementConfigAction(
         };
       }
 
+      if (normalized.currency_symbol !== workspaceDefaults.currency_symbol) {
+        return {
+          success: false,
+          error: `Project currency overrides are not supported in workspace statements. Use workspace currency "${workspaceDefaults.currency_symbol}" (received "${normalized.currency_symbol}").`,
+        };
+      }
+
       const payloadToSave = buildSparseProjectEfficiencyOverride(
         workspaceDefaults,
         parsed.data,
