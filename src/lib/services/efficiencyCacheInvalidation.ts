@@ -421,7 +421,7 @@ export async function refreshRecentAndDirtyRollups(params?: {
     const datesToRefresh: string[] = [recentStartStr, recentEndStr];
 
     try {
-      let dirtyQuery: any = client
+      const dirtyQuery: any = client
         .from('efficiency_dirty_dates')
         .select('bucket_date')
         .eq('tenant_id', tenantId);

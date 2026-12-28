@@ -9,6 +9,7 @@ import {
   RefreshCw,
   Eye,
   PanelLeft,
+  Sparkles,
 } from 'lucide-react';
 import { SunShadeLogo } from '@/components/SunShadeLogo';
 import { NavToolsDropdown } from '@/components/NavToolsDropdown';
@@ -53,6 +54,8 @@ export interface ProjectHeaderProps {
   tenantInfo: WorkspaceItem | null;
   onArchiveProject: () => void;
   onToggleMobileNav?: () => void;
+  isAssistantOpen?: boolean;
+  onToggleAssistant?: () => void;
 }
 
 export function ProjectHeader(props: ProjectHeaderProps) {
@@ -80,6 +83,8 @@ export function ProjectHeader(props: ProjectHeaderProps) {
     tenantInfo,
     onArchiveProject,
     onToggleMobileNav,
+    isAssistantOpen = false,
+    onToggleAssistant,
   } = props;
 
   const handleTabChange = onTabChange;
@@ -161,6 +166,25 @@ export function ProjectHeader(props: ProjectHeaderProps) {
           >
             <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
             <span className="hidden md:inline whitespace-nowrap">{deviations.length} Deviation{deviations.length !== 1 ? 's' : ''}</span>
+          </button>
+        )}
+
+        {/* Gemini Assistant Trigger (Cmd/Ctrl + J) */}
+        {onToggleAssistant && (
+          <button
+            type="button"
+            onClick={onToggleAssistant}
+            className={`p-2 rounded-lg border transition-colors shrink-0 cursor-pointer ${
+              isAssistantOpen
+                ? 'bg-emerald-600 border-emerald-500 text-white'
+                : 'bg-slate-900 hover:bg-slate-800 border-slate-800 text-emerald-300 hover:text-emerald-200'
+            }`}
+            title="Gemini Assistant (Cmd/Ctrl + J)"
+            aria-label="Toggle Gemini Assistant"
+            aria-pressed={isAssistantOpen}
+            data-testid="header-assistant-btn"
+          >
+            <Sparkles className="w-4 h-4" />
           </button>
         )}
 

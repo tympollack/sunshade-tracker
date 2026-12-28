@@ -211,6 +211,19 @@ const PROTECTED_LOCK_POLICY_KEYS = [
   'reassignment_cooldown_until',
 ] as const;
 
+const PROTECTED_POLICY_KEY_SET = new Set<string>([
+  ...PROTECTED_VERIFICATION_POLICY_KEYS,
+  ...PROTECTED_LOCK_POLICY_KEYS,
+]);
+
+/**
+ * Returns true if the given metadata key is protected against non-admin edits
+ * or untrusted ingest-conflict auto-application.
+ */
+export function isProtectedPolicyMetadataKey(key: string): boolean {
+  return PROTECTED_POLICY_KEY_SET.has(key);
+}
+
 function stableMetaEqual(a: unknown, b: unknown): boolean {
   if (a === b) return true;
   if (a === undefined && b === undefined) return true;

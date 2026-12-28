@@ -4,17 +4,17 @@ export const HexColorRegex = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/
 
 export const HierarchyLevelSchema = z.object({
   type: z
-    .string({ required_error: 'Type is required' })
+    .string({ error: (issue) => (issue.input === undefined ? 'Type is required' : undefined) })
     .min(1, 'Type cannot be empty'),
   label: z
-    .string({ required_error: 'Label is required' })
+    .string({ error: (issue) => (issue.input === undefined ? 'Label is required' : undefined) })
     .min(1, 'Label cannot be empty'),
   level: z
-    .number({ required_error: 'Level is required' })
+    .number({ error: (issue) => (issue.input === undefined ? 'Level is required' : undefined) })
     .int('Level must be an integer')
     .min(0, 'Level must be >= 0'),
   allowed_parents: z.array(z.string(), {
-    required_error: 'allowed_parents must be an array of string types',
+    error: 'allowed_parents must be an array of string types',
   }),
   color: z
     .string()
@@ -32,15 +32,15 @@ export const LifecycleStageEnum = z.enum([
 
 export const StatusDefinitionSchema = z.object({
   id: z
-    .string({ required_error: 'Status ID is required' })
+    .string({ error: (issue) => (issue.input === undefined ? 'Status ID is required' : undefined) })
     .min(1, 'Status ID cannot be empty'),
   label: z
-    .string({ required_error: 'Status label is required' })
+    .string({ error: (issue) => (issue.input === undefined ? 'Status label is required' : undefined) })
     .min(1, 'Status label cannot be empty'),
   color: z
-    .string({ required_error: 'Status color is required' })
+    .string({ error: (issue) => (issue.input === undefined ? 'Status color is required' : undefined) })
     .regex(HexColorRegex, 'Color must be a valid hex string (e.g. #94a3b8)'),
-  order: z.number({ required_error: 'Status order is required' }),
+  order: z.number({ error: (issue) => (issue.input === undefined ? 'Status order is required' : undefined) }),
   is_completed: z.boolean().optional(),
   lifecycle_category: LifecycleStageEnum.optional(),
 });
@@ -60,7 +60,7 @@ export const CustomFieldSchema = z.union([
       required: z.boolean().optional(),
     })
     .passthrough(),
-  z.record(z.union([z.array(z.string()), z.any()])),
+  z.record(z.string(), z.union([z.array(z.string()), z.any()])),
 ]);
 
 export const WorkMetricConfigSchema = z.object({
@@ -78,24 +78,58 @@ export const RowColumnConfigSchema = z.object({
   views: z.array(z.enum(['tree', 'table'])).optional(),
 });
 
+export const EfficiencyStatementSchema = z
+  .object({
+    inherit_workspace_defaults: z.boolean().optional(),
+    baseline_hourly_rate: z.number().finite().positive().optional(),
+    currency_symbol: z.string().min(1).max(8).optional(),
+    work_unit_field: z.string().min(1).max(64).optional(),
+    default_hours_per_unit: z.number().finite().min(0).optional(),
+    platform_subscription_fee: z.number().finite().min(0).optional(),
+    categories: z
+      .array(
+        z
+          .object({
+            id: z.string().min(1),
+            label: z.string().min(1),
+            description: z.string().optional(),
+            hours_per_item: z.number().finite().min(0),
+            hourly_rate_override: z.number().finite().min(0).nullable().optional(),
+            formula: z.string().max(256).nullable().optional(),
+            match: z
+              .object({
+                item_types: z.array(z.string()).optional(),
+                statuses: z.array(z.string()).optional(),
+                metadata_tags: z
+                  .record(z.string(), z.union([z.string(), z.number(), z.boolean()]))
+                  .optional(),
+              })
+              .optional(),
+          })
+          .passthrough()
+      )
+      .optional(),
+  })
+  .passthrough();
+
 export const ProjectSettingsSchema = z
   .object({
     schema_version: z.string().optional().default('1.0'),
     hierarchy: z
       .array(HierarchyLevelSchema, {
-        invalid_type_error: 'hierarchy must be an array of level definitions',
+        error: 'hierarchy must be an array of level definitions',
       })
       .min(1, 'hierarchy array cannot be empty')
       .optional(),
     statuses: z
       .array(StatusDefinitionSchema, {
-        invalid_type_error: 'statuses must be an array of status definitions',
+        error: 'statuses must be an array of status definitions',
       })
       .min(1, 'statuses array cannot be empty')
       .optional(),
     custom_fields: z
       .array(CustomFieldSchema, {
-        invalid_type_error: 'custom_fields must be an array',
+        error: 'custom_fields must be an array',
       })
       .nullable()
       .optional()
@@ -104,7 +138,7 @@ export const ProjectSettingsSchema = z
     work_metric_config: WorkMetricConfigSchema.nullable().optional(),
     work_unit_field: z.string().nullable().optional(),
     process_efficiency_factor: z
-      .number({ invalid_type_error: 'process_efficiency_factor must be a number' })
+      .number({ error: 'process_efficiency_factor must be a number' })
       .finite('process_efficiency_factor must be a finite number')
       .min(0.1, 'process_efficiency_factor must be >= 0.1')
       .max(5.0, 'process_efficiency_factor must be <= 5.0')
@@ -116,14 +150,14 @@ export const ProjectSettingsSchema = z
       .enum(['1_week', '2_weeks', 'month', 'quarter', 'custom'])
       .nullable()
       .optional(),
-    sprint_settings: z.record(z.any()).nullable().optional(),
-    sprint_metrics: z.record(z.any()).nullable().optional(),
-    metric_rules: z.record(z.any()).nullable().optional(),
+    sprint_settings: z.record(z.string(), z.any()).nullable().optional(),
+    sprint_metrics: z.record(z.string(), z.any()).nullable().optional(),
+    metric_rules: z.record(z.string(), z.any()).nullable().optional(),
     github_repo: z.string().nullable().optional(),
     repository_url: z.string().nullable().optional(),
     automations: z.array(z.any()).nullable().optional(),
     transition_guards: z.array(z.any()).nullable().optional(),
-    workflow: z.record(z.any()).nullable().optional(),
+    workflow: z.record(z.string(), z.any()).nullable().optional(),
     templates: z.any().nullable().optional(),
     release_notes_config: z
       .object({
@@ -134,11 +168,22 @@ export const ProjectSettingsSchema = z
         tracked_statuses: z.array(z.string()).optional(),
         categories: z.array(z.string()).optional(),
         tone: z.enum(['peplink_plain', 'technical_spec', 'executive_value']).optional(),
-        destinations: z.array(z.record(z.any())).optional(),
+        destinations: z.array(z.record(z.string(), z.any())).optional(),
       })
       .passthrough()
       .nullable()
       .optional(),
+    assistant: z
+      .object({
+        enabled: z.boolean().optional(),
+        default_model: z
+          .enum(['gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'gemini-helium', 'gemini-4-neon'])
+          .optional(),
+      })
+      .passthrough()
+      .nullable()
+      .optional(),
+    efficiency_statement: EfficiencyStatementSchema.nullable().optional(),
   })
   .passthrough();
 
@@ -147,7 +192,7 @@ export interface SchemaLintError {
   message: string;
 }
 
-export function formatZodPath(pathSegments: (string | number)[]): string {
+export function formatZodPath(pathSegments: PropertyKey[]): string {
   if (pathSegments.length === 0) return 'settings';
   let formatted = '';
   for (let i = 0; i < pathSegments.length; i++) {
@@ -158,7 +203,7 @@ export function formatZodPath(pathSegments: (string | number)[]): string {
       if (formatted.length > 0) {
         formatted += '.';
       }
-      formatted += seg;
+      formatted += String(seg);
     }
   }
   return formatted;
@@ -181,7 +226,7 @@ export function lintProjectSettings(settings: unknown): {
 
   const result = ProjectSettingsSchema.safeParse(settings);
   if (!result.success) {
-    const errors: SchemaLintError[] = result.error.errors.map((err) => ({
+    const errors: SchemaLintError[] = result.error.issues.map((err) => ({
       path: formatZodPath(err.path),
       message: err.message,
     }));

@@ -1,6 +1,8 @@
 'use client';
 
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import { createPortal } from 'react-dom';
+import { useModalScrollLock } from '@/hooks/useModalScrollLock';
 import {
   GitCompare,
   X,
@@ -291,14 +293,17 @@ export const SprintDiffModal: React.FC<SprintDiffModalProps> = ({
     );
   }, [diff]);
 
-  if (!isOpen) return null;
+  useModalScrollLock(isOpen);
 
-  return (
+  if (!isOpen || typeof document === 'undefined') return null;
+
+  return createPortal(
     <div
       data-testid="sprint-diff-modal"
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md animate-in fade-in duration-200"
     >
       <div
+        data-modal-content="true"
         className="w-full max-w-4xl rounded-2xl bg-[#090d16] border border-slate-800 shadow-2xl overflow-hidden flex flex-col max-h-[85dvh]"
         role="dialog"
         aria-modal="true"
@@ -330,7 +335,7 @@ export const SprintDiffModal: React.FC<SprintDiffModalProps> = ({
         </div>
 
         {/* Modal Body */}
-        <div className="p-5 space-y-5 overflow-y-auto flex-1 custom-scrollbar">
+        <div className="p-5 space-y-5 overflow-y-auto overscroll-contain flex-1 custom-scrollbar">
           {/* Snapshot Selectors & Presets */}
           <div className="p-4 rounded-xl bg-slate-900/60 border border-slate-800 space-y-4">
             <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
@@ -822,6 +827,7 @@ export const SprintDiffModal: React.FC<SprintDiffModalProps> = ({
           </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 };

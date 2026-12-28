@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useEffect, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import { WorkItem, ProjectSettings, AuditLogEntry, SprintDefinition } from '@/types/tracker';
 import { ConfirmDeleteModal } from '@/components/ConfirmDeleteModal';
 import { AssociatedItemsTab } from '@/components/modal/tabs/AssociatedItemsTab';
@@ -15,6 +16,15 @@ import { useModalScrollLock } from '@/hooks/useModalScrollLock';
 import { WorkItemComments } from '@/components/WorkItemComments';
 import { getCommentCount } from '@/app/actions/commentActions';
 import { MintAttestationBanner } from '@/components/work-items/MintAttestationBanner';
+import { VotarySentimentCard } from '@/components/votary/VotarySentimentCard';
+import { resolveVotaryLinkage } from '@/lib/services/votaryService';
+import {
+  IngestConflictBanner,
+  getIngestConflicts,
+  isApplicableIngestConflictField,
+} from '@/components/work-items/IngestConflictBanner';
+import { getWorkMetricConfig, type IngestConflictEntry } from '@/types/tracker';
+import type { AssistantTriggerContext } from '@/lib/assistant/types';
 import { isItemCompletedInSettings } from '@/lib/sprint-utils';
 
 export interface ProjectInfo {
@@ -51,6 +61,7 @@ export interface WorkItemModalProps {
   hideCompletedSprints?: boolean;
   onToggleHideCompletedSprints?: () => void;
   onMintRetried?: (updatedItem: WorkItem) => void;
+  onAssistWithGemini?: (ctx: AssistantTriggerContext) => void;
 }
 
 export function WorkItemModal(props: WorkItemModalProps) {
@@ -186,7 +197,9 @@ export function WorkItemModal(props: WorkItemModalProps) {
     }
   };
 
-  return (
+  if (typeof document === 'undefined') return null;
+
+  return createPortal(
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-in fade-in duration-200"
       onWheel={(e) => {
@@ -206,16 +219,19 @@ export function WorkItemModal(props: WorkItemModalProps) {
           itemType={form.itemType}
           levelColor={form.levelColor}
           isLocked={form.isLocked}
+          isReadOnly={isReadOnly}
           activeTab={activeTab}
           onTabChange={setActiveTab}
           childCount={childItems.length}
           auditLogsCount={auditLogs.length}
           commentsCount={commentsCount}
+          metadata={form.metadata}
           tenantSlug={tenantSlug}
           projectSettings={form.effectiveProjectSettings}
           onClose={onClose}
           onRequestDelete={() => setShowConfirmDelete(true)}
           onRefreshAuditLogs={fetchAuditLogs}
+          onAssistWithGemini={props.onAssistWithGemini}
         />
 
         <div className="p-6 space-y-5 overflow-y-auto overscroll-contain custom-scrollbar flex-1 min-h-0">
@@ -253,6 +269,79 @@ export function WorkItemModal(props: WorkItemModalProps) {
             />
           ) : (
             <div className="space-y-4">
+              <IngestConflictBanner
+                metadata={form.metadata}
+                metricFieldKey={getWorkMetricConfig(form.effectiveProjectSettings).field_key}
+                isReadOnly={isReadOnly || form.isLocked}
+                onKeepCurrent={(conflict: IngestConflictEntry) => {
+                  const remaining = getIngestConflicts(form.metadata).filter(
+                    (c) => c.field !== conflict.field
+                  );
+                  if (remaining.length > 0) {
+                    form.handleUpdateMetaField('ingest_conflicts', JSON.stringify(remaining));
+                  } else {
+                    form.handleRemoveMetaField('ingest_conflicts');
+                  }
+                }}
+                onApplyIncoming={(conflict: IngestConflictEntry) => {
+                  const metricKey = getWorkMetricConfig(form.effectiveProjectSettings).field_key;
+                  if (!isApplicableIngestConflictField(conflict.field, metricKey)) {
+                    return `Refusing to apply untrusted or protected field "${conflict.field}".`;
+                  }
+                  if (conflict.field === 'status') {
+                    const nextStatus = String(conflict.incoming_value ?? '');
+                    if (!nextStatus) return 'Incoming status value is empty and cannot be applied.';
+                    form.setStatus(nextStatus);
+                  } else if (conflict.field === 'assignee') {
+                    form.setAssignee(
+                      conflict.incoming_value === null || conflict.incoming_value === undefined
+                        ? ''
+                        : String(conflict.incoming_value)
+                    );
+                  } else if (conflict.field === 'parent_ref_id') {
+                    if (conflict.incoming_value === null || conflict.incoming_value === undefined) {
+                      form.setParentId('');
+                    } else if (
+                      typeof conflict.incoming_parent_id === 'string' &&
+                      conflict.incoming_parent_id.trim()
+                    ) {
+                      form.setParentId(conflict.incoming_parent_id.trim());
+                    } else {
+                      const refKey = String(conflict.incoming_value).trim();
+                      const match = allItems.find(
+                        (candidate) =>
+                          candidate.project_id === item.project_id &&
+                          candidate.external_ref_id === refKey
+                      );
+                      if (!match) {
+                        return `Cannot apply parent '${refKey}': parent item not found in project.`;
+                      }
+                      form.setParentId(match.id);
+                    }
+                  } else if (conflict.field.startsWith('metadata.')) {
+                    const metaKey = conflict.field.slice('metadata.'.length);
+                    if (metaKey) {
+                      form.handleUpdateMetaField(
+                        metaKey,
+                        conflict.incoming_value === null || conflict.incoming_value === undefined
+                          ? ''
+                          : typeof conflict.incoming_value === 'object'
+                          ? JSON.stringify(conflict.incoming_value)
+                          : String(conflict.incoming_value)
+                      );
+                    }
+                  }
+                  const remaining = getIngestConflicts(form.metadata).filter(
+                    (c) => c.field !== conflict.field
+                  );
+                  if (remaining.length > 0) {
+                    form.handleUpdateMetaField('ingest_conflicts', JSON.stringify(remaining));
+                  } else {
+                    form.handleRemoveMetaField('ingest_conflicts');
+                  }
+                }}
+                testId="modal-ingest-conflict-banner"
+              />
               <MintAttestationBanner
                 item={item}
                 metadata={form.metadata}
@@ -285,6 +374,18 @@ export function WorkItemModal(props: WorkItemModalProps) {
                   props.onMintRetried?.(updatedItem);
                 }}
               />
+              {(() => {
+                const linkage = resolveVotaryLinkage(form.metadata);
+                if (!linkage.pollId && !linkage.patchworkPortId) return null;
+                return (
+                  <VotarySentimentCard
+                    tenantSlug={tenantSlug}
+                    itemId={item.id}
+                    pollId={linkage.pollId}
+                    patchworkPortId={linkage.patchworkPortId}
+                  />
+                );
+              })()}
               <ItemDetailsTab
                 item={item}
               title={form.title}
@@ -365,6 +466,7 @@ export function WorkItemModal(props: WorkItemModalProps) {
           onConfirm={handleDelete}
         />
       )}
-    </div>
+    </div>,
+    document.body
   );
 }

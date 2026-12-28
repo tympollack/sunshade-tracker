@@ -157,7 +157,8 @@ export async function DELETE(req: NextRequest) {
 
   try {
     const body = await req.json();
-    let { id, slug } = body;
+    const { slug } = body;
+    let { id } = body;
 
     if (!id && slug) {
       const { data: projBySlug } = await supabaseAdmin

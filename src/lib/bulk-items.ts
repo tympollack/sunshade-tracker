@@ -2036,7 +2036,7 @@ export async function handleBulkUpdateItems(
             if (original.sprint_id !== undefined) {
               rollbackPayload.sprint_id = isUuid(original.sprint_id) ? original.sprint_id : null;
             }
-            let rollRes = await supabaseAdmin
+            const rollRes = await supabaseAdmin
               .from('work_items')
               .update(rollbackPayload)
               .eq('id', item.id)
@@ -2530,7 +2530,7 @@ export async function handleBulkUpdateItems(
             if (original.sprint_id !== undefined) {
               rollbackPayload.sprint_id = isUuid(original.sprint_id) ? original.sprint_id : null;
             }
-            let rollRes = await supabaseAdmin
+            const rollRes = await supabaseAdmin
               .from('work_items')
               .update(rollbackPayload)
               .eq('id', item.id)

@@ -72,7 +72,7 @@ describe('TASK-TRK-CONTEXT-INJECTION: Dynamic Agent Context & Execution Spec Rou
 
   function createMockQueryBuilder(itemsMap: Record<string, any>, projectData: any = null) {
     return (table: string) => {
-      let currentFilter: { id?: string; external_ref_id?: string } = {};
+      const currentFilter: { id?: string; external_ref_id?: string } = {};
 
       const builder: any = {
         select: vi.fn(() => builder),

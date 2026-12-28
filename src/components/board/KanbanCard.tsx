@@ -20,6 +20,7 @@ import { getHierarchyLevelColor } from '@/lib/hierarchy-colors';
 import { PointBadge } from '@/components/common/PointBadge';
 import { SpYieldBadge } from '@/components/board/SpYieldBadge';
 import { CardMetadataChips } from '@/components/board/CardMetadataChips';
+import { IngestConflictChip, getIngestConflicts } from '@/components/work-items/IngestConflictBanner';
 
 function formatCardTimestamp(dateString?: string): string | null {
   if (!dateString) return null;
@@ -172,6 +173,7 @@ export const KanbanCard: React.FC<KanbanCardProps> = ({
   const isStalled = isSevereStalled || hasFlag('stall') || hasFlag('stalled');
   const isAging = (!isStalled && isAgingInProgress) || hasFlag('aging');
   const isReview = hasFlag('review') || hasFlag('in_review') || Boolean(item.metadata?.needs_review);
+  const ingestConflictCount = getIngestConflicts(item.metadata).length;
 
   if (compact) {
     return (
@@ -326,6 +328,14 @@ export const KanbanCard: React.FC<KanbanCardProps> = ({
               </span>
             )}
 
+            {ingestConflictCount > 0 && (
+              <IngestConflictChip
+                count={ingestConflictCount}
+                compact
+                testId={`card-ingest-conflict-badge-${item.id}`}
+              />
+            )}
+
             {isCardImmutable && (
               <span
                 className="flex items-center space-x-1 text-[10px] px-1.5 py-0.5 rounded bg-purple-950/60 text-purple-300 border border-purple-800/50 shrink-0 font-sans"
@@ -412,7 +422,7 @@ export const KanbanCard: React.FC<KanbanCardProps> = ({
       onDoubleClick={() => onEditItem?.(item)}
       data-testid={`kanban-card-${item.id}`}
       data-guard-rejected={isGuardRejected ? 'true' : undefined}
-      className={`w-full min-w-0 overflow-hidden relative p-2.5 rounded-lg border border-slate-800 bg-slate-900/90 transition-all space-y-1.5 shadow-sm group hover:border-slate-700 max-h-[380px] overflow-y-auto overscroll-contain custom-scrollbar ${
+      className={`w-full min-w-0 overflow-hidden relative p-2.5 rounded-lg border border-slate-800 bg-slate-900/90 transition-all space-y-1.5 shadow-sm group hover:border-slate-700 max-h-[380px] overflow-y-auto custom-scrollbar ${
         isCardImmutable || isReadOnly ? 'cursor-default' : 'cursor-grab active:cursor-grabbing'
       } ${
         isGuardRejected ? 'ring-2 ring-rose-500 border-rose-500/80 ' : ''
@@ -541,6 +551,7 @@ export const KanbanCard: React.FC<KanbanCardProps> = ({
         isStalled ||
         isAging ||
         isReview ||
+        ingestConflictCount > 0 ||
         isCardImmutable) && (
         <div
           data-testid={`kanban-card-badges-${item.id}`}
@@ -622,6 +633,13 @@ export const KanbanCard: React.FC<KanbanCardProps> = ({
               <Lock className="w-2.5 h-2.5 text-purple-400" />
               <span>Locked</span>
             </span>
+          )}
+
+          {ingestConflictCount > 0 && (
+            <IngestConflictChip
+              count={ingestConflictCount}
+              testId={`card-ingest-conflict-badge-${item.id}`}
+            />
           )}
         </div>
       )}

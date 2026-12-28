@@ -54,7 +54,9 @@ import { UserMenu } from '@/components/UserMenu';
 import { WorkspaceSwitcher } from '@/components/WorkspaceSwitcher';
 import { SunShadeLogo } from '@/components/SunShadeLogo';
 import { NotificationBell } from '@/components/NotificationBell';
+import { AssistantWorkspaceSettingsCard } from '@/components/settings/AssistantWorkspaceSettingsCard';
 import { SCHEMA_TEMPLATES } from '@/lib/schema-templates';
+import type { AssistantUserPreferences } from '@/lib/assistant/types';
 
 
 interface PageProps {
@@ -243,6 +245,8 @@ export default function WorkspaceSettingsPage(props: PageProps) {
   });
   const [isSavingPrefs, setIsSavingPrefs] = useState(false);
   const [prefsSavedMessage, setPrefsSavedMessage] = useState(false);
+  const [globalAssistantEnabled, setGlobalAssistantEnabled] = useState(true);
+  const [userAssistantPrefs, setUserAssistantPrefs] = useState<AssistantUserPreferences>({});
 
   const apiFetch = useCallback(
     (path: string, options?: RequestInit) =>
@@ -274,6 +278,12 @@ export default function WorkspaceSettingsPage(props: PageProps) {
 
         if (data.user?.notification_preferences) {
           setNotificationPrefs(data.user.notification_preferences);
+        }
+        if (typeof data.assistant_feature_enabled === 'boolean') {
+          setGlobalAssistantEnabled(data.assistant_feature_enabled);
+        }
+        if (data.user?.assistant_preferences) {
+          setUserAssistantPrefs(data.user.assistant_preferences);
         }
 
         // Strictly validate that tenantSlug matches an authorized workspace
@@ -744,7 +754,7 @@ export default function WorkspaceSettingsPage(props: PageProps) {
                 Public Guest Access
               </h2>
             </div>
-            {Boolean(tenantInfo?.metadata?.is_public || tenantInfo?.tier === 'demo' || tenantInfo?.slug === 'sunshade') ? (
+            {tenantInfo?.metadata?.is_public || tenantInfo?.tier === 'demo' || tenantInfo?.slug === 'sunshade' ? (
               <span className="text-xs px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 font-semibold flex items-center space-x-1">
                 <Check className="w-3 h-3" />
                 <span>Publicly Accessible</span>
@@ -776,14 +786,14 @@ export default function WorkspaceSettingsPage(props: PageProps) {
               onClick={handleTogglePublic}
               disabled={isTogglingPublic || tenantInfo?.slug === 'sunshade' || tenantInfo?.tier === 'demo'}
               className={`w-11 h-6 flex items-center rounded-full p-1 transition-colors ${
-                Boolean(tenantInfo?.metadata?.is_public || tenantInfo?.tier === 'demo' || tenantInfo?.slug === 'sunshade')
+                tenantInfo?.metadata?.is_public || tenantInfo?.tier === 'demo' || tenantInfo?.slug === 'sunshade'
                   ? 'bg-emerald-500'
                   : 'bg-slate-700'
               } disabled:opacity-50`}
             >
               <div
                 className={`bg-white w-4 h-4 rounded-full shadow-md transform transition-transform ${
-                  Boolean(tenantInfo?.metadata?.is_public || tenantInfo?.tier === 'demo' || tenantInfo?.slug === 'sunshade')
+                  tenantInfo?.metadata?.is_public || tenantInfo?.tier === 'demo' || tenantInfo?.slug === 'sunshade'
                     ? 'translate-x-5'
                     : 'translate-x-0'
                 }`}
@@ -840,6 +850,13 @@ export default function WorkspaceSettingsPage(props: PageProps) {
               </p>
             </div>
             <div className="flex items-center space-x-2 self-start sm:self-center flex-shrink-0">
+              <Link
+                href={`/${tenantSlug}/settings/efficiency-config`}
+                className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs flex items-center space-x-1.5 transition-colors"
+              >
+                <Settings className="w-3.5 h-3.5 text-emerald-400" />
+                <span>Configure Rules</span>
+              </Link>
               <Link
                 href={`/${tenantSlug}/statements`}
                 className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs flex items-center space-x-1.5 transition-colors"
@@ -1234,6 +1251,26 @@ export default function WorkspaceSettingsPage(props: PageProps) {
             )}
           </div>
         </div>
+
+        {/* Gemini Assistant User Preferences & Admin Controls */}
+        {tenantInfo && (
+          <AssistantWorkspaceSettingsCard
+            tenantId={tenantInfo.id}
+            tenantSlug={tenantSlug}
+            tenantSettings={tenantInfo.settings}
+            globalFeatureEnabled={globalAssistantEnabled}
+            canManageWorkspace={canManageProjects}
+            userPreferences={userAssistantPrefs}
+            onTenantSettingsUpdated={(nextSettings) => {
+              setTenantInfo((prev: any) =>
+                prev ? { ...prev, settings: nextSettings } : prev
+              );
+            }}
+            onUserPreferencesUpdated={(nextPrefs) => {
+              setUserAssistantPrefs(nextPrefs);
+            }}
+          />
+        )}
 
         {/* Archived Projects Card (TASK-TRK-PROJECT-ARCHIVE-VIEW) */}
         <div className="p-6 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-4">

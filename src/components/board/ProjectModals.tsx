@@ -13,6 +13,7 @@ import { ManageSprintsModal } from '@/components/ManageSprintsModal';
 import { GlobalSearchModal } from '@/components/GlobalSearchModal';
 import { SchemaDeviation } from '@/lib/schema-deviation';
 import { useModalScrollLock } from '@/hooks/useModalScrollLock';
+import type { AssistantTriggerContext } from '@/lib/assistant/types';
 
 export interface ProjectModalsProps {
   isReadOnly: boolean;
@@ -101,6 +102,7 @@ export interface ProjectModalsProps {
   // Archive in-flight state
   isArchiving?: boolean;
   onMintRetried?: (updatedItem: WorkItem) => void;
+  onAssistWithGemini?: (ctx: AssistantTriggerContext) => void;
 }
 
 export function ProjectModals(props: ProjectModalsProps) {
@@ -178,6 +180,7 @@ export function ProjectModals(props: ProjectModalsProps) {
     getStatusesForProject,
     isArchiving = false,
     onMintRetried,
+    onAssistWithGemini,
   } = props;
 
   const isAnyModalOpen = Boolean(
@@ -220,6 +223,7 @@ export function ProjectModals(props: ProjectModalsProps) {
         hideCompletedSprints={hideCompletedSprints}
         onToggleHideCompletedSprints={onToggleHideCompletedSprints}
         onMintRetried={onMintRetried}
+        onAssistWithGemini={onAssistWithGemini}
       />
 
       {!isReadOnly && (

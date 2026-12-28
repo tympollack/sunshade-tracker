@@ -15,8 +15,10 @@ import {
   CheckSquare,
   Square,
   Clock,
+  Sparkles,
 } from 'lucide-react';
 import { WorkItem, WorkItemNode, ProjectSettings, StatusDefinition, HierarchyLevel, SprintDefinition, getWorkMetricConfig } from '@/types/tracker';
+import type { AssistantTriggerContext } from '@/lib/assistant/types';
 import { FilterMultiSelect, FilterOption } from '@/components/FilterMultiSelect';
 import { PointModeSwitcher } from '@/components/PointModeSwitcher';
 import { RowColumnsPicker } from '@/components/common/RowColumnsPicker';
@@ -108,6 +110,7 @@ export interface SprintViewContainerProps {
   onLoadColdArchive?: () => Promise<void> | void;
   tenantSlug?: string;
   projectSlug?: string;
+  onPlanWithGemini?: (ctx: AssistantTriggerContext) => void;
 }
 
 const UUID_SPRINT_ID_REGEX =
@@ -219,6 +222,7 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
     onLoadColdArchive,
     tenantSlug = 'default',
     projectSlug = 'default',
+    onPlanWithGemini,
   } = props;
 
   const rowColumns = useRowColumns(projectSettings, 'table', projectSlug, items, tenantSlug);
@@ -688,6 +692,35 @@ export function SprintViewContainer(props: SprintViewContainerProps) {
               data-testid="sprint-reset-filters-btn"
             >
               Reset
+            </button>
+          )}
+
+          {/* Plan with Gemini Trigger */}
+          {onPlanWithGemini && (
+            <button
+              type="button"
+              onClick={() => {
+                const activeIds = availableSprintDefs
+                  .filter((s) => s.status === 'active' || s.is_active || s.status === 'planned')
+                  .map((s) => s.id || s.name)
+                  .filter(Boolean);
+                const scope = isAllProjects ? 'portfolio' : 'project';
+                onPlanWithGemini({
+                  scope,
+                  mode: 'plan',
+                  sprintIds: activeIds,
+                  prompt:
+                    scope === 'portfolio'
+                      ? `Plan upcoming cycles across the portfolio (${activeIds.length > 0 ? activeIds.join(', ') : 'active/planned sprints'}). Compare open points and trailing velocity per project.`
+                      : `Plan upcoming sprint capacity for ${projectSlug || 'this project'} (${activeIds.length > 0 ? activeIds.join(', ') : 'active/planned sprints'}) using trailing velocity and open backlog.`,
+                });
+              }}
+              className="px-3 py-1.5 rounded-lg bg-emerald-950/60 hover:bg-emerald-900/70 border border-emerald-500/40 text-xs text-emerald-300 hover:text-emerald-200 transition-colors flex items-center space-x-1.5 font-medium cursor-pointer"
+              data-testid="sprint-plan-gemini-btn"
+              title="Plan with Gemini"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>Plan with Gemini</span>
             </button>
           )}
 

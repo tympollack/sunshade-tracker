@@ -25,6 +25,7 @@ const IGNORED_KEYS = new Set([
   'yield_amount',
   'sp_yield',
   'fee_amount',
+  'ingest_conflicts',
 ]);
 
 const PRIORITY_KEYS = ['sprint', 'sprint_name', 'sprint_id', 'priority', 'complexity', 'source_type'];

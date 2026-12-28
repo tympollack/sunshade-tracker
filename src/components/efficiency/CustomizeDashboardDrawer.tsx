@@ -1,6 +1,8 @@
 'use client';
 
 import React, { useState, useEffect, useRef } from 'react';
+import { createPortal } from 'react-dom';
+import { useModalScrollLock } from '@/hooks/useModalScrollLock';
 import {
   SlidersHorizontal,
   X,
@@ -127,6 +129,8 @@ export function CustomizeDashboardDrawer({
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+
+  useModalScrollLock(isOpen);
 
   useEffect(() => {
     if (isOpen) {
@@ -525,7 +529,7 @@ export function CustomizeDashboardDrawer({
     );
   };
 
-  return (
+  return typeof document === 'undefined' ? null : createPortal(
     <div
       className="fixed inset-0 z-50 flex justify-end print:hidden"
       data-testid="customize-dashboard-drawer-backdrop"
@@ -538,6 +542,7 @@ export function CustomizeDashboardDrawer({
         role="dialog"
         aria-modal="true"
         aria-labelledby="customize-dashboard-title"
+        data-modal-content="true"
         data-testid="customize-dashboard-drawer"
         onClick={(e) => e.stopPropagation()}
         className="relative z-10 w-full max-w-md h-full bg-[#0b1120] border-l border-slate-800 shadow-2xl flex flex-col text-slate-100"
@@ -613,7 +618,7 @@ export function CustomizeDashboardDrawer({
         )}
 
         {/* Scrollable Body */}
-        <div className="flex-1 overflow-y-auto p-5 space-y-6 custom-scrollbar">
+        <div className="flex-1 overflow-y-auto overscroll-contain p-5 space-y-6 custom-scrollbar">
           {renderDefaultViewSettings()}
           {renderWidgetList('KPI Cards', 'kpi', kpiWidgets)}
           {renderWidgetList('Dashboard Modules', 'module', moduleWidgets)}
@@ -681,6 +686,7 @@ export function CustomizeDashboardDrawer({
           </div>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }

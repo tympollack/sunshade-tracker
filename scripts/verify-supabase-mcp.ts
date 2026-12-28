@@ -151,7 +151,7 @@ export async function verifySupabaseMcp(): Promise<{ success: boolean; mode: 'li
     );
   } catch (err: unknown) {
     const errorMsg = err instanceof Error ? err.message : String(err);
-    throw new Error(`Live MCP server unreachable at ${targetUrl}: ${errorMsg}. Start local Supabase CLI or supply valid SUPABASE_PERSONAL_ACCESS_TOKEN.`);
+    throw new Error(`Live MCP server unreachable at ${targetUrl}: ${errorMsg}. Start local Supabase CLI or supply valid SUPABASE_PERSONAL_ACCESS_TOKEN.`, { cause: err });
   }
 
   if (listResp.error) {

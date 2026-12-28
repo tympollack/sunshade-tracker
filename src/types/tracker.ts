@@ -1,7 +1,8 @@
 import type { EfficiencyDashboardSchema } from '@/types/efficiency-dashboard';
 import type { ReleaseNotesConfig } from '@/types/release-notes';
+import type { EfficiencyStatementConfig } from '@/lib/services/valueLedgerService';
 
-export type { EfficiencyDashboardSchema, ReleaseNotesConfig };
+export type { EfficiencyDashboardSchema, ReleaseNotesConfig, EfficiencyStatementConfig };
 
 export type LifecycleStage = 'unstarted' | 'execution' | 'verification' | 'staging' | 'terminal';
 
@@ -36,6 +37,7 @@ export const DEFAULT_LIVE_DASHBOARD_SETTINGS: LiveDashboardSettings = {
 export interface TenantSettings {
   live_dashboard_settings?: Partial<LiveDashboardSettings>;
   efficiency_dashboard_settings?: Partial<EfficiencyDashboardSchema>;
+  efficiency_statement?: Partial<EfficiencyStatementConfig>;
   velocity_conversion?: {
     default_hours_per_point?: number;
     [key: string]: any;
@@ -503,6 +505,11 @@ export interface ProjectSettings {
   workflow?: Record<string, any>;
   templates?: Record<string, ProjectTemplateItem[]> | any;
   release_notes_config?: ReleaseNotesConfig;
+  assistant?: {
+    enabled?: boolean;
+    default_model?: 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite' | 'gemini-helium' | 'gemini-4-neon';
+  };
+  efficiency_statement?: Partial<EfficiencyStatementConfig>;
   [key: string]: any;
 }
 
@@ -575,26 +582,59 @@ export interface WorkItemNode extends WorkItem {
   rollupPoints?: number;
 }
 
+export type IngestMergeStrategy = 'preserve_existing' | 'overwrite';
+
+export type IngestConflictReason =
+  | 'STALE_STATUS_REGRESSION'
+  | 'STORY_POINTS_CHANGE_ON_ACTIVE_ITEM'
+  | 'PARENT_REPARENT_BLOCKED'
+  | 'ASSIGNEE_OVERRIDE_BLOCKED';
+
+export interface IngestDiscrepancy {
+  external_ref_id: string | null;
+  field: string;
+  existing_value: any;
+  incoming_value: any;
+  incoming_parent_id?: string | null;
+  resolution: 'preserved_existing';
+  reason: IngestConflictReason;
+}
+
+export interface IngestConflictEntry extends IngestDiscrepancy {
+  detected_at?: string;
+}
+
+export interface IngestSummary {
+  created: number;
+  updated: number;
+  skipped_conflicts: number;
+}
+
 export interface IngestItemPayload {
   external_ref_id?: string;
   title: string;
   description?: string;
   item_type?: string;     // Defaults to 'task' or lowest level in hierarchy if omitted
   status?: string;        // Defaults to 'not_started' or first status if omitted
-  parent_ref_id?: string; // Links to parent external_ref_id
-  assignee?: string;
+  parent_ref_id?: string | null; // Links to parent external_ref_id
+  assignee?: string | null;
   order_index?: number;
   metadata?: Record<string, any>;
 }
 
 export interface IngestRequestPayload {
   project_slug: string;
+  merge_strategy?: IngestMergeStrategy;
   items: IngestItemPayload[];
 }
 
 export interface IngestResponse {
   success: boolean;
+  dry_run?: boolean;
+  merge_strategy?: IngestMergeStrategy;
   count: number;
+  summary?: IngestSummary;
+  discrepancies?: IngestDiscrepancy[];
   items: WorkItem[];
   error?: string;
 }

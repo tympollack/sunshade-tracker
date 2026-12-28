@@ -10,6 +10,7 @@ import { DashboardTab } from '@/components/rev_trk_02';
 function useSafePathname(): string | null {
   try {
     if (typeof NextNav.usePathname === 'function') {
+    // eslint-disable-next-line react-hooks/rules-of-hooks -- deliberate: renders outside App Router in tests; the typeof guard is stable per-runtime
       return NextNav.usePathname();
     }
   } catch {
@@ -21,6 +22,7 @@ function useSafePathname(): string | null {
 function useSafeParams(): Record<string, string | string[] | undefined> {
   try {
     if (typeof NextNav.useParams === 'function') {
+    // eslint-disable-next-line react-hooks/rules-of-hooks -- deliberate: renders outside App Router in tests; the typeof guard is stable per-runtime
       const params = NextNav.useParams();
       if (params && typeof params === 'object') {
         return params as Record<string, string | string[] | undefined>;

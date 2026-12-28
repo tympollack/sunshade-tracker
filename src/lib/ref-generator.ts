@@ -105,7 +105,7 @@ export async function generateSequentialRefsForBatch(
   if (count <= 0) return [];
 
   // Query all active and soft-deleted refs for this project to avoid unique constraint collisions
-  let query: any = supabaseAdmin
+  const query: any = supabaseAdmin
     .from('work_items')
     .select('external_ref_id')
     .eq('project_id', projectId);

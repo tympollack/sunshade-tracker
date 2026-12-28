@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createServerClient, createServiceClient } from '@/lib/supabase-server';
+import { ALLOWED_ASSISTANT_MODELS, sanitizeTenantSecrets } from '@/lib/assistant/types';
 
 /**
  * PATCH /api/v1/tenants/[tenantId]
@@ -38,7 +39,13 @@ export async function PATCH(
     }
 
     const body = await req.json();
-    const { is_public, name } = body;
+    const {
+      is_public,
+      name,
+      assistant_enabled,
+      assistant_enabled_models,
+      assistant_default_model,
+    } = body;
 
     // Fetch current tenant
     const { data: currentTenant, error: fetchErr } = await service
@@ -66,11 +73,85 @@ export async function PATCH(
       };
     }
 
+    if (
+      assistant_enabled !== undefined ||
+      assistant_enabled_models !== undefined ||
+      assistant_default_model !== undefined
+    ) {
+      const allowedSet = new Set<string>(ALLOWED_ASSISTANT_MODELS);
+      const currentSettings = (
+        currentTenant.settings && typeof currentTenant.settings === 'object'
+          ? currentTenant.settings
+          : {}
+      ) as Record<string, any>;
+      const currentAssistant = (
+        currentSettings.assistant && typeof currentSettings.assistant === 'object'
+          ? currentSettings.assistant
+          : {}
+      ) as Record<string, any>;
+      const nextAssistant: Record<string, any> = { ...currentAssistant };
+
+      if (assistant_enabled !== undefined) {
+        if (typeof assistant_enabled !== 'boolean') {
+          return NextResponse.json(
+            { error: 'assistant_enabled must be a boolean.' },
+            { status: 400 }
+          );
+        }
+        nextAssistant.enabled = assistant_enabled;
+      }
+
+      if (assistant_enabled_models !== undefined) {
+        if (!Array.isArray(assistant_enabled_models)) {
+          return NextResponse.json(
+            { error: 'assistant_enabled_models must be an array of model IDs.' },
+            { status: 400 }
+          );
+        }
+        const cleaned = Array.from(
+          new Set(
+            assistant_enabled_models
+              .map((m) => (typeof m === 'string' ? m.trim() : ''))
+              .filter((m) => m.length > 0)
+          )
+        );
+        const invalid = cleaned.filter((m) => !allowedSet.has(m));
+        if (invalid.length > 0) {
+          return NextResponse.json(
+            { error: `Unknown assistant model(s): ${invalid.join(', ')}` },
+            { status: 400 }
+          );
+        }
+        if (cleaned.length === 0) {
+          return NextResponse.json(
+            { error: 'At least one assistant model must remain enabled.' },
+            { status: 400 }
+          );
+        }
+        nextAssistant.enabled_models = cleaned;
+      }
+
+      if (assistant_default_model !== undefined) {
+        if (typeof assistant_default_model !== 'string' || !allowedSet.has(assistant_default_model)) {
+          return NextResponse.json(
+            { error: `Invalid assistant_default_model: ${String(assistant_default_model)}` },
+            { status: 400 }
+          );
+        }
+        nextAssistant.default_model = assistant_default_model;
+      }
+
+      updates.settings = {
+        ...currentSettings,
+        assistant: nextAssistant,
+      };
+    }
+
     const { data: updatedTenant, error: updateErr } = await service
       .from('tenants')
       .update(updates)
       .eq('id', tenantId)
-      .select('id, slug, name, tier, owner_id, metadata, updated_at')
+      .select('id, slug, name, tier, owner_id, settings, metadata, updated_at')
       .single();
 
     if (updateErr) {
@@ -79,7 +160,7 @@ export async function PATCH(
 
     return NextResponse.json({
       success: true,
-      tenant: updatedTenant,
+      tenant: sanitizeTenantSecrets(updatedTenant),
     });
   } catch (err: any) {
     return NextResponse.json({ error: err.message || 'Internal Server Error' }, { status: 500 });

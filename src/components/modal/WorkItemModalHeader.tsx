@@ -9,29 +9,37 @@ import {
   Check,
   History,
   MessageSquare,
+  Sparkles,
+  ChevronDown,
 } from 'lucide-react';
 import { WorkItem, HierarchyLevel, AuditLogEntry } from '@/types/tracker';
+import type { AssistantTriggerContext } from '@/lib/assistant/types';
 import { CopyableRefId } from '@/components/CopyableRefId';
 import { GitHubBadge } from '@/components/GitHubBadge';
 import { extractGitHubMetadata } from '@/lib/github-metadata';
 import { copyToClipboard } from '@/lib/clipboard';
+import { IngestConflictChip, getIngestConflicts } from '@/components/work-items/IngestConflictBanner';
+import { FollowEntityButton } from '@/components/notifications/FollowEntityButton';
 
 export interface WorkItemModalHeaderProps {
   item: WorkItem;
   itemType: string;
   levelColor: { hex: string; badgeBg: string; badgeText: string; badgeBorder: string };
   isLocked: boolean;
+  isReadOnly?: boolean;
   activeTab: 'details' | 'associated' | 'children' | 'comments' | 'activity';
   onTabChange: (tab: 'details' | 'associated' | 'children' | 'comments' | 'activity') => void;
   childCount: number;
   auditLogsCount: number;
   commentsCount?: number;
+  metadata?: Record<string, any> | null;
   tenantSlug?: string;
   projectSettings?: any;
   githubRepo?: string;
   onClose: () => void;
   onRequestDelete: () => void;
   onRefreshAuditLogs?: (itemId: string) => void;
+  onAssistWithGemini?: (ctx: AssistantTriggerContext) => void;
 }
 
 export function WorkItemModalHeader({
@@ -39,20 +47,24 @@ export function WorkItemModalHeader({
   itemType,
   levelColor,
   isLocked,
+  isReadOnly = false,
   activeTab,
   onTabChange,
   childCount,
   auditLogsCount,
   commentsCount,
+  metadata,
   tenantSlug,
   projectSettings,
   githubRepo,
   onClose,
   onRequestDelete,
   onRefreshAuditLogs,
+  onAssistWithGemini,
 }: WorkItemModalHeaderProps) {
   const [copiedId, setCopiedId] = useState(false);
   const [copiedGetUrl, setCopiedGetUrl] = useState(false);
+  const [isAssistMenuOpen, setIsAssistMenuOpen] = useState(false);
   const copyIdTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copyGetUrlTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -61,6 +73,7 @@ export function WorkItemModalHeader({
     extractGitHubMetadata(item.metadata, effectiveGithubRepo);
 
   const isAssociatedTab = activeTab === 'associated' || activeTab === 'children';
+  const ingestConflictCount = getIngestConflicts(metadata ?? item.metadata).length;
 
   const handleCopyId = async (idOverride?: string) => {
     const textToCopy = idOverride || item.external_ref_id || item.id;
@@ -114,9 +127,99 @@ export function WorkItemModalHeader({
               owner={modalOwner}
             />
           )}
+          {ingestConflictCount > 0 && (
+            <IngestConflictChip count={ingestConflictCount} />
+          )}
         </div>
 
         <div className="flex items-center space-x-1.5 sm:space-x-2 shrink-0 ml-auto">
+          {tenantSlug && item?.id && (
+            <FollowEntityButton
+              tenantSlug={tenantSlug}
+              scope="ITEM"
+              targetId={item.id}
+              disabled={isReadOnly}
+            />
+          )}
+          {/* Assist with Gemini Context Menu */}
+          {onAssistWithGemini && (
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setIsAssistMenuOpen((prev) => !prev)}
+                data-testid="modal-assist-gemini-btn"
+                aria-haspopup="menu"
+                aria-expanded={isAssistMenuOpen}
+                className="p-1.5 sm:px-2.5 sm:py-1 rounded-lg text-xs font-medium bg-emerald-950/60 hover:bg-emerald-900/70 text-emerald-300 hover:text-emerald-200 flex items-center space-x-1 transition-colors border border-emerald-500/40 shadow-sm cursor-pointer"
+                title="Assist with Gemini"
+              >
+                <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                <span className="hidden sm:inline whitespace-nowrap">Assist with Gemini</span>
+                <ChevronDown className="w-3 h-3 shrink-0" />
+              </button>
+
+              {isAssistMenuOpen && (
+                <div
+                  role="menu"
+                  data-testid="modal-assist-gemini-menu"
+                  className="absolute right-0 mt-1.5 w-64 rounded-xl border border-slate-700 bg-slate-900 p-1 shadow-2xl z-50"
+                >
+                  {(() => {
+                    const refLabel = item.external_ref_id || item.id;
+                    const actions: Array<{ label: string; testId: string; ctx: AssistantTriggerContext }> = [
+                      {
+                        label: 'Groom & Write Agent Prompt',
+                        testId: 'assist-action-groom',
+                        ctx: {
+                          scope: 'project',
+                          mode: 'groom',
+                          itemRefId: refLabel,
+                          prompt: `Inspect ${refLabel} with get_item_detail, groom its acceptance criteria, and propose an updated metadata.agent_prompt.`,
+                        },
+                      },
+                      {
+                        label: 'Split into Atomic Tasks',
+                        testId: 'assist-action-split',
+                        ctx: {
+                          scope: 'project',
+                          mode: 'groom',
+                          itemRefId: refLabel,
+                          prompt: `Inspect ${refLabel} with get_item_detail and propose atomic child tasks respecting this project's hierarchy and agent_prompt requirements.`,
+                        },
+                      },
+                      {
+                        label: 'Check for Duplicates (Across Portfolio)',
+                        testId: 'assist-action-duplicates',
+                        ctx: {
+                          scope: 'portfolio',
+                          mode: 'groom',
+                          itemRefId: refLabel,
+                          prompt: `Inspect ${refLabel} and audit all workspace projects for duplicate or overlapping items. Report any matches in duplicate_pairs.`,
+                        },
+                      },
+                    ];
+
+                    return actions.map((action) => (
+                      <button
+                        key={action.testId}
+                        type="button"
+                        role="menuitem"
+                        data-testid={action.testId}
+                        onClick={() => {
+                          setIsAssistMenuOpen(false);
+                          onAssistWithGemini(action.ctx);
+                        }}
+                        className="w-full text-left px-2.5 py-2 rounded-lg text-xs text-slate-200 hover:bg-slate-800 hover:text-emerald-300 transition-colors cursor-pointer"
+                      >
+                        {action.label}
+                      </button>
+                    ));
+                  })()}
+                </div>
+              )}
+            </div>
+          )}
+
           {/* One-Click Copy Work Item ID (TRK-05) */}
           <button
             type="button"

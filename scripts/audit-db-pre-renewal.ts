@@ -45,8 +45,8 @@ export async function runPreRenewalDbAudit(options?: { strict?: boolean }): Prom
   let totalBytes: number | undefined;
   let totalPretty = 'Unmeasured';
   let storageMeasured = false;
-  let missingRls = 0;
-  let unindexedFks = 0;
+  const missingRls = 0;
+  const unindexedFks = 0;
   let activeConnections: number | undefined;
 
   if (serviceKey) {

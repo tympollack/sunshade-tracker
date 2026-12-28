@@ -1,6 +1,7 @@
 import type { Config } from "tailwindcss";
 
 const config: Config = {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports -- preset ships CJS-only by design
   presets: [require('@digitalcanopy/ui/tailwind.preset')],
   content: [
     "./src/pages/**/*.{js,ts,jsx,tsx,mdx}",

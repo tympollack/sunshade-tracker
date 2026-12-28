@@ -5,6 +5,548 @@ import type {
   WorkItemWithProjectMode,
 } from '@/types/statements';
 
+// ─── Dynamic Cascading Efficiency Statement Types ────────────────────────────
+
+export interface EfficiencyMatchCriteria {
+  item_types?: string[];
+  statuses?: string[];
+  metadata_tags?: Record<string, string | number | boolean>;
+}
+
+export interface EfficiencyCategoryRule {
+  id: string;
+  label: string;
+  description?: string;
+  hours_per_item: number;
+  hourly_rate_override?: number | null;
+  formula?: string | null;
+  match?: EfficiencyMatchCriteria;
+}
+
+export interface EfficiencyStatementConfig {
+  inherit_workspace_defaults?: boolean;
+  baseline_hourly_rate: number;
+  currency_symbol: string;
+  work_unit_field: string;
+  default_hours_per_unit: number;
+  platform_subscription_fee: number;
+  categories: EfficiencyCategoryRule[];
+}
+
+export interface CalculatedCategoryMetric {
+  id: string;
+  label: string;
+  description: string;
+  matched_count: number;
+  unit_sum: number;
+  hours_reclaimed: number;
+  hourly_rate: number;
+  realized_value: number;
+  formula_used: string | null;
+}
+
+export interface CalculatedStatementMetrics {
+  currency_symbol: string;
+  baseline_hourly_rate: number;
+  work_unit_field: string;
+  default_hours_per_unit: number;
+  total_items_evaluated: number;
+  total_hours_reclaimed: number;
+  gross_realized_value: number;
+  platform_subscription_fee: number;
+  net_realized_savings: number;
+  categories: CalculatedCategoryMetric[];
+}
+
+export const DEFAULT_EFFICIENCY_STATEMENT_CONFIG: EfficiencyStatementConfig = {
+  inherit_workspace_defaults: true,
+  baseline_hourly_rate: 125,
+  currency_symbol: '$',
+  work_unit_field: 'story_points',
+  default_hours_per_unit: 2.0,
+  platform_subscription_fee: 0.0,
+  categories: [],
+};
+
+const MAX_FORMULA_LENGTH = 256;
+const MAX_FORMULA_DEPTH = 16;
+
+type FormulaToken =
+  | { type: 'num'; value: number }
+  | { type: 'ident'; value: string }
+  | { type: 'op'; value: '+' | '-' | '*' | '/' }
+  | { type: 'paren'; value: '(' | ')' };
+
+function tokenizeFormula(expr: string): FormulaToken[] | null {
+  const tokens: FormulaToken[] = [];
+  let i = 0;
+  while (i < expr.length) {
+    const ch = expr[i];
+    if (/\s/.test(ch)) {
+      i++;
+      continue;
+    }
+    if (ch === '+' || ch === '-' || ch === '*' || ch === '/') {
+      tokens.push({ type: 'op', value: ch });
+      i++;
+      continue;
+    }
+    if (ch === '(' || ch === ')') {
+      tokens.push({ type: 'paren', value: ch });
+      i++;
+      continue;
+    }
+    if (/[0-9.]/.test(ch)) {
+      let numStr = '';
+      let dotCount = 0;
+      while (i < expr.length && /[0-9.]/.test(expr[i])) {
+        if (expr[i] === '.') dotCount++;
+        if (dotCount > 1) return null;
+        numStr += expr[i++];
+      }
+      const value = Number(numStr);
+      if (!Number.isFinite(value)) return null;
+      tokens.push({ type: 'num', value });
+      continue;
+    }
+    if (/[a-zA-Z_]/.test(ch)) {
+      let ident = '';
+      while (i < expr.length && /[a-zA-Z0-9_]/.test(expr[i])) {
+        ident += expr[i++];
+      }
+      tokens.push({ type: 'ident', value: ident });
+      continue;
+    }
+    return null;
+  }
+  return tokens;
+}
+
+/**
+ * Evaluates a bounded arithmetic formula string safely without eval/Function.
+ * Supported operators: +, -, *, /, parentheses, unary minus/plus.
+ * Returns null if the expression is malformed, references an unknown variable,
+ * or produces a non-finite result (e.g. division by zero).
+ */
+export function evaluateSafeFormula(
+  formula: string,
+  variables: Record<string, number>
+): number | null {
+  if (typeof formula !== 'string') return null;
+  const trimmed = formula.trim();
+  if (!trimmed || trimmed.length > MAX_FORMULA_LENGTH) return null;
+
+  const tokens = tokenizeFormula(trimmed);
+  if (!tokens || tokens.length === 0) return null;
+
+  let pos = 0;
+
+  const parseExpression = (depth: number): number | null => {
+    if (depth > MAX_FORMULA_DEPTH) return null;
+    let left = parseTerm(depth + 1);
+    if (left === null) return null;
+    while (pos < tokens.length) {
+      const tok = tokens[pos];
+      if (tok.type === 'op' && (tok.value === '+' || tok.value === '-')) {
+        pos++;
+        const right = parseTerm(depth + 1);
+        if (right === null) return null;
+        left = tok.value === '+' ? left + right : left - right;
+      } else {
+        break;
+      }
+    }
+    return left;
+  };
+
+  const parseTerm = (depth: number): number | null => {
+    if (depth > MAX_FORMULA_DEPTH) return null;
+    let left = parseFactor(depth + 1);
+    if (left === null) return null;
+    while (pos < tokens.length) {
+      const tok = tokens[pos];
+      if (tok.type === 'op' && (tok.value === '*' || tok.value === '/')) {
+        pos++;
+        const right = parseFactor(depth + 1);
+        if (right === null) return null;
+        if (tok.value === '/') {
+          if (right === 0) return null;
+          left = left / right;
+        } else {
+          left = left * right;
+        }
+      } else {
+        break;
+      }
+    }
+    return left;
+  };
+
+  const parseFactor = (depth: number): number | null => {
+    if (depth > MAX_FORMULA_DEPTH || pos >= tokens.length) return null;
+    const tok = tokens[pos];
+    if (tok.type === 'op' && (tok.value === '-' || tok.value === '+')) {
+      pos++;
+      const operand = parseFactor(depth + 1);
+      if (operand === null) return null;
+      return tok.value === '-' ? -operand : operand;
+    }
+    if (tok.type === 'num') {
+      pos++;
+      return tok.value;
+    }
+    if (tok.type === 'ident') {
+      pos++;
+      if (!Object.prototype.hasOwnProperty.call(variables, tok.value)) return null;
+      const val = variables[tok.value];
+      return typeof val === 'number' && Number.isFinite(val) ? val : null;
+    }
+    if (tok.type === 'paren' && tok.value === '(') {
+      pos++;
+      const inner = parseExpression(depth + 1);
+      if (inner === null || pos >= tokens.length) return null;
+      const close = tokens[pos];
+      if (close.type !== 'paren' || close.value !== ')') return null;
+      pos++;
+      return inner;
+    }
+    return null;
+  };
+
+  const result = parseExpression(0);
+  if (result === null || pos !== tokens.length || !Number.isFinite(result)) {
+    return null;
+  }
+  return result;
+}
+
+function sanitizeFiniteNumber(
+  value: unknown,
+  fallback: number,
+  opts?: { min?: number; strictPositive?: boolean }
+): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  if (opts?.strictPositive && value <= 0) return fallback;
+  if (opts?.min !== undefined && value < opts.min) return fallback;
+  return value;
+}
+
+function sanitizeCategoryRule(raw: any, index: number, defaultHours: number): EfficiencyCategoryRule | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const label = typeof raw.label === 'string' && raw.label.trim() ? raw.label.trim() : '';
+  if (!label) return null;
+
+  const id =
+    typeof raw.id === 'string' && raw.id.trim()
+      ? raw.id.trim()
+      : label
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-+|-+$/g, '') || `category-${index + 1}`;
+
+  const rawMatch = raw.match && typeof raw.match === 'object' ? raw.match : undefined;
+  const match: EfficiencyMatchCriteria | undefined = rawMatch
+    ? {
+        ...(Array.isArray(rawMatch.item_types)
+          ? {
+              item_types: rawMatch.item_types
+                .filter((t: any) => typeof t === 'string' && t.trim())
+                .map((t: string) => t.trim()),
+            }
+          : {}),
+        ...(Array.isArray(rawMatch.statuses)
+          ? {
+              statuses: rawMatch.statuses
+                .filter((s: any) => typeof s === 'string' && s.trim())
+                .map((s: string) => s.trim()),
+            }
+          : {}),
+        ...(rawMatch.metadata_tags &&
+        typeof rawMatch.metadata_tags === 'object' &&
+        !Array.isArray(rawMatch.metadata_tags)
+          ? { metadata_tags: { ...rawMatch.metadata_tags } }
+          : {}),
+      }
+    : undefined;
+
+  const rateOverride =
+    raw.hourly_rate_override === null || raw.hourly_rate_override === undefined
+      ? null
+      : typeof raw.hourly_rate_override === 'number' &&
+        Number.isFinite(raw.hourly_rate_override) &&
+        raw.hourly_rate_override >= 0
+      ? raw.hourly_rate_override
+      : null;
+
+  return {
+    id,
+    label,
+    description: typeof raw.description === 'string' ? raw.description : '',
+    hours_per_item: sanitizeFiniteNumber(raw.hours_per_item, defaultHours, { min: 0 }),
+    hourly_rate_override: rateOverride,
+    formula: typeof raw.formula === 'string' && raw.formula.trim() ? raw.formula.trim() : null,
+    match,
+  };
+}
+
+/**
+ * Builds a sparse project-level override containing only fields that differ
+ * from the effective workspace defaults when `inherit_workspace_defaults !== false`.
+ * Prevents project saves from freezing inherited workspace defaults.
+ */
+export function buildSparseProjectEfficiencyOverride(
+  workspaceDefaults: EfficiencyStatementConfig,
+  submitted: Partial<EfficiencyStatementConfig>,
+  normalized: EfficiencyStatementConfig
+): Partial<EfficiencyStatementConfig> {
+  if (submitted.inherit_workspace_defaults === false) {
+    return {
+      inherit_workspace_defaults: false,
+      baseline_hourly_rate: normalized.baseline_hourly_rate,
+      currency_symbol: normalized.currency_symbol,
+      work_unit_field: normalized.work_unit_field,
+      default_hours_per_unit: normalized.default_hours_per_unit,
+      platform_subscription_fee: normalized.platform_subscription_fee,
+      categories: normalized.categories,
+    };
+  }
+
+  const sparse: Partial<EfficiencyStatementConfig> = {
+    inherit_workspace_defaults: true,
+  };
+
+  if (normalized.baseline_hourly_rate !== workspaceDefaults.baseline_hourly_rate) {
+    sparse.baseline_hourly_rate = normalized.baseline_hourly_rate;
+  }
+  if (normalized.currency_symbol !== workspaceDefaults.currency_symbol) {
+    sparse.currency_symbol = normalized.currency_symbol;
+  }
+  if (normalized.work_unit_field !== workspaceDefaults.work_unit_field) {
+    sparse.work_unit_field = normalized.work_unit_field;
+  }
+  if (normalized.default_hours_per_unit !== workspaceDefaults.default_hours_per_unit) {
+    sparse.default_hours_per_unit = normalized.default_hours_per_unit;
+  }
+  if (normalized.platform_subscription_fee !== workspaceDefaults.platform_subscription_fee) {
+    sparse.platform_subscription_fee = normalized.platform_subscription_fee;
+  }
+
+  const sameCategories =
+    JSON.stringify(normalized.categories) === JSON.stringify(workspaceDefaults.categories);
+  if (!sameCategories) {
+    sparse.categories = normalized.categories;
+  }
+
+  return sparse;
+}
+
+/**
+ * Pure hierarchical config merger cascading:
+ *   DEFAULT_EFFICIENCY_STATEMENT_CONFIG -> tenantConfig -> projectConfig
+ * When projectConfig.inherit_workspace_defaults === false, tenantConfig is skipped.
+ */
+export function mergeEfficiencyConfigs(
+  tenantConfig?: Partial<EfficiencyStatementConfig> | null,
+  projectConfig?: Partial<EfficiencyStatementConfig> | null
+): EfficiencyStatementConfig {
+  const inheritWorkspace = projectConfig?.inherit_workspace_defaults !== false;
+  const baseTenant = inheritWorkspace && tenantConfig && typeof tenantConfig === 'object'
+    ? tenantConfig
+    : undefined;
+  const proj = projectConfig && typeof projectConfig === 'object' ? projectConfig : undefined;
+
+  const defaultHours = sanitizeFiniteNumber(
+    proj?.default_hours_per_unit ?? baseTenant?.default_hours_per_unit,
+    DEFAULT_EFFICIENCY_STATEMENT_CONFIG.default_hours_per_unit,
+    { min: 0 }
+  );
+
+  const baselineHourlyRate = sanitizeFiniteNumber(
+    proj?.baseline_hourly_rate ?? baseTenant?.baseline_hourly_rate,
+    DEFAULT_EFFICIENCY_STATEMENT_CONFIG.baseline_hourly_rate,
+    { strictPositive: true }
+  );
+
+  const currencySymbol =
+    typeof proj?.currency_symbol === 'string' && proj.currency_symbol.trim()
+      ? proj.currency_symbol.trim()
+      : typeof baseTenant?.currency_symbol === 'string' && baseTenant.currency_symbol.trim()
+      ? baseTenant.currency_symbol.trim()
+      : DEFAULT_EFFICIENCY_STATEMENT_CONFIG.currency_symbol;
+
+  const workUnitField =
+    typeof proj?.work_unit_field === 'string' && proj.work_unit_field.trim()
+      ? proj.work_unit_field.trim()
+      : typeof baseTenant?.work_unit_field === 'string' && baseTenant.work_unit_field.trim()
+      ? baseTenant.work_unit_field.trim()
+      : DEFAULT_EFFICIENCY_STATEMENT_CONFIG.work_unit_field;
+
+  const platformSubscriptionFee = sanitizeFiniteNumber(
+    proj?.platform_subscription_fee ?? baseTenant?.platform_subscription_fee,
+    DEFAULT_EFFICIENCY_STATEMENT_CONFIG.platform_subscription_fee,
+    { min: 0 }
+  );
+
+  const rawCategories = Array.isArray(proj?.categories)
+    ? proj.categories
+    : Array.isArray(baseTenant?.categories)
+    ? baseTenant.categories
+    : [];
+
+  const categories = rawCategories
+    .map((cat, idx) => sanitizeCategoryRule(cat, idx, defaultHours))
+    .filter((cat): cat is EfficiencyCategoryRule => cat !== null);
+
+  return {
+    inherit_workspace_defaults: inheritWorkspace,
+    baseline_hourly_rate: baselineHourlyRate,
+    currency_symbol: currencySymbol,
+    work_unit_field: workUnitField,
+    default_hours_per_unit: defaultHours,
+    platform_subscription_fee: platformSubscriptionFee,
+    categories,
+  };
+}
+
+/**
+ * Evaluates whether a work item satisfies a category's match predicates
+ * across item_type, status, and metadata tag key/value pairs.
+ */
+export function matchesCategoryCriteria(
+  item: Record<string, any>,
+  match?: EfficiencyMatchCriteria
+): boolean {
+  if (!match) return true;
+
+  if (Array.isArray(match.item_types) && match.item_types.length > 0) {
+    const itemType = String(item?.item_type || '').trim().toLowerCase();
+    const allowed = match.item_types.some((t) => String(t).trim().toLowerCase() === itemType);
+    if (!allowed) return false;
+  }
+
+  if (Array.isArray(match.statuses) && match.statuses.length > 0) {
+    const status = String(item?.status || '').trim().toLowerCase();
+    const allowed = match.statuses.some((s) => String(s).trim().toLowerCase() === status);
+    if (!allowed) return false;
+  }
+
+  if (match.metadata_tags && typeof match.metadata_tags === 'object') {
+    const meta = item?.metadata && typeof item.metadata === 'object' ? item.metadata : {};
+    for (const [key, expected] of Object.entries(match.metadata_tags)) {
+      if (expected === '' || expected === undefined || expected === null) continue;
+      const actual = meta[key];
+      if (actual === undefined || actual === null) return false;
+      if (Array.isArray(actual)) {
+        const expNorm = String(expected).trim().toLowerCase();
+        const found = actual.some((el) => String(el).trim().toLowerCase() === expNorm);
+        if (!found) return false;
+      } else if (typeof expected === 'string') {
+        if (String(actual).trim().toLowerCase() !== expected.trim().toLowerCase()) {
+          return false;
+        }
+      } else if (typeof expected === 'boolean') {
+        const actBool =
+          typeof actual === 'boolean'
+            ? actual
+            : String(actual).trim().toLowerCase() === 'true';
+        if (actBool !== expected) return false;
+      } else if (Number(actual) !== Number(expected)) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Config-driven statement calculator supporting dynamic category match predicates,
+ * safe formula expressions, and per-category hourly rate overrides.
+ */
+export function calculateStatementMetrics(
+  items: Array<Record<string, any>>,
+  config: EfficiencyStatementConfig
+): CalculatedStatementMetrics {
+  const safeConfig = mergeEfficiencyConfigs(config);
+  const safeItems = Array.isArray(items) ? items : [];
+  const unitField = safeConfig.work_unit_field;
+
+  let totalHours = 0;
+  let grossValue = 0;
+
+  const categories: CalculatedCategoryMetric[] = safeConfig.categories.map((cat) => {
+    const matched = safeItems.filter((item) => matchesCategoryCriteria(item, cat.match));
+    const matchedCount = matched.length;
+    const unitSum = matched.reduce((acc, item) => {
+      const rawVal = item?.metadata?.[unitField] ?? item?.[unitField];
+      const num = Number(rawVal);
+      return Number.isFinite(num) && num > 0 ? acc + num : acc;
+    }, 0);
+
+    const hourlyRate = cat.hourly_rate_override ?? safeConfig.baseline_hourly_rate;
+    const hoursPerItem =
+      typeof cat.hours_per_item === 'number' && Number.isFinite(cat.hours_per_item) && cat.hours_per_item >= 0
+        ? cat.hours_per_item
+        : safeConfig.default_hours_per_unit;
+
+    let hoursReclaimed: number;
+    let formulaUsed: string | null = null;
+
+    if (cat.formula) {
+      const evaluated = evaluateSafeFormula(cat.formula, {
+        item_count: matchedCount,
+        hours_per_item: hoursPerItem,
+        unit_sum: unitSum,
+        default_hours_per_unit: safeConfig.default_hours_per_unit,
+        baseline_hourly_rate: safeConfig.baseline_hourly_rate,
+        hourly_rate: hourlyRate,
+      });
+      if (evaluated !== null && evaluated >= 0) {
+        hoursReclaimed = Number(evaluated.toFixed(2));
+        formulaUsed = cat.formula;
+      } else {
+        hoursReclaimed = Number((matchedCount * hoursPerItem).toFixed(2));
+      }
+    } else {
+      hoursReclaimed = Number((matchedCount * hoursPerItem).toFixed(2));
+    }
+
+    const realizedValue = Number((hoursReclaimed * hourlyRate).toFixed(2));
+    totalHours += hoursReclaimed;
+    grossValue += realizedValue;
+
+    return {
+      id: cat.id,
+      label: cat.label,
+      description: cat.description || '',
+      matched_count: matchedCount,
+      unit_sum: Number(unitSum.toFixed(2)),
+      hours_reclaimed: hoursReclaimed,
+      hourly_rate: hourlyRate,
+      realized_value: realizedValue,
+      formula_used: formulaUsed,
+    };
+  });
+
+  const roundedHours = Number(totalHours.toFixed(2));
+  const roundedGross = Number(grossValue.toFixed(2));
+  const fee = safeConfig.platform_subscription_fee;
+  const netSavings = Number((roundedGross - fee).toFixed(2));
+
+  return {
+    currency_symbol: safeConfig.currency_symbol,
+    baseline_hourly_rate: safeConfig.baseline_hourly_rate,
+    work_unit_field: unitField,
+    default_hours_per_unit: safeConfig.default_hours_per_unit,
+    total_items_evaluated: safeItems.length,
+    total_hours_reclaimed: roundedHours,
+    gross_realized_value: roundedGross,
+    platform_subscription_fee: fee,
+    net_realized_savings: netSavings,
+    categories,
+  };
+}
+
 export interface ItemizedYield {
   id: string;
   frictionPoint: string;
@@ -21,6 +563,7 @@ export interface EfficiencySummaryKPIs {
   totalItemsCount: number;
   totalHoursReclaimed: number;
   hourlyRate: number;
+  currencySymbol?: string;
   velocityFactor: string;
   grossRealizedValue: number;
   platformSubscriptionFee: number;
@@ -166,7 +709,7 @@ export function resolveProjectCompletionStatuses(projectSettings?: any): Set<str
 
 export const GIT_COMMIT_SHA_REGEX = /^(commit-|sha-)?[0-9a-f]{3,40}$/i;
 export const PR_URL_REGEX = /^https?:\/\/[^\s/$.?#].[^\s]*(\/pull\/|\/merge_requests?\/|\/pull-requests?\/)\d+/i;
-export const ZKP_PROOF_REGEX = /^[a-zA-Z0-9_\-]{8,128}$/;
+export const ZKP_PROOF_REGEX = /^[a-zA-Z0-9_-]{8,128}$/;
 
 /**
  * Validates whether a completed item possesses verifiable artifact proof of execution.
@@ -590,10 +1133,10 @@ export function formatEfficiencyStatementCSV(payload: EfficiencyMetricsPayload):
     ['Total Work Items', String(payload.kpis.totalItemsCount)],
     ['Hours Reclaimed', `${payload.kpis.totalHoursReclaimed} hrs`],
     ['Velocity Factor', payload.kpis.velocityFactor],
-    ['Hourly Valuation Baseline', `$${payload.kpis.hourlyRate.toFixed(2)}/hr`],
-    ['Gross Realized Value', `$${payload.kpis.grossRealizedValue.toFixed(2)}`],
-    ['Platform Subscription Fee', `$${payload.kpis.platformSubscriptionFee.toFixed(2)}`],
-    ['Net Realized Savings', `$${payload.kpis.netRealizedSavings.toFixed(2)}`],
+    ['Hourly Valuation Baseline', `${payload.kpis.currencySymbol || '$'}${payload.kpis.hourlyRate.toFixed(2)}/hr`],
+    ['Gross Realized Value', `${payload.kpis.currencySymbol || '$'}${payload.kpis.grossRealizedValue.toFixed(2)}`],
+    ['Platform Subscription Fee', `${payload.kpis.currencySymbol || '$'}${payload.kpis.platformSubscriptionFee.toFixed(2)}`],
+    ['Net Realized Savings', `${payload.kpis.currencySymbol || '$'}${payload.kpis.netRealizedSavings.toFixed(2)}`],
     [],
     ['Itemized Yield Breakdown'],
     ['Friction Point', 'Metric', 'Hours Reclaimed', 'Hourly Rate', 'Realized Value', 'Description'],
@@ -601,8 +1144,8 @@ export function formatEfficiencyStatementCSV(payload: EfficiencyMetricsPayload):
       yieldItem.frictionPoint,
       yieldItem.metric,
       `${yieldItem.hoursReclaimed} hrs`,
-      `$${yieldItem.ratePerHour.toFixed(2)}/hr`,
-      `$${yieldItem.realizedValue.toFixed(2)}`,
+      `${payload.kpis.currencySymbol || '$'}${yieldItem.ratePerHour.toFixed(2)}/hr`,
+      `${payload.kpis.currencySymbol || '$'}${yieldItem.realizedValue.toFixed(2)}`,
       yieldItem.description,
     ]),
     [],

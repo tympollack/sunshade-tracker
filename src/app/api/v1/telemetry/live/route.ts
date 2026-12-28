@@ -93,7 +93,7 @@ export async function GET(req: NextRequest) {
     if (sinceMs !== null && isFreshDeltaWindow) {
       const sinceIso = new Date(sinceMs).toISOString();
 
-      let mutatedItemsQuery: any = supabaseAdmin
+      const mutatedItemsQuery: any = supabaseAdmin
         .from('work_items')
         .select('id, updated_at, deleted_at')
         .eq('tenant_id', tenant.id)
@@ -101,7 +101,7 @@ export async function GET(req: NextRequest) {
         .order('updated_at', { ascending: false })
         .limit(50);
 
-      let mutatedProjectsQuery: any = supabaseAdmin
+      const mutatedProjectsQuery: any = supabaseAdmin
         .from('projects')
         .select('id, updated_at')
         .eq('tenant_id', tenant.id)

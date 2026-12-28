@@ -177,12 +177,12 @@ describe('FEAT-TRK-PROGRESS-BAR-STATUS-COLORS: Dynamic multi-status progress bar
     // Verify background image has complete on the left (0-40%), grey in middle (40-80%), orange at end (80-100%)
     // with diagonal (120deg) crossover stops
     expect(filledBar.style.backgroundImage).toContain('linear-gradient(120deg');
-    expect(filledBar.style.backgroundImage).toContain('#22c55e 0%');
-    expect(filledBar.style.backgroundImage).toContain('#22c55e 38.8%');
-    expect(filledBar.style.backgroundImage).toContain('#94a3b8 41.2%');
-    expect(filledBar.style.backgroundImage).toContain('#94a3b8 78.8%');
-    expect(filledBar.style.backgroundImage).toContain('#f59e0b 81.2%');
-    expect(filledBar.style.backgroundImage).toContain('#f59e0b 100%');
+    expect(filledBar.style.backgroundImage).toContain('rgb(34, 197, 94) 0%');
+    expect(filledBar.style.backgroundImage).toContain('rgb(34, 197, 94) 38.8%');
+    expect(filledBar.style.backgroundImage).toContain('rgb(148, 163, 184) 41.2%');
+    expect(filledBar.style.backgroundImage).toContain('rgb(148, 163, 184) 78.8%');
+    expect(filledBar.style.backgroundImage).toContain('rgb(245, 158, 11) 81.2%');
+    expect(filledBar.style.backgroundImage).toContain('rgb(245, 158, 11) 100%');
   });
 
   it('animates progress bar boundaries with ease-in-out when percentage or segments update', () => {

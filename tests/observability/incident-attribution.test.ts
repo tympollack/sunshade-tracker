@@ -8,10 +8,10 @@ const updatedSprints: any[] = [];
 
 function createChain(rows: any[], table: string) {
   const filters: Array<[string, any]> = [];
-  let isNullCols: string[] = [];
+  const isNullCols: string[] = [];
   let mode: 'select' | 'update' | 'insert' = 'select';
   let payload: any = null;
-  let rangeBounds: [number, number] | null = null;
+  const rangeBounds: [number, number] | null = null;
   const resolveRows = () => {
     const filtered = rows.filter(
       (r) =>

@@ -1,9 +1,11 @@
 'use client';
 
 import React, { useState, useRef, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { WorkItem, StatusDefinition, ProjectSettings, CustomMetadataFieldDefinition } from '@/types/tracker';
 import { WorkItemInspectorDrawer } from './WorkItemInspectorDrawer';
 import { QuickAddPayload } from '@/components/QuickAddModal';
+import { useModalScrollLock } from '@/hooks/useModalScrollLock';
 
 export interface MobileItemBottomSheetProps {
   item: WorkItem | null;
@@ -51,7 +53,9 @@ export function MobileItemBottomSheet(props: MobileItemBottomSheetProps) {
     }
   }, [isOpen]);
 
-  if (!isOpen || !item) {
+  useModalScrollLock(Boolean(isOpen && item));
+
+  if (!isOpen || !item || typeof document === 'undefined') {
     return null;
   }
 
@@ -91,7 +95,7 @@ export function MobileItemBottomSheet(props: MobileItemBottomSheetProps) {
 
   const heightClass = snapPoint === 'full' ? 'h-[90vh]' : 'h-[50vh]';
 
-  return (
+  return createPortal(
     <div
       data-testid="mobile-item-bottom-sheet"
       className="md:hidden fixed inset-0 z-50 flex flex-col justify-end"
@@ -107,6 +111,7 @@ export function MobileItemBottomSheet(props: MobileItemBottomSheetProps) {
       {/* Sheet Container */}
       <div
         data-testid="bottom-sheet-container"
+        data-modal-content="true"
         onTouchStart={handleTouchStart}
         onTouchMove={handleTouchMove}
         onTouchEnd={handleTouchEnd}
@@ -129,6 +134,7 @@ export function MobileItemBottomSheet(props: MobileItemBottomSheetProps) {
           <WorkItemInspectorDrawer {...props} />
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }
