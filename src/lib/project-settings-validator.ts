@@ -4,7 +4,13 @@
  * Enforces schema integrity on project settings mutations, validating
  * triggers and template action targets.
  */
-import { RowColumnConfigSchema, formatZodPath } from './project-settings-schema';
+import {
+  RowColumnConfigSchema,
+  ServiceTierLevelSchema,
+  OnboardingStatusSchema,
+  DiagnosticMetadataSchema,
+  formatZodPath,
+} from './project-settings-schema';
 
 export interface ValidationError {
   path: string;
@@ -199,6 +205,67 @@ export function validateProjectSettings(settings: any): ValidationResult {
       errors.push({
         path: 'wip_limit',
         message: 'wip_limit must be a positive number >= 1',
+      });
+    }
+  }
+
+  // Validate service_tier if present
+  if ('service_tier' in settings && settings.service_tier !== null && settings.service_tier !== undefined) {
+    const parsedTier = ServiceTierLevelSchema.safeParse(settings.service_tier);
+    if (!parsedTier.success) {
+      errors.push({
+        path: 'service_tier',
+        message:
+          'Invalid service_tier. Expected one of: tier_1_sovereign, tier_2_catalyst, tier_3_fractional',
+      });
+    }
+  }
+
+  // Validate support_sla_hours if present
+  if (
+    'support_sla_hours' in settings &&
+    settings.support_sla_hours !== null &&
+    settings.support_sla_hours !== undefined
+  ) {
+    const sla = settings.support_sla_hours;
+    if (typeof sla !== 'number' || !Number.isFinite(sla) || sla < 0) {
+      errors.push({
+        path: 'support_sla_hours',
+        message: 'support_sla_hours must be a finite non-negative number',
+      });
+    }
+  }
+
+  // Validate onboarding_status if present
+  if (
+    'onboarding_status' in settings &&
+    settings.onboarding_status !== null &&
+    settings.onboarding_status !== undefined
+  ) {
+    const parsedStatus = OnboardingStatusSchema.safeParse(settings.onboarding_status);
+    if (!parsedStatus.success) {
+      errors.push({
+        path: 'onboarding_status',
+        message:
+          'Invalid onboarding_status. Expected one of: discovery_pending, blueprint_generated, active_execution, completed',
+      });
+    }
+  }
+
+  // Validate diagnostic_metadata if present
+  if (
+    'diagnostic_metadata' in settings &&
+    settings.diagnostic_metadata !== null &&
+    settings.diagnostic_metadata !== undefined
+  ) {
+    const parsedDiag = DiagnosticMetadataSchema.safeParse(settings.diagnostic_metadata);
+    if (!parsedDiag.success) {
+      parsedDiag.error.issues.forEach((err) => {
+        const subPath = err.path.length > 0 ? `.${formatZodPath(err.path)}` : '';
+        errors.push({
+          path: `diagnostic_metadata${subPath}`,
+          message: err.message,
+        });
       });
     }
   }
