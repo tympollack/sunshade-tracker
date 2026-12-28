@@ -150,4 +150,113 @@ describe('CreateProjectModal', () => {
     expect(body.settings.support_sla_hours).toBe(0);
     expect(body.settings.onboarding_status).toBe('discovery_pending');
   });
+
+  it('moves focus inside on open, traps Tab and Shift+Tab, and restores focus on Escape', async () => {
+    function Harness() {
+      const [open, setOpen] = useState(false);
+      return (
+        <div>
+          <button type="button" onClick={() => setOpen(true)}>
+            Open New Project
+          </button>
+          <a href="#outside">Outside Link</a>
+          <CreateProjectModal
+            isOpen={open}
+            tenantSlug="sunshade"
+            onClose={() => setOpen(false)}
+            onCreated={vi.fn()}
+          />
+        </div>
+      );
+    }
+
+    render(<Harness />);
+    const opener = screen.getByRole('button', { name: /Open New Project/i });
+    opener.focus();
+    expect(document.activeElement).toBe(opener);
+
+    fireEvent.click(opener);
+    const dialog = screen.getByTestId('create-project-modal');
+    await waitFor(() => {
+      expect(dialog.contains(document.activeElement)).toBe(true);
+    });
+
+    const closeBtn = screen.getByRole('button', { name: /Close create project modal/i });
+    const cancelBtn = screen.getByRole('button', { name: /^Cancel$/i });
+
+    // Shift+Tab from first focusable wraps to last focusable inside dialog
+    closeBtn.focus();
+    fireEvent.keyDown(window, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(cancelBtn);
+
+    // Tab from last focusable wraps back to first focusable inside dialog
+    cancelBtn.focus();
+    fireEvent.keyDown(window, { key: 'Tab' });
+    expect(document.activeElement).toBe(closeBtn);
+
+    // Escape closes dialog and restores focus to opener
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByTestId('create-project-modal')).not.toBeInTheDocument();
+      expect(document.activeElement).toBe(opener);
+    });
+  });
+
+  it('resets all draft fields consistently when dismissed with Escape and reopened', async () => {
+    function Harness() {
+      const [open, setOpen] = useState(true);
+      return (
+        <div>
+          <button type="button" onClick={() => setOpen(true)}>
+            Reopen Modal
+          </button>
+          <CreateProjectModal
+            isOpen={open}
+            tenantSlug="sunshade"
+            defaultServiceTier="tier_1_sovereign"
+            onClose={() => setOpen(false)}
+            onCreated={vi.fn()}
+          />
+        </div>
+      );
+    }
+
+    render(<Harness />);
+
+    fireEvent.change(screen.getByLabelText(/Project Name/i), {
+      target: { value: 'Temporary Draft' },
+    });
+    fireEvent.change(screen.getByLabelText(/Description/i), {
+      target: { value: 'Temporary scope' },
+    });
+    fireEvent.click(screen.getByTestId('service-tier-option-tier_3_fractional'));
+    expect(screen.getByTestId('service-tier-option-tier_3_fractional')).toHaveAttribute(
+      'aria-checked',
+      'true'
+    );
+
+    // Dismiss via Escape
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByTestId('create-project-modal')).not.toBeInTheDocument();
+    });
+
+    // Reopen: all text fields AND service tier should be cleanly reset
+    fireEvent.click(screen.getByRole('button', { name: /Reopen Modal/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId('create-project-modal')).toBeInTheDocument();
+    });
+
+    expect(screen.getByLabelText(/Project Name/i)).toHaveValue('');
+    expect(screen.getByLabelText(/Project Slug/i)).toHaveValue('');
+    expect(screen.getByLabelText(/Description/i)).toHaveValue('');
+    expect(screen.getByTestId('service-tier-option-tier_1_sovereign')).toHaveAttribute(
+      'aria-checked',
+      'true'
+    );
+    expect(screen.getByTestId('service-tier-option-tier_3_fractional')).toHaveAttribute(
+      'aria-checked',
+      'false'
+    );
+  });
 });
