@@ -1206,7 +1206,7 @@ export async function getTenantEfficiencyMetricsWithCache(
         : totalQualifyingProjectMonths;
 
     if (hasCustomEfficiencyRules) {
-      const commercialCompletedCount = completedCandidates.filter((item: any) => {
+      const commercialCompletedCount = completedCandidates.filter((item: { project_id: string; [key: string]: unknown }) => {
         const ledgerMode = projectLedgerModeMap.get(item.project_id) || 'standard_workspace';
         if (ledgerMode === 'personal_organizer') return false;
         const completionTime = getCompletionTimestamp(item);
@@ -1338,10 +1338,10 @@ export async function getTenantEfficiencyMetricsWithCache(
       };
 
       const commercialScopedProjects = scopedProjects.filter(
-        (proj: any) => (projectLedgerModeMap.get(proj.id) || 'standard_workspace') !== 'personal_organizer'
+        (proj: { id: string }) => (projectLedgerModeMap.get(proj.id) || 'standard_workspace') !== 'personal_organizer'
       );
       const distinctCommercialRates = new Set(
-        commercialScopedProjects.map((proj: any) => resolveProjectRateForScope(proj.id))
+        commercialScopedProjects.map((proj: { id: string }) => resolveProjectRateForScope(proj.id))
       );
 
       if (!cleanProjectSlug && distinctCommercialRates.size > 1) {
@@ -1351,13 +1351,13 @@ export async function getTenantEfficiencyMetricsWithCache(
         let verifiedArtifactCount = 0;
         let unverifiedExcludedCount = 0;
         const personalExcludedCount = periodItems.filter(
-          (it: any) => it.project_ledger_mode === 'personal_organizer'
+          (it: { project_ledger_mode?: string }) => it.project_ledger_mode === 'personal_organizer'
         ).length;
 
         const yieldAgg = new Map<string, ItemizedYield>();
         for (const proj of commercialScopedProjects) {
           const projRate = resolveProjectRateForScope(proj.id);
-          const projPeriodItems = periodItems.filter((it: any) => it.project_id === proj.id);
+          const projPeriodItems = periodItems.filter((it: { project_id?: string }) => it.project_id === proj.id);
           const projActiveCount = allActiveProjectsMap.has(proj.id) ? 1 : 0;
           const projQualifyingMonths = !qualifyingProjectIds.has(proj.id)
             ? 0
@@ -1373,7 +1373,7 @@ export async function getTenantEfficiencyMetricsWithCache(
             velocityFactor,
             completedItemsCount: projPeriodItems.length,
             activeProjectsCount: projActiveCount,
-            totalItemsCount: itemList.filter((it: any) => it.project_id === proj.id).length,
+            totalItemsCount: itemList.filter((it: { project_id?: string }) => it.project_id === proj.id).length,
             items: projPeriodItems,
             startDate,
             endDate,

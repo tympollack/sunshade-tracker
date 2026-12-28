@@ -23,28 +23,28 @@ const {
 }));
 
 vi.mock('@/lib/auth-guard', () => ({
-  authenticate: (...args: any[]) => mockAuthenticate(...args),
+  authenticate: (...args: unknown[]) => mockAuthenticate(...args),
 }));
 
 vi.mock('@/lib/db', () => ({
   supabaseAdmin: {
-    from: (...args: any[]) => mockFrom(...args),
-    schema: (...args: any[]) => mockSchema(...args),
-    rpc: (...args: any[]) => mockRpc(...args),
+    from: (...args: unknown[]) => mockFrom(...args),
+    schema: (...args: unknown[]) => mockSchema(...args),
+    rpc: (...args: unknown[]) => mockRpc(...args),
   },
 }));
 
 vi.mock('@/lib/supabase-server', () => ({
   createServerClient: vi.fn(async () => ({
     auth: {
-      getUser: (...args: any[]) => mockGetUser(...args),
+      getUser: (...args: unknown[]) => mockGetUser(...args),
     },
   })),
 }));
 
 vi.mock('@digitalcanopy/supabase/server', () => ({
   createServiceClient: vi.fn(() => ({
-    from: (...args: any[]) => mockValerieFrom(...args),
+    from: (...args: unknown[]) => mockValerieFrom(...args),
   })),
 }));
 
@@ -52,9 +52,9 @@ vi.mock('@google/genai', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@google/genai')>();
   return {
     ...actual,
-    GoogleGenAI: vi.fn().mockImplementation(function (this: any) {
+    GoogleGenAI: vi.fn().mockImplementation(function (this: { models: { generateContentStream: (...args: unknown[]) => unknown } }) {
       this.models = {
-        generateContentStream: (...args: any[]) => mockGenerateContentStream(...args),
+        generateContentStream: (...args: unknown[]) => mockGenerateContentStream(...args),
       };
     }),
   };
@@ -74,17 +74,32 @@ import { PUT as efficiencyConfigPut } from '@/app/api/v1/tenants/efficiency-conf
 import { getVotarySentimentAction } from '@/app/actions/votaryActions';
 import { POST as chatPost } from '@/app/api/v1/assistant/chat/route';
 
-function makeInMemoryUsageTable(initialRows: any[]) {
-  const rows = initialRows.map((r) => ({ ...r }));
+type UsageRow = Record<string, unknown> & { id?: string; created_at?: string };
+
+interface InMemoryQueryChain {
+  select: () => InMemoryQueryChain;
+  eq: (col: string, val: unknown) => InMemoryQueryChain;
+  gte: (col: string, val: unknown) => InMemoryQueryChain;
+  order: (col: string, opts?: { ascending?: boolean }) => InMemoryQueryChain;
+  insert: (row: UsageRow) => InMemoryQueryChain;
+  update: (patch: Partial<UsageRow>) => InMemoryQueryChain;
+  delete: () => InMemoryQueryChain;
+  maybeSingle: () => Promise<{ data: UsageRow | null; error: null }>;
+  single: () => Promise<{ data: UsageRow | null; error: null }>;
+  then: PromiseLike<{ data: UsageRow | UsageRow[] | null; error: null }>['then'];
+}
+
+function makeInMemoryUsageTable(initialRows: UsageRow[]) {
+  const rows: UsageRow[] = initialRows.map((r) => ({ ...r }));
   let seq = rows.length + 1;
 
   return {
     rows,
     from: () => {
-      const filters: Array<{ col: string; val: any; op: 'eq' | 'gte' }> = [];
-      let pendingInsert: any = null;
+      const filters: Array<{ col: string; val: unknown; op: 'eq' | 'gte' }> = [];
+      let pendingInsert: UsageRow | null = null;
       let pendingDelete = false;
-      let pendingUpdate: any = null;
+      let pendingUpdate: Partial<UsageRow> | null = null;
       const sorts: Array<{ col: string; asc: boolean }> = [];
 
       const applyFilters = () =>
@@ -96,7 +111,7 @@ function makeInMemoryUsageTable(initialRows: any[]) {
           })
         );
 
-      const applySorts = (list: any[]) => {
+      const applySorts = (list: UsageRow[]) => {
         if (sorts.length === 0) return list;
         return [...list].sort((a, b) => {
           for (const s of sorts) {
@@ -108,10 +123,10 @@ function makeInMemoryUsageTable(initialRows: any[]) {
         });
       };
 
-      const execute = () => {
+      const execute = (): { data: UsageRow | UsageRow[] | null; error: null } => {
         if (pendingInsert) {
           const id = `usage-${String(seq++).padStart(4, '0')}`;
-          const newRow = {
+          const newRow: UsageRow = {
             id,
             created_at: new Date(Date.now() + seq).toISOString(),
             ...pendingInsert,
@@ -139,13 +154,13 @@ function makeInMemoryUsageTable(initialRows: any[]) {
         return { data: applySorts(applyFilters()), error: null };
       };
 
-      const chain: any = {
+      const chain: InMemoryQueryChain = {
         select: () => chain,
-        eq: (col: string, val: any) => {
+        eq: (col: string, val: unknown) => {
           filters.push({ col, val, op: 'eq' });
           return chain;
         },
-        gte: (col: string, val: any) => {
+        gte: (col: string, val: unknown) => {
           filters.push({ col, val, op: 'gte' });
           return chain;
         },
@@ -153,11 +168,11 @@ function makeInMemoryUsageTable(initialRows: any[]) {
           sorts.push({ col, asc: opts?.ascending !== false });
           return chain;
         },
-        insert: (row: any) => {
+        insert: (row: UsageRow) => {
           pendingInsert = row;
           return chain;
         },
-        update: (patch: any) => {
+        update: (patch: Partial<UsageRow>) => {
           pendingUpdate = patch;
           return chain;
         },
@@ -179,7 +194,7 @@ function makeInMemoryUsageTable(initialRows: any[]) {
             error: res.error,
           };
         },
-        then: (resolve: any, reject: any) => Promise.resolve(execute()).then(resolve, reject),
+        then: (onfulfilled, onrejected) => Promise.resolve(execute()).then(onfulfilled, onrejected),
       };
       return chain;
     },
@@ -222,8 +237,10 @@ describe('PR #253 review fixes', () => {
 
     // Two ProposalDiffCards with identical summary prefix and omitted refs emit distinct external_ref_ids
     const submittedRefs: string[] = [];
-    const fetchMock = vi.fn().mockImplementation(async (_url: string, init: any) => {
-      const body = JSON.parse(init.body);
+    const fetchMock = vi.fn().mockImplementation(async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body ?? '{}')) as {
+        ingest_items: Array<{ external_ref_id: string }>;
+      };
       submittedRefs.push(body.ingest_items[0].external_ref_id);
       return {
         ok: true,
@@ -584,7 +601,7 @@ describe('PR #253 review fixes', () => {
         return {
           select: () => ({
             eq: () => ({
-              in: (...args: any[]) => {
+              in: (...args: unknown[]) => {
                 auditInSpy(...args);
                 return {
                   order: () => ({
@@ -815,10 +832,10 @@ describe('PR #253 review fixes', () => {
         };
       }
       if (table === 'efficiency_statement_snapshots') {
-        const filters: Record<string, any> = {};
-        const chain: any = {
+        const filters: Record<string, unknown> = {};
+        const chain = {
           select: () => chain,
-          eq: (col: string, val: any) => {
+          eq: (col: string, val: unknown) => {
             filters[col] = val;
             return chain;
           },
