@@ -43,6 +43,7 @@ const ENGAGEMENT_LABEL: Record<(typeof ENGAGEMENT_TARGETS)[number], string> = {
 };
 
 interface Result {
+  persisted: boolean;
   annualLaborRecovery: number;
   archetypeLabel: string;
   summary: string;
@@ -123,6 +124,19 @@ export default function DiscoveryPage() {
     return (
       <main className="mx-auto max-w-3xl p-6 text-slate-100" data-testid="discovery-result">
         <h1 className="text-2xl font-semibold">Your discovery summary</h1>
+        {!result.persisted && (
+          <div role="alert" className="mt-3 rounded border border-amber-500 p-3 text-sm text-amber-300">
+            Your answers were not saved. The summary below is still yours to keep.
+            <div className="mt-2 flex gap-2">
+              <button type="button" className="rounded bg-amber-600 px-3 py-1 text-white disabled:opacity-50" disabled={submitting} onClick={submit}>
+                {submitting ? 'Sending…' : 'Try saving again'}
+              </button>
+              <button type="button" className="rounded border border-amber-500 px-3 py-1" onClick={() => { setResult(null); setStep(1); }}>
+                Edit answers
+              </button>
+            </div>
+          </div>
+        )}
         <p className="mt-2">
           Recoverable labor: <strong>${result.annualLaborRecovery.toLocaleString('en-US')}</strong> per year.
           Best fit: {result.archetypeLabel}.

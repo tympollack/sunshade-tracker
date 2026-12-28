@@ -61,6 +61,14 @@ function roadmap(target: DiscoverySubmission['engagementTarget']): string[] {
       'Week 2: connect your first system and run it side by side with the old process.',
     ];
   }
+  if (target === 'diagnostic_audit') {
+    return [
+      'Tier 2, a 2-week diagnostic audit.',
+      'Week 1: map systems and measure the real labor drain.',
+      'Week 2: write up findings and recommendations, with a costed plan.',
+      'Building starts only if you choose to go ahead.',
+    ];
+  }
   return [
     target === 'advisory'
       ? 'Tier 2 diagnostic sprint, then ongoing advisory.'

@@ -9,7 +9,13 @@ const OnboardSchema = z.object({
   /** Human-readable organization / company name */
   org_name: z.string().min(2).max(80),
   /** URL-safe workspace slug (auto-derived from org_name if not provided) */
-  slug: z.string().min(2).max(40).regex(/^[a-z0-9-]+$/, 'Slug must be lowercase alphanumeric with hyphens'),
+  slug: z
+    .string()
+    .min(2)
+    .max(40)
+    .regex(/^[a-z0-9-]+$/, 'Slug must be lowercase alphanumeric with hyphens')
+    // Top-level app routes that a workspace slug must never shadow.
+    .refine((s) => s !== 'discovery', { message: 'The slug "discovery" is reserved.' }),
   /** First project name */
   project_name: z.string().min(2).max(80),
   /** First project slug */

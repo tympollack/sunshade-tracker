@@ -33,6 +33,22 @@ export const MIN_WASTED_HOURS = 5;
 /** The slider tops out at "40+"; 40 is stored. */
 export const MAX_WASTED_HOURS = 40;
 
+const DOMAIN_RE = /^(?!-)[a-z0-9-]+(\.[a-z0-9-]+)+$/i;
+
+/**
+ * Bare domains only. Unicode domains (müller.de) are converted to Punycode
+ * (xn--mller-kva.de). Returns null for anything with a scheme, path, port or space.
+ */
+export function normalizeDomain(input: string): string | null {
+  const v = input.trim();
+  if (!v || /[\s/?#@:\\]/.test(v)) return null;
+  try {
+    return new URL(`http://${v}`).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
 export const discoverySubmissionSchema = z.object({
   companyName: z.string().trim().min(1, 'Company name is required').max(200),
   domain: z
@@ -40,7 +56,8 @@ export const discoverySubmissionSchema = z.object({
     .trim()
     .min(3, 'Domain is required')
     .max(253)
-    .regex(/^(?!-)[a-z0-9-]+(\.[a-z0-9-]+)+$/i, 'Enter a domain like example.com'),
+    .transform((v) => normalizeDomain(v) ?? v)
+    .pipe(z.string().regex(DOMAIN_RE, 'Enter a domain like example.com')),
   industry: z.enum(INDUSTRIES),
   coreStack: z.array(z.enum(CORE_STACK)).min(1, 'Pick at least one system'),
   primaryPainPoint: z.enum(PAIN_POINTS),
