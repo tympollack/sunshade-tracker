@@ -94,7 +94,7 @@ export async function middleware(request: NextRequest) {
   if (
     !isDemoGuestRoute &&
     potentialSlug &&
-    !['login', 'auth', 'api', '_next', 'favicon', 'onboarding', 'docs'].includes(potentialSlug) &&
+    !['login', 'auth', 'api', '_next', 'favicon', 'onboarding', 'docs', 'discovery'].includes(potentialSlug) &&
     !pathname.includes('/settings') &&
     process.env.SUPABASE_SERVICE_ROLE_KEY &&
     process.env.NEXT_PUBLIC_SUPABASE_URL
@@ -131,6 +131,7 @@ export async function middleware(request: NextRequest) {
   const isPublicRoute =
     pathname === '/' ||
     pathname === '/docs' ||
+    pathname === '/discovery' ||
     pathname.startsWith('/docs/') ||
     isDemoGuestRoute ||
     isBountiesRoute ||
