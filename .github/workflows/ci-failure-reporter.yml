@@ -59,15 +59,15 @@ jobs:
           : > ci-failure.log
           if [ "${{ steps.typecheck.outcome }}" = "failure" ] && [ -s typecheck-output.log ]; then
             echo "=== TypeScript Diagnostics ===" >> ci-failure.log
-            tail -n 60 typecheck-output.log >> ci-failure.log
+            cat typecheck-output.log >> ci-failure.log
           fi
           if [ "${{ steps.lint.outcome }}" = "failure" ] && [ -s lint-output.log ]; then
             echo "=== Lint Diagnostics ===" >> ci-failure.log
-            tail -n 60 lint-output.log >> ci-failure.log
+            cat lint-output.log >> ci-failure.log
           fi
           if [ "${{ steps.test.outcome }}" = "failure" ] && [ -s test-output.log ]; then
             echo "=== Test Suite Output ===" >> ci-failure.log
-            tail -n 60 test-output.log >> ci-failure.log
+            cat test-output.log >> ci-failure.log
           fi
 
       - name: Report CI Failure to SunShade Tracker

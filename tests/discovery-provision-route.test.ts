@@ -5,10 +5,12 @@ import { mergeEfficiencyConfigs } from '@/lib/services/valueLedgerService';
 
 const mockAuthenticate = vi.fn();
 const mockRevalidatePath = vi.fn();
+const mockRecordBulkAuditLogs = vi.fn();
 
 const state = {
   submission: null as Record<string, unknown> | null,
   claimedByOtherTenant: null as Record<string, unknown> | null,
+  allClaims: [] as Array<{ id: string; tenant_id: string; created_at?: string }>,
   projectsBySub: null as Record<string, unknown> | null,
   projectsBySlug: null as Record<string, unknown> | null,
   insertProjectError: null as { message: string; code?: string } | null,
@@ -16,6 +18,7 @@ const state = {
   existingEpic: null as Record<string, unknown> | null,
   existingTasks: [] as Array<Record<string, unknown>>,
   insertedProjects: [] as Array<Record<string, unknown>>,
+  deletedProjectIds: [] as string[],
   insertedWorkItems: [] as Array<Record<string, unknown>>,
   upsertedWorkItems: [] as Array<Record<string, unknown>>,
 };
@@ -26,6 +29,13 @@ vi.mock('next/cache', () => ({
 
 vi.mock('@/lib/auth-guard', () => ({
   authenticate: (req: NextRequest) => mockAuthenticate(req),
+}));
+
+vi.mock('@/lib/audit-log', () => ({
+  computeChangedFields: (before: unknown, after: unknown) => ({
+    _snapshot: { before, after },
+  }),
+  recordBulkAuditLogs: (entries: unknown[]) => mockRecordBulkAuditLogs(entries),
 }));
 
 vi.mock('@/lib/db', () => ({
@@ -45,6 +55,10 @@ vi.mock('@/lib/db', () => ({
           select: () => {
             let filterCol = '';
             let hasNeq = false;
+            let orderCalls = 0;
+            let hasLimit = false;
+            const resolveAll = () =>
+              Promise.resolve({ data: state.allClaims, error: null });
             const chain = {
               eq: (col: string) => {
                 if (col === 'settings->>discovery_submission_id' || col === 'slug') {
@@ -56,17 +70,27 @@ vi.mock('@/lib/db', () => ({
                 hasNeq = true;
                 return chain;
               },
-              is: () => ({
-                maybeSingle: async () => {
-                  if (hasNeq) {
-                    return { data: state.claimedByOtherTenant, error: null };
-                  }
-                  if (filterCol === 'settings->>discovery_submission_id') {
-                    return { data: state.projectsBySub, error: null };
-                  }
-                  return { data: state.racedProject ?? state.projectsBySlug, error: null };
-                },
-              }),
+              is: () => chain,
+              order: () => {
+                orderCalls += 1;
+                if (orderCalls >= 2) {
+                  return resolveAll();
+                }
+                return chain;
+              },
+              limit: () => {
+                hasLimit = true;
+                return chain;
+              },
+              maybeSingle: async () => {
+                if (hasNeq) {
+                  return { data: state.claimedByOtherTenant, error: null };
+                }
+                if (filterCol === 'settings->>discovery_submission_id' || hasLimit) {
+                  return { data: state.projectsBySub, error: null };
+                }
+                return { data: state.racedProject ?? state.projectsBySlug, error: null };
+              },
             };
             return chain;
           },
@@ -86,6 +110,14 @@ vi.mock('@/lib/db', () => ({
               }),
             };
           },
+          delete: () => ({
+            eq: (_col: string, id: string) => {
+              state.deletedProjectIds.push(id);
+              return {
+                eq: async () => ({ error: null }),
+              };
+            },
+          }),
         };
       }
       if (table === 'work_items') {
@@ -176,6 +208,7 @@ beforeEach(() => {
   process.env.DISCOVERY_PROVISION_SECRET = TEST_SECRET;
   state.submission = baseSubmission;
   state.claimedByOtherTenant = null;
+  state.allClaims = [];
   state.projectsBySub = null;
   state.projectsBySlug = null;
   state.insertProjectError = null;
@@ -183,8 +216,10 @@ beforeEach(() => {
   state.existingEpic = null;
   state.existingTasks = [];
   state.insertedProjects = [];
+  state.deletedProjectIds = [];
   state.insertedWorkItems = [];
   state.upsertedWorkItems = [];
+  mockRecordBulkAuditLogs.mockResolvedValue([]);
   mockAuthenticate.mockResolvedValue({
     context: {
       tenant: {
@@ -198,6 +233,7 @@ beforeEach(() => {
         },
       },
       userId: 'user-1',
+      userName: 'Alice Owner',
       role: 'owner',
     },
     errorResponse: null,
@@ -213,7 +249,7 @@ afterEach(() => {
 });
 
 describe('POST /api/v1/discovery/provision', () => {
-  it('creates a project with sparse efficiency inheritance, ledger_mode, service tier, epic, and 3 tasks', async () => {
+  it('creates a project with sparse efficiency inheritance, audit logs, epic, and 3 tasks', async () => {
     const res = await POST(
       makeReq({
         submissionId: 'sub-123456',
@@ -239,7 +275,6 @@ describe('POST /api/v1/discovery/provision', () => {
     expect(settings.onboarding_status).toBe('blueprint_generated');
     expect(settings.discovery_submission_id).toBe('sub-123456');
 
-    // Sparse settings: future workspace rate/currency changes must propagate.
     expect(settings.efficiency_statement).toEqual({
       inherit_workspace_defaults: true,
     });
@@ -253,6 +288,20 @@ describe('POST /api/v1/discovery/provision', () => {
     expect(state.insertedWorkItems[0].external_ref_id).toBe('EPIC-DISCOVERY-ACME-LOGISTICS');
     expect(json.tasks).toHaveLength(3);
     expect(state.upsertedWorkItems).toHaveLength(0);
+
+    // Audit entries recorded for 1 epic + 3 tasks with initiating actor
+    expect(mockRecordBulkAuditLogs).toHaveBeenCalledTimes(2);
+    const epicAudit = mockRecordBulkAuditLogs.mock.calls[0][0] as Array<Record<string, unknown>>;
+    expect(epicAudit).toHaveLength(1);
+    expect(epicAudit[0]).toMatchObject({
+      item_id: 'epic-1',
+      actor_id: 'user-1',
+      actor_name: 'Alice Owner',
+      action: 'create',
+    });
+    const taskAudits = mockRecordBulkAuditLogs.mock.calls[1][0] as Array<Record<string, unknown>>;
+    expect(taskAudits).toHaveLength(3);
+    expect(taskAudits.every((e) => e.action === 'create' && e.actor_id === 'user-1')).toBe(true);
 
     expect(mockRevalidatePath).toHaveBeenCalledWith('/workspaces');
     expect(mockRevalidatePath).toHaveBeenCalledWith('/projects');
@@ -286,8 +335,12 @@ describe('POST /api/v1/discovery/provision', () => {
     expect(noSecret.status).toBe(403);
   });
 
-  it('blocks claiming a submission already provisioned to another workspace', async () => {
-    state.claimedByOtherTenant = { id: 'proj-other', tenant_id: 'tenant-other' };
+  it('blocks claiming a submission already provisioned (active or archived) to another workspace', async () => {
+    state.claimedByOtherTenant = {
+      id: 'proj-other',
+      tenant_id: 'tenant-other',
+      deleted_at: '2026-12-30T12:00:00Z',
+    };
     const res = await POST(
       makeReq({
         submissionId: 'sub-123456',
@@ -299,7 +352,45 @@ describe('POST /api/v1/discovery/provision', () => {
     expect(state.insertedProjects).toHaveLength(0);
   });
 
-  it('preserves soft-deleted edited epic and tasks on replay without overwriting', async () => {
+  it('returns 409 if the same workspace already has an archived project for this submission', async () => {
+    state.projectsBySub = {
+      id: 'proj-archived',
+      tenant_id: 'tenant-1',
+      slug: 'acme-logistics',
+      name: 'Acme Logistics',
+      settings: { discovery_submission_id: 'sub-123456' },
+      deleted_at: '2026-12-30T12:00:00Z',
+    };
+
+    const res = await POST(
+      makeReq({
+        submissionId: 'sub-123456',
+        targetWorkspaceId: 'tenant-1',
+        provisionToken: validToken(),
+      })
+    );
+    expect(res.status).toBe(409);
+    expect(state.insertedProjects).toHaveLength(0);
+  });
+
+  it('rolls back losing project and returns 403 on overlapping cross-tenant claim race', async () => {
+    state.allClaims = [
+      { id: 'proj-winner', tenant_id: 'tenant-other', created_at: '2026-12-30T10:00:00Z' },
+      { id: 'proj-1', tenant_id: 'tenant-1', created_at: '2026-12-30T10:00:01Z' },
+    ];
+
+    const res = await POST(
+      makeReq({
+        submissionId: 'sub-123456',
+        targetWorkspaceId: 'tenant-1',
+        provisionToken: validToken(),
+      })
+    );
+    expect(res.status).toBe(403);
+    expect(state.deletedProjectIds).toEqual(['proj-1']);
+  });
+
+  it('preserves soft-deleted edited epic and tasks on replay without overwriting or re-auditing', async () => {
     state.projectsBySub = {
       id: 'proj-existing',
       tenant_id: 'tenant-1',
@@ -318,7 +409,6 @@ describe('POST /api/v1/discovery/provision', () => {
       deleted_at: null,
     };
 
-    // Case 1: soft-deleted edited epic must not be overwritten or re-expanded
     state.existingEpic = {
       id: 'epic-deleted',
       external_ref_id: 'EPIC-DISCOVERY-ACME-LOGISTICS',
@@ -339,12 +429,9 @@ describe('POST /api/v1/discovery/provision', () => {
     expect(jsonEpic.epic.title).toBe('Custom Renamed Epic');
     expect(state.insertedWorkItems).toHaveLength(0);
     expect(state.upsertedWorkItems).toHaveLength(0);
+    expect(mockRecordBulkAuditLogs).not.toHaveBeenCalled();
 
-    // Case 2: active epic with a soft-deleted edited task inserts only missing tasks
-    state.existingEpic = {
-      ...state.existingEpic,
-      deleted_at: null,
-    };
+    state.existingEpic = { ...state.existingEpic, deleted_at: null };
     state.existingTasks = [
       {
         id: 'task-recon-archived',
@@ -368,6 +455,10 @@ describe('POST /api/v1/discovery/provision', () => {
       'EPIC-DISCOVERY-ACME-LOGISTICS-TECH-DEBT-AUDIT',
       'EPIC-DISCOVERY-ACME-LOGISTICS-ARCH-BRIEF',
     ]);
+    // Audit log emitted only for the 2 newly inserted tasks
+    expect(mockRecordBulkAuditLogs).toHaveBeenCalledTimes(1);
+    const insertedAudits = mockRecordBulkAuditLogs.mock.calls[0][0] as Array<Record<string, unknown>>;
+    expect(insertedAudits).toHaveLength(2);
     const preserved = (jsonTask.tasks as Array<{ external_ref_id: string; description: string }>).find(
       (t) => t.external_ref_id === 'EPIC-DISCOVERY-ACME-LOGISTICS-RECON'
     );

@@ -13,6 +13,7 @@ import { matchArchetype, type ProjectBlueprint } from '@/lib/services/archetypeM
 import { generateProposalBrief } from '@/lib/services/proposalBriefGenerator';
 import { applyServiceTierDefaults } from '@/lib/dynamic-schema';
 import { buildTemplateRecords } from '@/lib/automation-engine';
+import { computeChangedFields, recordBulkAuditLogs } from '@/lib/audit-log';
 import type {
   ProjectSettings,
   ProjectTemplateItem,
@@ -216,6 +217,7 @@ async function seedMissingDiagnosticTasks(params: {
   template: ProjectTemplateItem[];
   settings: ProjectSettings;
   actorId: string | null;
+  actorName: string | null;
 }): Promise<{ tasks: WorkItem[]; error: string | null }> {
   const records = buildTemplateRecords({
     tenantId: params.tenantId,
@@ -292,8 +294,24 @@ async function seedMissingDiagnosticTasks(params: {
     };
   }
 
+  const insertedTasks = (inserted || []) as WorkItem[];
+
+  if (insertedTasks.length > 0) {
+    await recordBulkAuditLogs(
+      insertedTasks.map((task) => ({
+        tenant_id: params.tenantId,
+        project_id: params.projectId,
+        item_id: task.id,
+        actor_id: params.actorId,
+        actor_name: params.actorName,
+        action: 'create' as const,
+        changed_fields: computeChangedFields(null, task),
+      }))
+    );
+  }
+
   return {
-    tasks: [...Array.from(priorChildMap.values()), ...((inserted || []) as WorkItem[])],
+    tasks: [...Array.from(priorChildMap.values()), ...insertedTasks],
     error: null,
   };
 }
@@ -356,13 +374,13 @@ export async function POST(req: NextRequest) {
   const tenant = authCtx.tenant;
 
   try {
-    // 1. Prevent claiming a submission already provisioned to a different workspace.
+    // 1. Prevent claiming a submission already provisioned to a different workspace (active or archived).
     const { data: claimedProject, error: claimCheckErr } = await supabaseAdmin
       .from('projects')
-      .select('id, tenant_id')
+      .select('id, tenant_id, deleted_at')
       .eq('settings->>discovery_submission_id', submissionId)
       .neq('tenant_id', tenant.id)
-      .is('deleted_at', null)
+      .limit(1)
       .maybeSingle();
 
     if (claimCheckErr) {
@@ -451,19 +469,30 @@ export async function POST(req: NextRequest) {
       efficiency_statement: { inherit_workspace_defaults: true },
     };
 
-    // 3. Idempotency check: reuse project already provisioned for this submission
+    // 3. Idempotency check: reuse active project or refuse duplicate over an archived project.
     const { data: existingBySub, error: existingSubErr } = await supabaseAdmin
       .from('projects')
       .select('id, tenant_id, slug, name, description, settings, deleted_at')
       .eq('tenant_id', tenant.id)
       .eq('settings->>discovery_submission_id', submissionId)
-      .is('deleted_at', null)
+      .order('created_at', { ascending: true })
+      .limit(1)
       .maybeSingle();
 
     if (existingSubErr) {
       return NextResponse.json(
         { error: `Failed to check existing discovery project: ${existingSubErr.message}` },
         { status: 500 }
+      );
+    }
+
+    if (existingBySub && existingBySub.deleted_at !== null) {
+      return NextResponse.json(
+        {
+          error:
+            'Conflict: A discovery project for this submission already exists in this workspace (archived). Restore it instead of creating a duplicate.',
+        },
+        { status: 409 }
       );
     }
 
@@ -550,6 +579,47 @@ export async function POST(req: NextRequest) {
           }
         } else {
           project = inserted as ProjectRow;
+
+          // Post-insert exclusivity check for overlapping cross-tenant claims.
+          // NOTE: Enforce a unique partial DB index on (settings->>'discovery_submission_id')
+          // in sunshade-db-platform for full database-level atomicity.
+          const { data: allClaims, error: claimVerifyErr } = await supabaseAdmin
+            .from('projects')
+            .select('id, tenant_id, created_at')
+            .eq('settings->>discovery_submission_id', submissionId)
+            .order('created_at', { ascending: true })
+            .order('id', { ascending: true });
+
+          if (claimVerifyErr) {
+            return NextResponse.json(
+              { error: `Failed to verify exclusive discovery claim: ${claimVerifyErr.message}` },
+              { status: 500 }
+            );
+          }
+
+          const claimRows = (allClaims || []) as Array<{
+            id: string;
+            tenant_id: string;
+            created_at?: string;
+          }>;
+          const winner = claimRows[0];
+          if (winner && winner.id !== project.id && winner.tenant_id !== tenant.id) {
+            const { error: cleanupErr } = await supabaseAdmin
+              .from('projects')
+              .delete()
+              .eq('id', project.id)
+              .eq('tenant_id', tenant.id);
+            if (cleanupErr) {
+              console.error(
+                '[discovery:provision] Failed to roll back losing claim project:',
+                cleanupErr.message
+              );
+            }
+            return NextResponse.json(
+              { error: 'Forbidden: Discovery submission belongs to another workspace' },
+              { status: 403 }
+            );
+          }
         }
       }
     }
@@ -584,6 +654,7 @@ export async function POST(req: NextRequest) {
           template: diagnosticTemplate,
           settings: project.settings || projectSettings,
           actorId: authCtx.userId,
+          actorName: authCtx.userName ?? null,
         });
         if (seedRes.error) {
           return NextResponse.json({ error: seedRes.error }, { status: 500 });
@@ -626,6 +697,18 @@ export async function POST(req: NextRequest) {
       }
       epic = insertedEpic as WorkItem;
 
+      await recordBulkAuditLogs([
+        {
+          tenant_id: tenant.id,
+          project_id: project.id,
+          item_id: epic.id,
+          actor_id: authCtx.userId,
+          actor_name: authCtx.userName ?? null,
+          action: 'create',
+          changed_fields: computeChangedFields(null, epic),
+        },
+      ]);
+
       const diagnosticTemplate = buildDiagnosticTaskTemplates(data, blueprint, annualLaborRecovery);
       const seedRes = await seedMissingDiagnosticTasks({
         tenantId: tenant.id,
@@ -634,6 +717,7 @@ export async function POST(req: NextRequest) {
         template: diagnosticTemplate,
         settings: project.settings || projectSettings,
         actorId: authCtx.userId,
+        actorName: authCtx.userName ?? null,
       });
       if (seedRes.error) {
         return NextResponse.json({ error: seedRes.error }, { status: 500 });
