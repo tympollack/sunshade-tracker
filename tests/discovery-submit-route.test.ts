@@ -14,6 +14,7 @@ vi.mock('@/lib/db', () => ({
 }));
 
 import { POST } from '@/app/api/v1/discovery/submit/route';
+import { verifyDiscoveryProvisionToken } from '@/lib/discovery-auth';
 
 const valid = {
   companyName: 'Acme',
@@ -46,5 +47,21 @@ describe('POST /api/v1/discovery/submit', () => {
   it('returns 400 for invalid payloads', async () => {
     const res = await POST(req({ ...valid, companyName: '' }));
     expect(res.status).toBe(400);
+  });
+
+  it('returns a signed provisionToken when DISCOVERY_PROVISION_SECRET is set', async () => {
+    const prev = process.env.DISCOVERY_PROVISION_SECRET;
+    process.env.DISCOVERY_PROVISION_SECRET = 'submit-test-secret';
+    try {
+      const res = await POST(req(valid));
+      expect(res.status).toBe(201);
+      const json = await res.json();
+      expect(typeof json.provisionToken).toBe('string');
+      expect(verifyDiscoveryProvisionToken(json.id, json.provisionToken)).toBe(true);
+      expect(verifyDiscoveryProvisionToken('other-id', json.provisionToken)).toBe(false);
+    } finally {
+      if (prev === undefined) delete process.env.DISCOVERY_PROVISION_SECRET;
+      else process.env.DISCOVERY_PROVISION_SECRET = prev;
+    }
   });
 });

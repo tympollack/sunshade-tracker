@@ -1,19 +1,23 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { NextRequest } from 'next/server';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { NextRequest, NextResponse } from 'next/server';
+import { signDiscoverySubmission } from '@/lib/discovery-auth';
+import { mergeEfficiencyConfigs } from '@/lib/services/valueLedgerService';
 
 const mockAuthenticate = vi.fn();
 const mockRevalidatePath = vi.fn();
-const mockExpandTemplate = vi.fn();
 
 const state = {
   submission: null as Record<string, unknown> | null,
+  claimedByOtherTenant: null as Record<string, unknown> | null,
   projectsBySub: null as Record<string, unknown> | null,
   projectsBySlug: null as Record<string, unknown> | null,
   insertProjectError: null as { message: string; code?: string } | null,
   racedProject: null as Record<string, unknown> | null,
   existingEpic: null as Record<string, unknown> | null,
+  existingTasks: [] as Array<Record<string, unknown>>,
   insertedProjects: [] as Array<Record<string, unknown>>,
-  upsertedEpics: [] as Array<Record<string, unknown>>,
+  insertedWorkItems: [] as Array<Record<string, unknown>>,
+  upsertedWorkItems: [] as Array<Record<string, unknown>>,
 };
 
 vi.mock('next/cache', () => ({
@@ -22,10 +26,6 @@ vi.mock('next/cache', () => ({
 
 vi.mock('@/lib/auth-guard', () => ({
   authenticate: (req: NextRequest) => mockAuthenticate(req),
-}));
-
-vi.mock('@/lib/automation-engine', () => ({
-  expandTemplate: (opts: unknown) => mockExpandTemplate(opts),
 }));
 
 vi.mock('@/lib/db', () => ({
@@ -44,6 +44,7 @@ vi.mock('@/lib/db', () => ({
         return {
           select: () => {
             let filterCol = '';
+            let hasNeq = false;
             const chain = {
               eq: (col: string) => {
                 if (col === 'settings->>discovery_submission_id' || col === 'slug') {
@@ -51,8 +52,15 @@ vi.mock('@/lib/db', () => ({
                 }
                 return chain;
               },
+              neq: () => {
+                hasNeq = true;
+                return chain;
+              },
               is: () => ({
                 maybeSingle: async () => {
+                  if (hasNeq) {
+                    return { data: state.claimedByOtherTenant, error: null };
+                  }
                   if (filterCol === 'settings->>discovery_submission_id') {
                     return { data: state.projectsBySub, error: null };
                   }
@@ -87,16 +95,35 @@ vi.mock('@/lib/db', () => ({
               eq: () => ({
                 maybeSingle: async () => ({ data: state.existingEpic, error: null }),
               }),
+              in: async () => ({ data: state.existingTasks, error: null }),
             }),
           }),
-          upsert: (row: Record<string, unknown>) => {
-            state.upsertedEpics.push(row);
+          insert: (payload: Record<string, unknown> | Array<Record<string, unknown>>) => {
+            const rows = Array.isArray(payload) ? payload : [payload];
+            state.insertedWorkItems.push(...rows);
+            return {
+              select: () => {
+                if (Array.isArray(payload)) {
+                  return Promise.resolve({
+                    data: rows.map((r, i) => ({ id: `task-${i + 1}`, ...r })),
+                    error: null,
+                  });
+                }
+                return {
+                  single: async () => ({
+                    data: { id: 'epic-1', ...rows[0] },
+                    error: null,
+                  }),
+                };
+              },
+            };
+          },
+          upsert: (payload: Record<string, unknown> | Array<Record<string, unknown>>) => {
+            const rows = Array.isArray(payload) ? payload : [payload];
+            state.upsertedWorkItems.push(...rows);
             return {
               select: () => ({
-                single: async () => ({
-                  data: { id: 'epic-1', ...row },
-                  error: null,
-                }),
+                single: async () => ({ data: rows[0], error: null }),
               }),
             };
           },
@@ -108,7 +135,8 @@ vi.mock('@/lib/db', () => ({
 }));
 
 import { POST } from '@/app/api/v1/discovery/provision/route';
-import { NextResponse } from 'next/server';
+
+const TEST_SECRET = 'test-discovery-provision-secret';
 
 const baseSubmission = {
   id: 'sub-123456',
@@ -129,24 +157,34 @@ const baseSubmission = {
   },
 };
 
-function makeReq(body: unknown) {
+function makeReq(body: unknown, headers?: Record<string, string>) {
   return new NextRequest('http://localhost/api/v1/discovery/provision', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...(headers || {}) },
     body: JSON.stringify(body),
   });
 }
 
+function validToken(submissionId = 'sub-123456') {
+  return signDiscoverySubmission(submissionId, TEST_SECRET) as string;
+}
+
+const origSecret = process.env.DISCOVERY_PROVISION_SECRET;
+
 beforeEach(() => {
   vi.clearAllMocks();
+  process.env.DISCOVERY_PROVISION_SECRET = TEST_SECRET;
   state.submission = baseSubmission;
+  state.claimedByOtherTenant = null;
   state.projectsBySub = null;
   state.projectsBySlug = null;
   state.insertProjectError = null;
   state.racedProject = null;
   state.existingEpic = null;
+  state.existingTasks = [];
   state.insertedProjects = [];
-  state.upsertedEpics = [];
+  state.insertedWorkItems = [];
+  state.upsertedWorkItems = [];
   mockAuthenticate.mockResolvedValue({
     context: {
       tenant: {
@@ -155,7 +193,7 @@ beforeEach(() => {
         settings: {
           efficiency_statement: {
             baseline_hourly_rate: 150,
-            currency_symbol: '$',
+            currency_symbol: '€',
           },
         },
       },
@@ -164,16 +202,25 @@ beforeEach(() => {
     },
     errorResponse: null,
   });
-  mockExpandTemplate.mockResolvedValue([
-    { id: 't1', external_ref_id: 'EPIC-DISCOVERY-ACME-LOGISTICS-RECON', title: 'Company Recon' },
-    { id: 't2', external_ref_id: 'EPIC-DISCOVERY-ACME-LOGISTICS-TECH-DEBT-AUDIT', title: 'Tech Debt Audit' },
-    { id: 't3', external_ref_id: 'EPIC-DISCOVERY-ACME-LOGISTICS-ARCH-BRIEF', title: 'Proposed Architecture Brief' },
-  ]);
+});
+
+afterEach(() => {
+  if (origSecret === undefined) {
+    delete process.env.DISCOVERY_PROVISION_SECRET;
+  } else {
+    process.env.DISCOVERY_PROVISION_SECRET = origSecret;
+  }
 });
 
 describe('POST /api/v1/discovery/provision', () => {
-  it('creates a project with ledger_mode, service tier, efficiency baseline, epic, and 3 diagnostic tasks', async () => {
-    const res = await POST(makeReq({ submissionId: 'sub-123456', targetWorkspaceId: 'tenant-1' }));
+  it('creates a project with sparse efficiency inheritance, ledger_mode, service tier, epic, and 3 tasks', async () => {
+    const res = await POST(
+      makeReq({
+        submissionId: 'sub-123456',
+        targetWorkspaceId: 'tenant-1',
+        provisionToken: validToken(),
+      })
+    );
     expect(res.status).toBe(201);
     const json = await res.json();
 
@@ -191,15 +238,21 @@ describe('POST /api/v1/discovery/provision', () => {
     expect(settings.support_sla_hours).toBe(48);
     expect(settings.onboarding_status).toBe('blueprint_generated');
     expect(settings.discovery_submission_id).toBe('sub-123456');
+
+    // Sparse settings: future workspace rate/currency changes must propagate.
     expect(settings.efficiency_statement).toEqual({
       inherit_workspace_defaults: true,
-      baseline_hourly_rate: 150,
-      currency_symbol: '$',
     });
+    const effAfterUpdate = mergeEfficiencyConfigs(
+      { baseline_hourly_rate: 200, currency_symbol: '£' },
+      settings.efficiency_statement as Record<string, unknown>
+    );
+    expect(effAfterUpdate.baseline_hourly_rate).toBe(200);
+    expect(effAfterUpdate.currency_symbol).toBe('£');
 
-    expect(state.upsertedEpics).toHaveLength(1);
-    expect(state.upsertedEpics[0].external_ref_id).toBe('EPIC-DISCOVERY-ACME-LOGISTICS');
+    expect(state.insertedWorkItems[0].external_ref_id).toBe('EPIC-DISCOVERY-ACME-LOGISTICS');
     expect(json.tasks).toHaveLength(3);
+    expect(state.upsertedWorkItems).toHaveLength(0);
 
     expect(mockRevalidatePath).toHaveBeenCalledWith('/workspaces');
     expect(mockRevalidatePath).toHaveBeenCalledWith('/projects');
@@ -207,7 +260,46 @@ describe('POST /api/v1/discovery/provision', () => {
     expect(mockRevalidatePath).toHaveBeenCalledWith('/acme/acme-logistics');
   });
 
-  it('is idempotent when a project already exists for the submission', async () => {
+  it('requires a valid provisionToken and fails closed when secret is missing', async () => {
+    const missingToken = await POST(
+      makeReq({ submissionId: 'sub-123456', targetWorkspaceId: 'tenant-1' })
+    );
+    expect(missingToken.status).toBe(403);
+
+    const wrongToken = await POST(
+      makeReq({
+        submissionId: 'sub-123456',
+        targetWorkspaceId: 'tenant-1',
+        provisionToken: validToken('other-submission'),
+      })
+    );
+    expect(wrongToken.status).toBe(403);
+
+    delete process.env.DISCOVERY_PROVISION_SECRET;
+    const noSecret = await POST(
+      makeReq({
+        submissionId: 'sub-123456',
+        targetWorkspaceId: 'tenant-1',
+        provisionToken: validToken(),
+      })
+    );
+    expect(noSecret.status).toBe(403);
+  });
+
+  it('blocks claiming a submission already provisioned to another workspace', async () => {
+    state.claimedByOtherTenant = { id: 'proj-other', tenant_id: 'tenant-other' };
+    const res = await POST(
+      makeReq({
+        submissionId: 'sub-123456',
+        targetWorkspaceId: 'tenant-1',
+        provisionToken: validToken(),
+      })
+    );
+    expect(res.status).toBe(403);
+    expect(state.insertedProjects).toHaveLength(0);
+  });
+
+  it('preserves soft-deleted edited epic and tasks on replay without overwriting', async () => {
     state.projectsBySub = {
       id: 'proj-existing',
       tenant_id: 'tenant-1',
@@ -215,30 +307,91 @@ describe('POST /api/v1/discovery/provision', () => {
       name: 'Acme Logistics',
       settings: {
         schema_version: '1.0',
-        hierarchy: [],
-        statuses: [],
+        hierarchy: [
+          { type: 'epic', label: 'Epic', level: 1, allowed_parents: [] },
+          { type: 'task', label: 'Task', level: 3, allowed_parents: ['epic'] },
+        ],
+        statuses: [{ id: 'not_started', label: 'Not Started', color: '#94a3b8', order: 1 }],
         custom_fields: [],
         discovery_submission_id: 'sub-123456',
       },
       deleted_at: null,
     };
+
+    // Case 1: soft-deleted edited epic must not be overwritten or re-expanded
     state.existingEpic = {
-      id: 'epic-existing',
+      id: 'epic-deleted',
       external_ref_id: 'EPIC-DISCOVERY-ACME-LOGISTICS',
       item_type: 'epic',
-      title: 'Discovery Blueprint: Acme Logistics',
+      title: 'Custom Renamed Epic',
+      description: 'Saved interview notes',
+      deleted_at: '2026-12-30T12:00:00Z',
+    };
+    const resEpic = await POST(
+      makeReq({
+        submissionId: 'sub-123456',
+        targetWorkspaceId: 'tenant-1',
+        provisionToken: validToken(),
+      })
+    );
+    expect(resEpic.status).toBe(200);
+    const jsonEpic = await resEpic.json();
+    expect(jsonEpic.epic.title).toBe('Custom Renamed Epic');
+    expect(state.insertedWorkItems).toHaveLength(0);
+    expect(state.upsertedWorkItems).toHaveLength(0);
+
+    // Case 2: active epic with a soft-deleted edited task inserts only missing tasks
+    state.existingEpic = {
+      ...state.existingEpic,
       deleted_at: null,
     };
+    state.existingTasks = [
+      {
+        id: 'task-recon-archived',
+        external_ref_id: 'EPIC-DISCOVERY-ACME-LOGISTICS-RECON',
+        title: 'Company Recon',
+        description: 'Interview notes preserved',
+        deleted_at: '2026-12-30T12:00:00Z',
+      },
+    ];
+    const resTask = await POST(
+      makeReq({
+        submissionId: 'sub-123456',
+        targetWorkspaceId: 'tenant-1',
+        provisionToken: validToken(),
+      })
+    );
+    expect(resTask.status).toBe(200);
+    const jsonTask = await resTask.json();
+    expect(state.upsertedWorkItems).toHaveLength(0);
+    expect(state.insertedWorkItems.map((t) => t.external_ref_id)).toEqual([
+      'EPIC-DISCOVERY-ACME-LOGISTICS-TECH-DEBT-AUDIT',
+      'EPIC-DISCOVERY-ACME-LOGISTICS-ARCH-BRIEF',
+    ]);
+    const preserved = (jsonTask.tasks as Array<{ external_ref_id: string; description: string }>).find(
+      (t) => t.external_ref_id === 'EPIC-DISCOVERY-ACME-LOGISTICS-RECON'
+    );
+    expect(preserved?.description).toBe('Interview notes preserved');
+  });
 
-    const res = await POST(makeReq({ submissionId: 'sub-123456', targetWorkspaceId: 'tenant-1' }));
-    expect(res.status).toBe(200);
-    const json = await res.json();
-
-    expect(json.success).toBe(true);
-    expect(json.alreadyExisted).toBe(true);
-    expect(state.insertedProjects).toHaveLength(0);
-    expect(state.upsertedEpics).toHaveLength(0);
-    expect(mockExpandTemplate).toHaveBeenCalledTimes(1);
+  it('avoids reserved workspace route segments such as settings, statements, and bounties', async () => {
+    for (const name of ['Settings', 'Statements', 'Bounties']) {
+      state.insertedProjects = [];
+      state.submission = {
+        ...baseSubmission,
+        company_name: name,
+        payload: { ...baseSubmission.payload, companyName: name },
+      };
+      const res = await POST(
+        makeReq({
+          submissionId: 'sub-123456',
+          targetWorkspaceId: 'tenant-1',
+          provisionToken: validToken(),
+        })
+      );
+      expect(res.status).toBe(201);
+      expect(state.insertedProjects[0].slug).toBe(`${name.toLowerCase()}-discovery`);
+    }
   });
 
   it('suffixes slug when an unrelated project uses the same slug', async () => {
@@ -251,7 +404,13 @@ describe('POST /api/v1/discovery/provision', () => {
       deleted_at: null,
     };
 
-    const res = await POST(makeReq({ submissionId: 'sub-123456', targetWorkspaceId: 'tenant-1' }));
+    const res = await POST(
+      makeReq({
+        submissionId: 'sub-123456',
+        targetWorkspaceId: 'tenant-1',
+        provisionToken: validToken(),
+      })
+    );
     expect(res.status).toBe(201);
     expect(state.insertedProjects[0].slug).toBe('acme-logistics-sub123');
   });
@@ -267,7 +426,13 @@ describe('POST /api/v1/discovery/provision', () => {
       deleted_at: null,
     };
 
-    const okRes = await POST(makeReq({ submissionId: 'sub-123456', targetWorkspaceId: 'tenant-1' }));
+    const okRes = await POST(
+      makeReq({
+        submissionId: 'sub-123456',
+        targetWorkspaceId: 'tenant-1',
+        provisionToken: validToken(),
+      })
+    );
     expect(okRes.status).toBe(200);
     const okJson = await okRes.json();
     expect(okJson.alreadyExisted).toBe(true);
@@ -281,7 +446,9 @@ describe('POST /api/v1/discovery/provision', () => {
       settings: { discovery_submission_id: 'sub-different' },
       deleted_at: null,
     };
-    const conflictRes = await POST(makeReq({ submissionId: 'sub-123456' }));
+    const conflictRes = await POST(
+      makeReq({ submissionId: 'sub-123456', provisionToken: validToken() })
+    );
     expect(conflictRes.status).toBe(409);
   });
 
@@ -290,7 +457,9 @@ describe('POST /api/v1/discovery/provision', () => {
       context: null,
       errorResponse: NextResponse.json({ error: 'Unauthorized' }, { status: 401 }),
     });
-    const unauth = await POST(makeReq({ submissionId: 'sub-123456' }));
+    const unauth = await POST(
+      makeReq({ submissionId: 'sub-123456', provisionToken: validToken() })
+    );
     expect(unauth.status).toBe(401);
 
     mockAuthenticate.mockResolvedValueOnce({
@@ -301,11 +470,17 @@ describe('POST /api/v1/discovery/provision', () => {
       },
       errorResponse: null,
     });
-    const viewer = await POST(makeReq({ submissionId: 'sub-123456' }));
+    const viewer = await POST(
+      makeReq({ submissionId: 'sub-123456', provisionToken: validToken() })
+    );
     expect(viewer.status).toBe(403);
 
     const crossTenant = await POST(
-      makeReq({ submissionId: 'sub-123456', targetWorkspaceId: 'tenant-other' })
+      makeReq({
+        submissionId: 'sub-123456',
+        targetWorkspaceId: 'tenant-other',
+        provisionToken: validToken(),
+      })
     );
     expect(crossTenant.status).toBe(403);
   });
@@ -315,7 +490,9 @@ describe('POST /api/v1/discovery/provision', () => {
     expect(bad.status).toBe(400);
 
     state.submission = null;
-    const missing = await POST(makeReq({ submissionId: 'sub-missing' }));
+    const missing = await POST(
+      makeReq({ submissionId: 'sub-missing', provisionToken: validToken('sub-missing') })
+    );
     expect(missing.status).toBe(404);
   });
 });

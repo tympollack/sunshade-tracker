@@ -38,6 +38,7 @@ jobs:
 
       - name: Lint
         id: lint
+        if: success() || failure()
         shell: bash
         run: |
           set -o pipefail
@@ -55,18 +56,18 @@ jobs:
         if: failure()
         shell: bash
         run: |
-          touch ci-failure.log
-          if [ -f typecheck-output.log ] && [ -s typecheck-output.log ]; then
+          : > ci-failure.log
+          if [ "${{ steps.typecheck.outcome }}" = "failure" ] && [ -s typecheck-output.log ]; then
             echo "=== TypeScript Diagnostics ===" >> ci-failure.log
-            cat typecheck-output.log >> ci-failure.log
+            tail -n 60 typecheck-output.log >> ci-failure.log
           fi
-          if [ -f lint-output.log ] && [ -s lint-output.log ]; then
-            echo "=== ESLint Diagnostics ===" >> ci-failure.log
-            cat lint-output.log >> ci-failure.log
+          if [ "${{ steps.lint.outcome }}" = "failure" ] && [ -s lint-output.log ]; then
+            echo "=== Lint Diagnostics ===" >> ci-failure.log
+            tail -n 60 lint-output.log >> ci-failure.log
           fi
-          if [ -f test-output.log ] && [ -s test-output.log ]; then
+          if [ "${{ steps.test.outcome }}" = "failure" ] && [ -s test-output.log ]; then
             echo "=== Test Suite Output ===" >> ci-failure.log
-            cat test-output.log >> ci-failure.log
+            tail -n 60 test-output.log >> ci-failure.log
           fi
 
       - name: Report CI Failure to SunShade Tracker
@@ -78,5 +79,5 @@ jobs:
           project_slug: 'sunshade-tracker'
           commit_sha: ${{ github.sha }}
           job_name: 'Test & Typecheck'
-          error_message: 'Automated lint, test suite, or TypeScript compilation failed'
+          error_message: 'Automated CI check failed (typecheck, lint, or tests)'
           log_file: 'ci-failure.log'
