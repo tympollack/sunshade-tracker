@@ -40,7 +40,27 @@ describe('FirstRunBanner', () => {
       'href',
       '/acme/settings/efficiency'
     );
-    expect(screen.getByText('npx sunshade-cli init --project erp-bridge')).toBeInTheDocument();
+    expect(
+      screen.getByText('npm run cli -- task:next --tenant acme --project erp-bridge')
+    ).toBeInTheDocument();
+  });
+
+  it('omits the blueprint step on manual projects without a blueprint and tracks progress out of 3', () => {
+    render(
+      <FirstRunBanner
+        tenantSlug="acme"
+        projectSlug="manual-project"
+        workItemCount={0}
+        onboardingStatus="discovery_pending"
+      />
+    );
+
+    expect(screen.queryByTestId('onboarding-step-review_blueprint')).not.toBeInTheDocument();
+    expect(screen.getByTestId('onboarding-progress-label')).toHaveTextContent('0 of 3 completed');
+    expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuemax', '3');
+
+    fireEvent.click(screen.getByTestId('onboarding-toggle-configure_schema'));
+    expect(screen.getByTestId('onboarding-progress-label')).toHaveTextContent('1 of 3 completed');
   });
 
   it('stays hidden when workItemCount > 5 or onboardingStatus is completed', () => {
@@ -72,6 +92,7 @@ describe('FirstRunBanner', () => {
         projectSlug="erp-bridge"
         workItemCount={4}
         onboardingStatus="blueprint_generated"
+        discoveryEpicRef="EPIC-DISCOVERY-ACME"
       />
     );
 
@@ -87,6 +108,7 @@ describe('FirstRunBanner', () => {
         projectSlug="erp-bridge"
         workItemCount={4}
         onboardingStatus="blueprint_generated"
+        discoveryEpicRef="EPIC-DISCOVERY-ACME"
       />
     );
     expect(screen.getByTestId('onboarding-progress-label')).toHaveTextContent('1 of 4 completed');
@@ -100,6 +122,7 @@ describe('FirstRunBanner', () => {
         projectSlug="erp-bridge"
         workItemCount={4}
         onboardingStatus="blueprint_generated"
+        discoveryEpicRef="EPIC-DISCOVERY-ACME"
         onDismiss={onDismiss}
       />
     );
@@ -158,7 +181,9 @@ describe('FirstRunBanner', () => {
     );
 
     fireEvent.click(screen.getByTestId('onboarding-copy-cli-btn'));
-    expect(writeText).toHaveBeenCalledWith('npx sunshade-cli init --project erp-bridge');
+    expect(writeText).toHaveBeenCalledWith(
+      'npm run cli -- task:next --tenant acme --project erp-bridge'
+    );
     expect(await screen.findByText('Copied')).toBeInTheDocument();
   });
 });

@@ -39,7 +39,6 @@ interface PersistedChecklistState {
   completedSteps: StepId[];
 }
 
-const TOTAL_STEPS = 4;
 const VALID_STEP_IDS = new Set<StepId>([
   'review_blueprint',
   'configure_schema',
@@ -153,7 +152,7 @@ export function FirstRunBanner({
     onDismiss?.();
   }, [onDismiss, storageKey]);
 
-  const cliSnippet = `npx sunshade-cli init --project ${projectSlug}`;
+  const cliSnippet = `npm run cli -- task:next --tenant ${tenantSlug} --project ${projectSlug}`;
 
   const handleCopySnippet = useCallback(async () => {
     try {
@@ -177,53 +176,53 @@ export function FirstRunBanner({
     return null;
   }
 
-  const completedCount = completedSteps.length;
-  const progressPercent = Math.round((completedCount / TOTAL_STEPS) * 100);
+  const hasBlueprint = Boolean(onSelectEpic || discoveryEpicRef);
   const epicHref = discoveryEpicRef
     ? `/${tenantSlug}/${projectSlug}?item=${encodeURIComponent(discoveryEpicRef)}`
-    : `/${tenantSlug}/${projectSlug}?tab=tree`;
+    : null;
   const schemaHref = `/${tenantSlug}/${projectSlug}?tab=schema`;
   const efficiencyHref = `/${tenantSlug}/settings/efficiency`;
 
   const steps: Array<{
     id: StepId;
-    stepNumber: number;
     title: string;
     description: string;
     icon: React.ReactNode;
     action: React.ReactNode;
     extra?: React.ReactNode;
   }> = [
-    {
-      id: 'review_blueprint',
-      stepNumber: 1,
-      title: 'Review Discovery Blueprint',
-      description: 'Inspect the initial discovery epic and diagnostic tasks.',
-      icon: <ClipboardCheck className="w-4 h-4 text-amber-300 shrink-0" aria-hidden="true" />,
-      action: onSelectEpic ? (
-        <button
-          type="button"
-          onClick={onSelectEpic}
-          className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-300 hover:text-amber-200 transition-colors cursor-pointer"
-          data-testid="onboarding-step-blueprint-action"
-        >
-          <span>Open Blueprint</span>
-          <ExternalLink className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-        </button>
-      ) : (
-        <Link
-          href={epicHref}
-          className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-300 hover:text-amber-200 transition-colors"
-          data-testid="onboarding-step-blueprint-action"
-        >
-          <span>Open Blueprint</span>
-          <ExternalLink className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-        </Link>
-      ),
-    },
+    ...(hasBlueprint
+      ? [
+          {
+            id: 'review_blueprint' as const,
+            title: 'Review Discovery Blueprint',
+            description: 'Inspect the initial discovery epic and diagnostic tasks.',
+            icon: <ClipboardCheck className="w-4 h-4 text-amber-300 shrink-0" aria-hidden="true" />,
+            action: onSelectEpic ? (
+              <button
+                type="button"
+                onClick={onSelectEpic}
+                className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-300 hover:text-amber-200 transition-colors cursor-pointer"
+                data-testid="onboarding-step-blueprint-action"
+              >
+                <span>Open Blueprint</span>
+                <ExternalLink className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              </button>
+            ) : epicHref ? (
+              <Link
+                href={epicHref}
+                className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-300 hover:text-amber-200 transition-colors"
+                data-testid="onboarding-step-blueprint-action"
+              >
+                <span>Open Blueprint</span>
+                <ExternalLink className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              </Link>
+            ) : null,
+          },
+        ]
+      : []),
     {
       id: 'configure_schema',
-      stepNumber: 2,
       title: 'Configure Project Schema & GitHub Repo',
       description: 'Review workflow statuses, fields, and linked repository.',
       icon: <Settings className="w-4 h-4 text-sky-300 shrink-0" aria-hidden="true" />,
@@ -250,9 +249,8 @@ export function FirstRunBanner({
     },
     {
       id: 'connect_ingestion',
-      stepNumber: 3,
       title: 'Connect Automated Ingestion',
-      description: 'Link headless agents or CI pipelines via the CLI.',
+      description: 'Query or claim work items from agents and CI via the Tracker CLI.',
       icon: <Terminal className="w-4 h-4 text-emerald-300 shrink-0" aria-hidden="true" />,
       action: (
         <Link
@@ -293,7 +291,6 @@ export function FirstRunBanner({
     },
     {
       id: 'view_efficiency',
-      stepNumber: 4,
       title: 'View Reclaimed Hours Statement',
       description: 'Verify your efficiency baseline and hourly rate settings.',
       icon: <TrendingUp className="w-4 h-4 text-amber-300 shrink-0" aria-hidden="true" />,
@@ -309,6 +306,11 @@ export function FirstRunBanner({
       ),
     },
   ];
+
+  const totalSteps = steps.length;
+  const visibleStepIds = new Set(steps.map((s) => s.id));
+  const completedCount = completedSteps.filter((id) => visibleStepIds.has(id)).length;
+  const progressPercent = totalSteps > 0 ? Math.round((completedCount / totalSteps) * 100) : 0;
 
   return (
     <section
@@ -329,7 +331,7 @@ export function FirstRunBanner({
             data-testid="onboarding-progress-label"
             className="inline-flex items-center rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-200 shrink-0"
           >
-            {completedCount} of {TOTAL_STEPS} completed
+            {completedCount} of {totalSteps} completed
           </span>
         </div>
 
@@ -349,7 +351,7 @@ export function FirstRunBanner({
         role="progressbar"
         aria-valuenow={completedCount}
         aria-valuemin={0}
-        aria-valuemax={TOTAL_STEPS}
+        aria-valuemax={totalSteps}
         aria-label="Onboarding checklist progress"
         className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-slate-800"
       >
@@ -360,8 +362,12 @@ export function FirstRunBanner({
       </div>
 
       {/* Checklist grid */}
-      <ol className="mt-3 grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2.5">
-        {steps.map((step) => {
+      <ol
+        className={`mt-3 grid grid-cols-1 sm:grid-cols-2 ${
+          totalSteps === 4 ? 'xl:grid-cols-4' : 'xl:grid-cols-3'
+        } gap-2.5`}
+      >
+        {steps.map((step, index) => {
           const isDone = completedSteps.includes(step.id);
           return (
             <li
@@ -394,7 +400,7 @@ export function FirstRunBanner({
                     )}
                   </button>
                   <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-                    Step {step.stepNumber}
+                    Step {index + 1}
                   </span>
                 </div>
                 {step.icon}
