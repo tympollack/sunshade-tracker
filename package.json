@@ -7,7 +7,7 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint --max-warnings 4271",
+    "lint": "eslint . --max-warnings 4271",
     "typecheck": "tsc --noEmit",
     "lint:filesize": "node scripts/lint-filesize.mjs",
     "dod:ui": "node scripts/dod-ui-check.mjs",
@@ -41,7 +41,7 @@
     "commander": "^15.1.0",
     "json5": "^2.2.3",
     "lucide-react": "^0.577.0",
-    "next": "^15.5.31",
+    "next": "16.5.3",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "recharts": "^3.11.3",
@@ -68,7 +68,6 @@
     "vitest": "^5.1.2"
   },
   "overrides": {
-    "cross-spawn": "7.1.2",
-    "postcss": "^8.5.23"
+    "cross-spawn": "7.1.2"
   }
 }

@@ -135,7 +135,7 @@ describe('@digitalcanopy/supabase adapter adoption', () => {
     );
   });
 
-  it('uses applySetCookiesToHeaders in middleware so duplicate cookie-name deletions survive', async () => {
+  it('uses applySetCookiesToHeaders in proxy so duplicate cookie-name deletions survive', async () => {
     mockCreateServerClient.mockImplementation((_url: string, _key: string, opts: any) => {
       return {
         auth: {
@@ -150,11 +150,11 @@ describe('@digitalcanopy/supabase adapter adoption', () => {
       };
     });
 
-    const { middleware } = await import('@/middleware');
+    const { proxy } = await import('@/proxy');
     const req = new NextRequest('https://track-stag.sunshade.icu/login', {
       headers: { host: 'track-stag.sunshade.icu' },
     });
-    const res = await middleware(req);
+    const res = await proxy(req);
 
     const setCookies = res.headers.getSetCookie();
     expect(setCookies).toHaveLength(2);
