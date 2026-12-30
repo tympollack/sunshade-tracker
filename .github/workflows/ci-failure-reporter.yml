@@ -60,6 +60,10 @@ jobs:
             echo "=== TypeScript Diagnostics ===" >> ci-failure.log
             cat typecheck-output.log >> ci-failure.log
           fi
+          if [ -f lint-output.log ] && [ -s lint-output.log ]; then
+            echo "=== ESLint Diagnostics ===" >> ci-failure.log
+            cat lint-output.log >> ci-failure.log
+          fi
           if [ -f test-output.log ] && [ -s test-output.log ]; then
             echo "=== Test Suite Output ===" >> ci-failure.log
             cat test-output.log >> ci-failure.log
@@ -74,5 +78,5 @@ jobs:
           project_slug: 'sunshade-tracker'
           commit_sha: ${{ github.sha }}
           job_name: 'Test & Typecheck'
-          error_message: 'Automated test suite or TypeScript compilation failed'
+          error_message: 'Automated lint, test suite, or TypeScript compilation failed'
           log_file: 'ci-failure.log'

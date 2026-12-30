@@ -33,7 +33,7 @@ Tracker also integrates with selected `public` schema tables and RPC functions f
 | MCP server | `src/mcp` | Agent-facing tools and project resources. |
 | CLI | `bin/sunshade-cli.ts` | Runner workflows for claiming, completing, and logging work. |
 
-The application uses Next.js 15 and React 19.
+The application uses Next.js 16 and React 19.
 
 Vercel builds it with `npm run build` and applies permissive API CORS headers from `vercel.json`.
 
@@ -42,7 +42,7 @@ Vercel builds it with `npm run build` and applies permissive API CORS headers fr
 1. A user signs in through SunShade Hub.
 2. Hub returns the browser to `/auth/callback` with an auth code or token pair.
 3. Tracker stores the Supabase session in cookies.
-4. Middleware refreshes the session and protects workspace routes.
+4. Proxy refreshes the session and protects workspace routes.
 5. Browser pages call REST endpoints or server actions.
 6. REST endpoints resolve the tenant through the session or a workspace API key.
 7. Server code queries the `tracker` schema with the service client.
@@ -156,9 +156,9 @@ The cookie domain is `.sunshade.icu` only when the request host is `sunshade.icu
 
 Do not broaden that cookie domain logic.
 
-### Middleware access rules
+### Proxy access rules
 
-Middleware refreshes the Supabase session on each matched request.
+Proxy refreshes the Supabase session on each matched request.
 
 Public routes include the landing page, login, auth callbacks, API routes, public demo workspace reads, and public bounty boards.
 
