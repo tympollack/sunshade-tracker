@@ -622,22 +622,18 @@ export async function attestAndMintEfficiencyYield(
     };
   }
 
-  const hasExplicitGatewayConfig = Boolean(
-    params?.fetchFn ||
-      params?.bountyEngineUrl ||
-      params?.serviceToken ||
-      process.env.BOUNTY_ENGINE_URL ||
-      process.env.BOUNTY_ENGINE_SERVICE_TOKEN ||
-      process.env.BOUNTY_ENGINE_API_KEY ||
-      process.env.ENGINE_API_KEY ||
-      process.env.SUNSHADE_INTERNAL_SERVICE_TOKEN ||
-      process.env.INTERNAL_SERVICE_TOKEN
-  );
+  // Minting is opt-in per environment: BOUNTY_ENGINE_URL is the enablement flag.
+  // When it is absent the gateway is simply not enabled here, so the item is
+  // skipped (not failed) and no outbox row is created. A configured URL with a
+  // missing service token is still a loud failure, since that is a partial
+  // misconfiguration an operator must fix.
+  const configuredEngineUrl = (params?.bountyEngineUrl ?? process.env.BOUNTY_ENGINE_URL ?? '').trim();
 
-  if (process.env.NODE_ENV === 'test' && !hasExplicitGatewayConfig) {
+  if (!configuredEngineUrl) {
     return {
       status: 'skipped' as const,
-      reason: 'Bounty Engine attestation gateway not configured in test environment.',
+      reason:
+        'Bounty Engine attestation gateway not configured (set BOUNTY_ENGINE_URL to enable mint attestation).',
       yieldResult,
     };
   }
