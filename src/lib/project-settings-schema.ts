@@ -30,6 +30,27 @@ export const LifecycleStageEnum = z.enum([
   'terminal',
 ]);
 
+export const ServiceTierLevelSchema = z.enum([
+  'tier_1_sovereign',
+  'tier_2_catalyst',
+  'tier_3_fractional',
+]);
+
+export const OnboardingStatusSchema = z.enum([
+  'discovery_pending',
+  'blueprint_generated',
+  'active_execution',
+  'completed',
+]);
+
+export const DiagnosticMetadataSchema = z
+  .object({
+    baseline_employee_count: z.number().int().min(0).optional(),
+    tech_stack: z.array(z.string()).optional(),
+    primary_friction_domain: z.string().optional(),
+  })
+  .passthrough();
+
 export const StatusDefinitionSchema = z.object({
   id: z
     .string({ error: (issue) => (issue.input === undefined ? 'Status ID is required' : undefined) })
@@ -184,6 +205,15 @@ export const ProjectSettingsSchema = z
       .nullable()
       .optional(),
     efficiency_statement: EfficiencyStatementSchema.nullable().optional(),
+    service_tier: ServiceTierLevelSchema.nullable().optional(),
+    support_sla_hours: z
+      .number({ error: 'support_sla_hours must be a non-negative number' })
+      .finite('support_sla_hours must be a finite number')
+      .min(0, 'support_sla_hours must be >= 0')
+      .nullable()
+      .optional(),
+    onboarding_status: OnboardingStatusSchema.nullable().optional(),
+    diagnostic_metadata: DiagnosticMetadataSchema.nullable().optional(),
   })
   .passthrough();
 

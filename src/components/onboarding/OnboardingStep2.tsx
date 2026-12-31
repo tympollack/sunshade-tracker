@@ -3,6 +3,8 @@
 import React from 'react';
 import { Layers, Cpu, Paintbrush, BarChart3, ArrowLeft, ArrowRight, Zap } from 'lucide-react';
 import { SCHEMA_TEMPLATES, SchemaTemplate } from '@/lib/schema-templates';
+import { ServiceTierSelector } from '@/components/onboarding/ServiceTierSelector';
+import type { ServiceTierLevel } from '@/types/tracker';
 
 const TEMPLATE_ICONS: Record<string, React.ReactNode> = {
   software: <Cpu className="w-5 h-5" />,
@@ -16,9 +18,11 @@ interface OnboardingStep2Props {
   projectName: string;
   projectSlug: string;
   selectedTemplate: string;
+  serviceTier?: ServiceTierLevel;
   onProjectNameChange: (val: string) => void;
   onProjectSlugChange: (val: string) => void;
   onTemplateChange: (templateId: string) => void;
+  onServiceTierChange?: (tier: ServiceTierLevel) => void;
   onBack: () => void;
   onSubmit: () => void;
   loading: boolean;
@@ -30,9 +34,11 @@ export function OnboardingStep2({
   projectName,
   projectSlug,
   selectedTemplate,
+  serviceTier = 'tier_1_sovereign',
   onProjectNameChange,
   onProjectSlugChange,
   onTemplateChange,
+  onServiceTierChange,
   onBack,
   onSubmit,
   loading,
@@ -110,6 +116,17 @@ export function OnboardingStep2({
           </div>
           <p className="text-xs text-slate-500">Lowercase letters, numbers, and hyphens only</p>
         </div>
+
+        {/* Service & Support Tier selector */}
+        {onServiceTierChange && (
+          <ServiceTierSelector
+            value={serviceTier}
+            onChange={onServiceTierChange}
+            disabled={loading}
+            compact
+            idPrefix="onboarding-service-tier"
+          />
+        )}
       </div>
 
       {error && (

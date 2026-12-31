@@ -1,6 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/lib/db';
 import { authenticate } from '@/lib/auth-guard';
+import { applyServiceTierDefaults } from '@/lib/dynamic-schema';
+import {
+  ServiceTierLevelSchema,
+  OnboardingStatusSchema,
+  DiagnosticMetadataSchema,
+} from '@/lib/project-settings-schema';
 
 export async function GET(req: NextRequest) {
   const auth = await authenticate(req);
@@ -109,13 +115,74 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    let normalizedSettings: Record<string, any> | undefined;
+    if (settings !== undefined && settings !== null) {
+      if (typeof settings !== 'object' || Array.isArray(settings)) {
+        return NextResponse.json({ error: '"settings" must be a JSON object' }, { status: 400 });
+      }
+      if ('service_tier' in settings && settings.service_tier !== undefined && settings.service_tier !== null) {
+        if (!ServiceTierLevelSchema.safeParse(settings.service_tier).success) {
+          return NextResponse.json(
+            {
+              error:
+                'Invalid service_tier. Expected one of: tier_1_sovereign, tier_2_catalyst, tier_3_fractional',
+            },
+            { status: 422 }
+          );
+        }
+      }
+      if (
+        'support_sla_hours' in settings &&
+        settings.support_sla_hours !== undefined &&
+        settings.support_sla_hours !== null &&
+        (typeof settings.support_sla_hours !== 'number' ||
+          !Number.isFinite(settings.support_sla_hours) ||
+          settings.support_sla_hours < 0)
+      ) {
+        return NextResponse.json(
+          { error: 'support_sla_hours must be a finite non-negative number' },
+          { status: 422 }
+        );
+      }
+      if (
+        'onboarding_status' in settings &&
+        settings.onboarding_status !== undefined &&
+        settings.onboarding_status !== null &&
+        !OnboardingStatusSchema.safeParse(settings.onboarding_status).success
+      ) {
+        return NextResponse.json(
+          {
+            error:
+              'Invalid onboarding_status. Expected one of: discovery_pending, blueprint_generated, active_execution, completed',
+          },
+          { status: 422 }
+        );
+      }
+      if (
+        'diagnostic_metadata' in settings &&
+        settings.diagnostic_metadata !== undefined &&
+        settings.diagnostic_metadata !== null &&
+        !DiagnosticMetadataSchema.safeParse(settings.diagnostic_metadata).success
+      ) {
+        return NextResponse.json(
+          { error: 'Invalid diagnostic_metadata payload' },
+          { status: 422 }
+        );
+      }
+
+      normalizedSettings = {
+        ...settings,
+        ...applyServiceTierDefaults(settings),
+      };
+    }
+
     const newProject = {
       tenant_id: authCtx.tenant.id,
       name,
       slug: sanitizedSlug,
       description: description || null,
       app_id: app_id || 'core',
-      ...(settings ? { settings } : {}),
+      ...(normalizedSettings ? { settings: normalizedSettings } : {}),
     };
 
     const { data: created, error } = await supabaseAdmin

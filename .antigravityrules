@@ -1,6 +1,6 @@
 # SunShade Tracker Directives (.antigravityrules)
 
-## Architecture & Framework (Next.js 15 & React 19)
+## Architecture & Framework (Next.js 16 & React 19)
 - **App Router:** Route handlers in `src/app/api/`. UI components in `src/app/` & `src/components/` with `'use client'` for interactivity.
 - **Client/Server Boundary:** Never import server modules or service keys in client code; use API routes for privileged mutations.
 

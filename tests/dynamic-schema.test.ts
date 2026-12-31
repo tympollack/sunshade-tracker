@@ -2,7 +2,16 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { NextRequest } from 'next/server';
 import { GET as getSettingsHandler, PUT as putSettingsHandler } from '@/app/api/v1/projects/[projectId]/settings/route';
 import { supabaseAdmin } from '@/lib/db';
-import { validateProjectSettings } from '@/lib/dynamic-schema';
+import {
+  validateProjectSettings,
+  DEFAULT_SERVICE_TIER,
+  SERVICE_TIER_DEFAULT_SLA_HOURS,
+  isValidServiceTier,
+  parseServiceTier,
+  resolveServiceTier,
+  resolveSupportSlaHours,
+  applyServiceTierDefaults,
+} from '@/lib/dynamic-schema';
 import type { AutomationRule, ProjectSettings } from '@/types/tracker';
 
 vi.mock('@/lib/db', () => {
@@ -391,6 +400,152 @@ describe('Dynamic Schema Settings Endpoint (/api/v1/projects/[projectId]/setting
       expect(validateProjectSettings(undefined)).toBe(false);
       expect(validateProjectSettings('not-an-object')).toBe(false);
       expect(validateProjectSettings([1, 2, 3])).toBe(false);
+    });
+  });
+
+  describe('Service & Support Tier Metadata Validation', () => {
+    const baseValidSettings: ProjectSettings = {
+      schema_version: '1.0',
+      hierarchy: [
+        { type: 'story', label: 'Story', level: 1, allowed_parents: [] },
+        { type: 'task', label: 'Task', level: 2, allowed_parents: ['story'] },
+      ],
+      statuses: [
+        { id: 'not_started', label: 'Not Started', color: '#94a3b8', order: 1 },
+        { id: 'in_progress', label: 'In Progress', color: '#38bdf8', order: 2 },
+      ],
+      custom_fields: ['priority'],
+    };
+
+    it('accepts all valid service tier levels with SLA, onboarding status, and diagnostic metadata', () => {
+      const tier1: ProjectSettings = {
+        ...baseValidSettings,
+        service_tier: 'tier_1_sovereign',
+        support_sla_hours: 0,
+        onboarding_status: 'active_execution',
+      };
+      const tier2: ProjectSettings = {
+        ...baseValidSettings,
+        service_tier: 'tier_2_catalyst',
+        support_sla_hours: 48,
+        onboarding_status: 'discovery_pending',
+        diagnostic_metadata: {
+          baseline_employee_count: 25,
+          tech_stack: ['Next.js', 'Supabase'],
+          primary_friction_domain: 'Deployment velocity',
+        },
+      };
+      const tier3: ProjectSettings = {
+        ...baseValidSettings,
+        service_tier: 'tier_3_fractional',
+        support_sla_hours: 12,
+        onboarding_status: 'blueprint_generated',
+      };
+
+      expect(validateProjectSettings(tier1)).toBe(true);
+      expect(validateProjectSettings(tier2)).toBe(true);
+      expect(validateProjectSettings(tier3)).toBe(true);
+    });
+
+    it('accepts settings that omit service tier configuration and defaults to tier_1_sovereign', () => {
+      expect(validateProjectSettings(baseValidSettings)).toBe(true);
+      expect(resolveServiceTier(baseValidSettings)).toBe(DEFAULT_SERVICE_TIER);
+      expect(resolveServiceTier(null)).toBe('tier_1_sovereign');
+      expect(resolveServiceTier(undefined)).toBe('tier_1_sovereign');
+      expect(resolveSupportSlaHours(baseValidSettings)).toBe(0);
+      expect(applyServiceTierDefaults(baseValidSettings)).toEqual({
+        service_tier: 'tier_1_sovereign',
+        support_sla_hours: 0,
+        onboarding_status: 'discovery_pending',
+      });
+    });
+
+    it('resolves default SLA hours for each valid tier when support_sla_hours is omitted', () => {
+      expect(resolveSupportSlaHours({ service_tier: 'tier_1_sovereign' })).toBe(
+        SERVICE_TIER_DEFAULT_SLA_HOURS.tier_1_sovereign
+      );
+      expect(resolveSupportSlaHours({ service_tier: 'tier_2_catalyst' })).toBe(48);
+      expect(resolveSupportSlaHours({ service_tier: 'tier_3_fractional' })).toBe(12);
+      expect(
+        resolveSupportSlaHours({ service_tier: 'tier_2_catalyst', support_sla_hours: 24 })
+      ).toBe(24);
+    });
+
+    it('rejects unknown service tier identifiers in validateProjectSettings and parseServiceTier', () => {
+      const invalidSettings = {
+        ...baseValidSettings,
+        service_tier: 'tier_99_enterprise_gold',
+      };
+
+      expect(validateProjectSettings(invalidSettings)).toBe(false);
+      expect(isValidServiceTier('tier_99_enterprise_gold')).toBe(false);
+      expect(isValidServiceTier('tier_1_sovereign')).toBe(true);
+      expect(isValidServiceTier('tier_2_catalyst')).toBe(true);
+      expect(isValidServiceTier('tier_3_fractional')).toBe(true);
+      expect(parseServiceTier(undefined)).toBe('tier_1_sovereign');
+      expect(parseServiceTier(null)).toBe('tier_1_sovereign');
+      expect(parseServiceTier('tier_2_catalyst')).toBe('tier_2_catalyst');
+      expect(() => parseServiceTier('tier_invalid')).toThrow(/Invalid service_tier/);
+      expect(resolveServiceTier({ service_tier: 'tier_invalid' })).toBe('tier_1_sovereign');
+    });
+
+    it('rejects negative support_sla_hours and invalid onboarding_status', () => {
+      expect(
+        validateProjectSettings({
+          ...baseValidSettings,
+          support_sla_hours: -5,
+        })
+      ).toBe(false);
+      expect(
+        validateProjectSettings({
+          ...baseValidSettings,
+          onboarding_status: 'unknown_phase',
+        })
+      ).toBe(false);
+      expect(
+        validateProjectSettings({
+          ...baseValidSettings,
+          diagnostic_metadata: { baseline_employee_count: -1 },
+        })
+      ).toBe(false);
+    });
+
+    it('rejects PUT /api/v1/projects/[projectId]/settings with 422 for unknown service_tier', async () => {
+      const fromMock = vi.mocked(supabaseAdmin.from);
+      fromMock.mockImplementation((table: string) => {
+        if (table === 'tenants') {
+          return {
+            select: vi.fn(() => ({
+              eq: vi.fn(() => ({
+                single: vi.fn().mockResolvedValue({ data: mockTenant, error: null }),
+              })),
+            })),
+          } as any;
+        }
+        return {} as any;
+      });
+
+      const req = new NextRequest('http://localhost:3000/api/v1/projects/portfolio/settings', {
+        method: 'PUT',
+        headers: {
+          Authorization: 'Bearer tk_live_sunshade_master_key',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          settings: {
+            ...mockProject.settings,
+            service_tier: 'tier_unknown',
+          },
+        }),
+      });
+
+      const res = await putSettingsHandler(req, {
+        params: Promise.resolve({ projectId: 'portfolio' }),
+      });
+
+      expect(res.status).toBe(422);
+      const json = await res.json();
+      expect(json.errors.some((e: any) => e.path === 'service_tier')).toBe(true);
     });
   });
 });

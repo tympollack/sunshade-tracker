@@ -12,15 +12,12 @@ const nextConfig = {
   outputFileTracingIncludes: {
     '/api/health': ['./package.json', './package-lock.json'],
   },
-  eslint: {
-    ignoreDuringBuilds: true,
-  },
   transpilePackages: ['@digitalcanopy/ui', '@digitalcanopy/supabase'],
   async headers() {
     return createNextSecurityHeaders({
       environment: 'production',
       csp: cspDirectives,
-      // Keep Report-Only until per-request nonce middleware authorizes Next.js inline bootstrap scripts (TASK-SEC-CSP-ROLLOUT).
+      // Keep Report-Only until per-request nonce proxy authorizes Next.js inline bootstrap scripts (TASK-SEC-CSP-ROLLOUT).
       cspReportOnly: true,
       hsts: true,
     });

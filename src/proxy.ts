@@ -7,14 +7,14 @@ import {
 import { isLocalDevelopment } from '@/lib/env';
 
 /**
- * Next.js Edge Middleware — runs on every request before rendering.
+ * Next.js Proxy — runs on every request before rendering.
  *
  * Responsibilities:
  * 1. Refresh the Supabase session (keeps cookies alive on each request).
  * 2. Redirect unauthenticated users away from dashboard routes to /login.
  * 3. Redirect authenticated users away from /login and /onboarding (if already done).
  */
-export async function middleware(request: NextRequest) {
+export async function proxy(request: NextRequest) {
   const { pathname } = request.nextUrl;
 
   // Build response we'll potentially mutate with refreshed cookies
@@ -95,6 +95,7 @@ export async function middleware(request: NextRequest) {
     !isDemoGuestRoute &&
     potentialSlug &&
     !['login', 'auth', 'api', '_next', 'favicon', 'onboarding', 'docs'].includes(potentialSlug) &&
+    pathname !== '/discovery' &&
     !pathname.includes('/settings') &&
     process.env.SUPABASE_SERVICE_ROLE_KEY &&
     process.env.NEXT_PUBLIC_SUPABASE_URL
@@ -131,6 +132,7 @@ export async function middleware(request: NextRequest) {
   const isPublicRoute =
     pathname === '/' ||
     pathname === '/docs' ||
+    pathname === '/discovery' ||
     pathname.startsWith('/docs/') ||
     isDemoGuestRoute ||
     isBountiesRoute ||

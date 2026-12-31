@@ -11,6 +11,7 @@ import { buildTree, isDescendantOf, getDescendantIds, isEffectivelyUnparented } 
 import { calculateOrderIndex, validateHierarchyNesting, DEFAULT_ORDER_STEP } from '@/lib/fractional-index';
 import { getHierarchyLevelColor, getDefaultLevelHex } from '@/lib/hierarchy-colors';
 import { ProjectHeader } from '@/components/board/ProjectHeader';
+import { FirstRunBanner } from '@/components/onboarding/FirstRunBanner';
 import { BoardViewContainer } from '@/components/views/BoardViewContainer';
 import { TreeViewContainer } from '@/components/views/TreeViewContainer';
 import { SprintViewContainer } from '@/components/views/SprintViewContainer';
@@ -4768,6 +4769,38 @@ export function ProjectWorkspaceView(props: ProjectWorkspaceViewProps) {
               }
             >
               <ProjectViewErrorBoundary onResetToDefault={handleResetSchemaToDefault}>
+                {!isAllProjects &&
+                  !isKioskMode &&
+                  !loading &&
+                  !isLoadingItems &&
+                  !isLoadingSchema &&
+                  !isReadOnly &&
+                  activeTab !== 'live' && (
+                    <FirstRunBanner
+                      tenantSlug={tenantSlug}
+                      projectSlug={projectSlug}
+                      workItemCount={items.length}
+                      onboardingStatus={projectSettings?.onboarding_status}
+                      discoveryEpicRef={
+                        typeof projectSettings?.discovery_epic_ref === 'string'
+                          ? projectSettings.discovery_epic_ref
+                          : null
+                      }
+                      onOpenSchema={() => handleTabChange('schema')}
+                      onSelectEpic={
+                        (() => {
+                          const epicRef =
+                            typeof projectSettings?.discovery_epic_ref === 'string'
+                              ? projectSettings.discovery_epic_ref
+                              : null;
+                          const matchedEpic = epicRef
+                            ? items.find((it) => it.external_ref_id === epicRef)
+                            : undefined;
+                          return matchedEpic ? () => selectDrawerItem(matchedEpic) : undefined;
+                        })()
+                      }
+                    />
+                  )}
                 {activeTab === 'live' && (
                   <LiveFlightDeckView
                     tenantSlug={tenantSlug}

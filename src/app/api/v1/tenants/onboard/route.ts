@@ -1,13 +1,21 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createServerClient, createServiceClient } from '@/lib/supabase-server';
 import { getTemplateById, SCHEMA_TEMPLATES } from '@/lib/schema-templates';
+import { ServiceTierLevelSchema } from '@/lib/project-settings-schema';
+import { SERVICE_TIER_DEFAULT_SLA_HOURS } from '@/lib/dynamic-schema';
 import { z } from 'zod';
 
 const OnboardSchema = z.object({
   /** Human-readable organization / company name */
   org_name: z.string().min(2).max(80),
   /** URL-safe workspace slug (auto-derived from org_name if not provided) */
-  slug: z.string().min(2).max(40).regex(/^[a-z0-9-]+$/, 'Slug must be lowercase alphanumeric with hyphens'),
+  slug: z
+    .string()
+    .min(2)
+    .max(40)
+    .regex(/^[a-z0-9-]+$/, 'Slug must be lowercase alphanumeric with hyphens')
+    // Top-level app routes that a workspace slug must never shadow.
+    .refine((s) => s !== 'discovery', { message: 'The slug "discovery" is reserved.' }),
   /** First project name */
   project_name: z.string().min(2).max(80),
   /** First project slug */
@@ -23,6 +31,8 @@ const OnboardSchema = z.object({
   template_id: z.enum(['software', 'marketing', 'operations', 'custom']).default('software'),
   /** Billing tier — defaults to 'free' */
   tier: z.enum(['free', 'pro', 'enterprise']).default('free'),
+  /** Non-paywalled operational partnership / support tier */
+  service_tier: ServiceTierLevelSchema.default('tier_1_sovereign'),
 });
 
 /**
@@ -56,7 +66,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const { org_name, slug, project_name, project_slug, template_id, tier } = parsed.data;
+    const { org_name, slug, project_name, project_slug, template_id, tier, service_tier } = parsed.data;
     const service = createServiceClient();
 
     // Check slug uniqueness (global — slugs must be unique across all tenants)
@@ -86,6 +96,9 @@ export async function POST(req: NextRequest) {
         api_key: apiKey,
         owner_id: user.id,
         tier,
+        settings: {
+          service_tier,
+        },
         metadata: {
           onboarded_at: new Date().toISOString(),
           onboarding_template: template_id,
@@ -118,7 +131,13 @@ export async function POST(req: NextRequest) {
 
     // Get the selected schema template
     const template = getTemplateById(template_id);
-    const settings = template?.settings || SCHEMA_TEMPLATES[0].settings;
+    const baseSettings = template?.settings || SCHEMA_TEMPLATES[0].settings;
+    const settings = {
+      ...baseSettings,
+      service_tier,
+      support_sla_hours: SERVICE_TIER_DEFAULT_SLA_HOURS[service_tier],
+      onboarding_status: 'discovery_pending' as const,
+    };
 
     // Create the first project
     const { data: project, error: projectErr } = await service
