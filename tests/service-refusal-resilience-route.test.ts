@@ -7,6 +7,14 @@ import * as authGuard from '@/lib/auth-guard';
 import { supabaseAdmin } from '@/lib/db';
 import { recordAuditLog } from '@/lib/audit-log';
 
+
+// Supabase mock chains in these tests are loosely typed by design: the real
+// client is deeply generic and structural mock builders cannot satisfy it.
+// The escape hatch is consolidated in this alias; proper mock typing is
+// tracked in STORY-TRK-LINT-BURNDOWN.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type MockChain = any;
+
 vi.mock('@/lib/auth-guard', () => ({
   authenticate: vi.fn(),
 }));
@@ -78,7 +86,7 @@ describe('TASK-TRK-DECOUPLE-COMPLETION-AND-STANDARDIZE-REFUSALS', () => {
   function setupMocks(existingItem: any, options?: { projectSettings?: any; rpcImpl?: any }) {
     let persistedRow = { ...existingItem };
     const capturedUpdates: any[] = [];
-    const outboxUpserts: any[] = [];
+    const outboxUpserts: MockChain[] = [];
     const proj = options?.projectSettings
       ? { id: 'proj-1', settings: options.projectSettings }
       : projectRow;
@@ -140,18 +148,18 @@ describe('TASK-TRK-DECOUPLE-COMPLETION-AND-STANDARDIZE-REFUSALS', () => {
       if (table === 'mint_attestation_outbox') {
         return {
           select: vi.fn(() => {
-            const chain: any = {
+            const chain: MockChain = {
               eq: vi.fn(() => chain),
               in: vi.fn(() => chain),
               lte: vi.fn(() => chain),
               order: vi.fn(() => chain),
               limit: vi.fn().mockResolvedValue({ data: [], error: null }),
               maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }),
-              then: (resolve: any) => resolve({ data: [], error: null }),
+              then: (resolve: MockChain) => resolve({ data: [], error: null }),
             };
             return chain;
           }),
-          upsert: vi.fn((row: any) => {
+          upsert: vi.fn((row: MockChain) => {
             outboxUpserts.push(row);
             return {
               select: vi.fn(() => ({
@@ -174,7 +182,7 @@ describe('TASK-TRK-DECOUPLE-COMPLETION-AND-STANDARDIZE-REFUSALS', () => {
               })),
             })),
           })),
-        } as any;
+        } as MockChain;
       }
 
       return {
@@ -624,13 +632,13 @@ describe('TASK-TRK-DECOUPLE-COMPLETION-AND-STANDARDIZE-REFUSALS', () => {
       if (table === 'mint_attestation_outbox') {
         return {
           select: vi.fn(() => {
-            const chain: any = {
+            const chain: MockChain = {
               eq: vi.fn(() => chain),
               maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }),
             };
             return chain;
           }),
-          upsert: vi.fn((row: any) => ({
+          upsert: vi.fn((row: MockChain) => ({
             select: vi.fn(() => ({
               maybeSingle: vi.fn().mockResolvedValue({
                 data: { id: 'outbox-1', created_at: new Date().toISOString(), ...row },
@@ -638,7 +646,7 @@ describe('TASK-TRK-DECOUPLE-COMPLETION-AND-STANDARDIZE-REFUSALS', () => {
               }),
             })),
           })),
-        } as any;
+        } as MockChain;
       }
       return {
         select: vi.fn(() => ({

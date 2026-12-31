@@ -47,7 +47,7 @@ export async function executeNonBlockingCompletionSideEffects(params: {
     // Asynchronous pipeline: completion enqueues into tracker.mint_attestation_outbox
     // and returns immediately. The scheduled drain (cron replay) contacts the engine;
     // execution-time re-validation there and in the engine RPC stays authoritative.
-    const mintResult: any = await enqueueMintAttestation(
+    const mintResult = await enqueueMintAttestation(
       supabaseClient,
       {
         ...updatedItem,

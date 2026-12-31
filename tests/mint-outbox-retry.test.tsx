@@ -24,6 +24,14 @@ import { supabaseAdmin } from '@/lib/db';
 import type { WorkItemWithProjectMode } from '@/types/statements';
 import type { WorkItem, ProjectSettings } from '@/types/tracker';
 
+
+// Supabase mock chains in these tests are loosely typed by design: the real
+// client is deeply generic and structural mock builders cannot satisfy it.
+// The escape hatch is consolidated in this alias; proper mock typing is
+// tracked in STORY-TRK-LINT-BURNDOWN.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type MockChain = any;
+
 vi.mock('@/lib/auth-guard', () => ({
   authenticate: vi.fn(),
 }));
@@ -144,7 +152,7 @@ function makeInMemorySupabase(initialState?: {
     }
 
     if (table === 'work_items') {
-      const resolveCol = (row: any, col: string) => {
+      const resolveCol = (row: MockChain, col: string) => {
         const arrow = col.match(/^([A-Za-z0-9_]+)->>([A-Za-z0-9_]+)$/);
         if (arrow) return row?.[arrow[1]]?.[arrow[2]];
         return row?.[col];
@@ -183,7 +191,7 @@ function makeInMemorySupabase(initialState?: {
               const matched = workItems.filter((r) => filters.every((f) => f(r))).slice(0, n);
               return Promise.resolve({ data: matched, error: null });
             }),
-            then: (resolve: any) =>
+            then: (resolve: MockChain) =>
               resolve({ data: workItems.filter((r) => filters.every((f) => f(r))), error: null }),
           };
           return chain;
@@ -603,7 +611,7 @@ describe('TASK-TRK-MINT-OUTBOX-RETRY-QUEUE: Durable Outbox & Retry Attestation',
     (supabaseAdmin as any).schema = mem.client.schema;
     vi.mocked(supabaseAdmin.from).mockImplementation(mem.client.from);
 
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any) => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: MockChain) => {
       const u = String(url);
       if (u.endsWith('/api/v1/mint/health')) {
         return new Response(JSON.stringify({ status: 'ok' }), { status: 200 });

@@ -70,11 +70,11 @@ export async function POST(req: NextRequest) {
 
     // Reconciliation sweep first: re-enqueue orphaned pending items so they are
     // due for the batch below. Then pay the engine cold-start cost once, up front.
-    const sweep = await sweepOrphanedPendingMints(supabaseAdmin).catch((err: any) => ({
+    const sweep = await sweepOrphanedPendingMints(supabaseAdmin).catch((err: unknown) => ({
       scanned: 0,
       reenqueued: 0,
       results: [],
-      error: err?.message || 'Sweep failed',
+      error: err instanceof Error ? err.message : 'Sweep failed',
     }));
 
     const warmup = await warmUpEngine();

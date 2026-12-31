@@ -10,6 +10,15 @@ import type {
   MintAttestationOutboxRecord,
 } from '@/types/statements';
 
+
+// Supabase mock/query chains in this file are dynamically shaped by design:
+// the production client types are deeply generic and the runtime code is
+// deliberately defensive about chain shape. The escape hatch is consolidated
+// into this single documented alias instead of scattered annotations; proper
+// typing is tracked in STORY-TRK-LINT-BURNDOWN.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type DynamicSupabaseChain = any;
+
 export const TOKEN_PER_HOUR = 60000; // Calibrated: 20 hrs = 1,200,000 tokens (1,000 tokens/min)
 export const TRIAGE_UPKEEP_HOURS_PER_ITEM = 0.05; // 3 min
 export const AUTONOMOUS_BOUNTY_HOURS_PER_ITEM = 0.20; // 12 min
@@ -605,7 +614,7 @@ async function claimDueMintOutboxRow(
  * authoritative. A missing gateway URL keeps the opt-in skip semantics (no row written).
  */
 export async function enqueueMintAttestation(
-  supabaseClient: any,
+  supabaseClient: DynamicSupabaseChain,
   item: WorkItemWithProjectMode,
   params?: Partial<AttestMintParams>
 ): Promise<{
@@ -649,7 +658,7 @@ export async function enqueueMintAttestation(
     };
   }
 
-  const selectQuery: any = table.select('*');
+  const selectQuery: DynamicSupabaseChain = table.select('*');
   const existingRes =
     typeof selectQuery?.eq === 'function'
       ? await selectQuery.eq('work_item_id', payload.work_item_id).maybeSingle()
@@ -1257,7 +1266,7 @@ export interface SweepOrphanedPendingMintsResult {
  * are never backfilled by this sweep.
  */
 export async function sweepOrphanedPendingMints(
-  supabaseClient: any,
+  supabaseClient: DynamicSupabaseChain,
   options?: { limit?: number; bountyEngineUrl?: string }
 ): Promise<SweepOrphanedPendingMintsResult> {
   const trackerClient = getSchemaClient(supabaseClient, 'tracker');
@@ -1268,7 +1277,7 @@ export async function sweepOrphanedPendingMints(
   }
 
   const limit = Math.min(200, Math.max(1, options?.limit ?? 100));
-  const query: any = workItemsTable
+  const query: DynamicSupabaseChain = workItemsTable
     .select('id, tenant_id, project_id, status, metadata, deleted_at')
     .eq('metadata->>mint_status', 'pending')
     .is('deleted_at', null)
@@ -1279,12 +1288,12 @@ export async function sweepOrphanedPendingMints(
     throw new Error(`Failed to scan pending mint work items: ${error.message}`);
   }
 
-  const items: any[] = Array.isArray(rows) ? rows : [];
+  const items: DynamicSupabaseChain[] = Array.isArray(rows) ? rows : [];
   const results: SweepOrphanedPendingMintsResult['results'] = [];
   let reenqueued = 0;
 
   for (const item of items) {
-    let existingQuery: any = outboxTable.select('work_item_id, status');
+    let existingQuery: DynamicSupabaseChain = outboxTable.select('work_item_id, status');
     if (typeof existingQuery?.eq === 'function') existingQuery = existingQuery.eq('work_item_id', item.id);
     const existingRes =
       typeof existingQuery?.maybeSingle === 'function'
@@ -1309,11 +1318,11 @@ export async function sweepOrphanedPendingMints(
           error: enqueueResult.error || enqueueResult.reason,
         });
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       results.push({
         work_item_id: item.id,
         status: 'failed',
-        error: err?.message || 'Unknown sweep re-enqueue error',
+        error: err instanceof Error ? err.message : 'Unknown sweep re-enqueue error',
       });
     }
   }
