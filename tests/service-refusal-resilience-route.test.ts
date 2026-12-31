@@ -434,7 +434,7 @@ describe('TASK-TRK-DECOUPLE-COMPLETION-AND-STANDARDIZE-REFUSALS', () => {
         }),
       ]);
       expect(fetchSpy).toHaveBeenCalledWith(
-        'https://bounty.sunshade.icu/api/v1/bounties/attest',
+        'https://bounty.sunshade.icu/api/v1/mint/attest',
         expect.objectContaining({
           method: 'POST',
           headers: expect.objectContaining({
@@ -634,7 +634,7 @@ describe('TASK-TRK-DECOUPLE-COMPLETION-AND-STANDARDIZE-REFUSALS', () => {
       );
       expect(nonCacheRpcCalls).toEqual([]);
       expect(fetchSpy).toHaveBeenCalledWith(
-        'https://bounty.sunshade.icu/api/v1/bounties/attest',
+        'https://bounty.sunshade.icu/api/v1/mint/attest',
         expect.objectContaining({
           method: 'POST',
           headers: expect.objectContaining({

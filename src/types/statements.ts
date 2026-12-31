@@ -86,6 +86,9 @@ export interface BountyAttestationPayload {
   artifact_type: string | null;
   external_ref_id?: string | null;
   project_ledger_mode?: LedgerMode;
+  created_at?: string | null;
+  updated_at?: string | null;
+  completed_at?: string | null;
   metadata?: Record<string, any>;
 }
 
