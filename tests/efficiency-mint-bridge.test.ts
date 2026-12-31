@@ -209,7 +209,7 @@ describe('Dual-Recipient Efficiency Mint Bridge Service', () => {
       expect(mockFetch).not.toHaveBeenCalled();
     });
 
-    it('posts raw domain facts to Bounty Engine POST /api/v1/bounties/attest with Idempotency-Key and never invokes direct RPC', async () => {
+    it('posts work-item mint facts to Bounty Engine POST /api/v1/mint/attest with Idempotency-Key and never invokes direct RPC', async () => {
       const mockRpc = vi.fn();
       const mockClient = { rpc: mockRpc, schema: vi.fn(() => ({ rpc: mockRpc })) };
 
@@ -256,7 +256,7 @@ describe('Dual-Recipient Efficiency Mint Bridge Service', () => {
       expect(mockFetch).toHaveBeenCalledTimes(1);
 
       const [calledUrl, calledInit] = mockFetch.mock.calls[0];
-      expect(calledUrl).toBe('https://bounty.sunshade.icu/api/v1/bounties/attest');
+      expect(calledUrl).toBe('https://bounty.sunshade.icu/api/v1/mint/attest');
       expect(calledInit.method).toBe('POST');
       expect(calledInit.redirect).toBe('manual');
       expect(calledInit.headers).toMatchObject({
@@ -270,15 +270,20 @@ describe('Dual-Recipient Efficiency Mint Bridge Service', () => {
         work_item_id: 'item-uuid-1',
         tenant_id: 'tenant-uuid-1',
         project_id: 'project-uuid-1',
+        ledger_mode: 'audited_production',
         assignee: 'tympollack',
         recipient_user_id: 'user-uuid-99',
         story_points: 5,
         complexity: 3,
         item_type: 'task',
-        artifact_type: 'commit_sha',
-        artifact_ref: 'commit-abcdef123456',
-        external_ref_id: 'TASK-TRK-1',
+        ai_cost_usd: 0,
+        proof_ref: {
+          commit_sha: 'commit-abcdef123456',
+        },
       });
+      expect(sentBody.artifact_type).toBeUndefined();
+      expect(sentBody.artifact_ref).toBeUndefined();
+      expect(sentBody.external_ref_id).toBeUndefined();
       // Tracker must send raw domain facts and leave token/multiplier calculation to Bounty Engine
       expect(sentBody.p_upkeep_hours).toBeUndefined();
       expect(sentBody.p_bounty_hours).toBeUndefined();
@@ -290,7 +295,7 @@ describe('Dual-Recipient Efficiency Mint Bridge Service', () => {
       expect(res.attestation?.id).toBe('attestation-uuid-1');
     });
 
-    it('falls back to HUB_API_URL when BOUNTY_ENGINE_URL is unset', async () => {
+    it('does not fall back to Hub URLs when BOUNTY_ENGINE_URL is unset', async () => {
       const prevBountyUrl = process.env.BOUNTY_ENGINE_URL;
       const prevHubApiUrl = process.env.HUB_API_URL;
       const prevToken = process.env.BOUNTY_ENGINE_API_KEY;
@@ -299,11 +304,7 @@ describe('Dual-Recipient Efficiency Mint Bridge Service', () => {
       process.env.BOUNTY_ENGINE_API_KEY = 'hub-bootstrap-token';
 
       try {
-        const mockFetch = vi.fn().mockResolvedValue(
-          new Response(JSON.stringify({ status: 'attested', attestation: { id: 'att-hub' } }), {
-            status: 200,
-          })
-        );
+        const mockFetch = vi.fn();
         const item: WorkItemWithProjectMode = {
           id: 'item-hub-fallback',
           tenant_id: 't-1',
@@ -312,10 +313,10 @@ describe('Dual-Recipient Efficiency Mint Bridge Service', () => {
           metadata: { commit_sha: 'commit-abcdef123456' },
         };
 
-        const res = await attestAndMintEfficiencyYield({}, item, { fetchFn: mockFetch as any });
-        expect(res.status).toBe('attested');
-        expect(mockFetch.mock.calls[0][0]).toBe('https://hub-stag.sunshade.icu/api/v1/bounties/attest');
-        expect(mockFetch.mock.calls[0][1].headers.Authorization).toBe('Bearer hub-bootstrap-token');
+        await expect(
+          attestAndMintEfficiencyYield({}, item, { fetchFn: mockFetch as any })
+        ).rejects.toThrow('Bounty Engine URL is not configured');
+        expect(mockFetch).not.toHaveBeenCalled();
       } finally {
         if (prevBountyUrl === undefined) delete process.env.BOUNTY_ENGINE_URL;
         else process.env.BOUNTY_ENGINE_URL = prevBountyUrl;

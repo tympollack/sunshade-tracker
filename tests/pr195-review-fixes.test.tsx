@@ -369,7 +369,7 @@ describe('PR #195 review fixes: atomic moves, cascade override continuation, min
       expect(nonCacheRpcCalls).toEqual([]);
       expect(fetchSpy).toHaveBeenCalledTimes(1);
       expect(fetchSpy).toHaveBeenCalledWith(
-        'https://bounty.sunshade.icu/api/v1/bounties/attest',
+        'https://bounty.sunshade.icu/api/v1/mint/attest',
         expect.objectContaining({
           method: 'POST',
           headers: expect.objectContaining({

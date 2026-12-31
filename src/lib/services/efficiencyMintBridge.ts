@@ -1,6 +1,5 @@
 import { hasVerifiableArtifactProof } from '@/lib/services/valueLedgerService';
 import { isItemCompletedInSettings } from '@/lib/sprint-utils';
-import { getHubBaseUrl } from '@/lib/env';
 import type { ProjectSettings } from '@/types/tracker';
 import type {
   WorkItemWithProjectMode,
@@ -185,15 +184,16 @@ function isLoopbackHost(hostname: string): boolean {
 }
 
 export function resolveBountyEngineBaseUrl(overrideUrl?: string): string {
-  const raw = (
-    overrideUrl ||
-    process.env.BOUNTY_ENGINE_URL ||
-    process.env.HUB_API_URL ||
-    process.env.NEXT_PUBLIC_HUB_API_URL ||
-    getHubBaseUrl()
-  )
+  const raw = (overrideUrl || process.env.BOUNTY_ENGINE_URL || '')
     .trim()
     .replace(/\/+$/, '');
+
+  if (!raw) {
+    throw new BountyAttestationError(
+      'Bounty Engine URL is not configured (set BOUNTY_ENGINE_URL).',
+      { status: 'failed' }
+    );
+  }
 
   let parsed: URL;
   try {
@@ -270,11 +270,65 @@ export function buildBountyAttestationPayload(
     artifact_type: proof.proofType ?? null,
     external_ref_id: item.external_ref_id ?? null,
     project_ledger_mode: item.project_ledger_mode || 'standard_workspace',
+    created_at: item.created_at ?? null,
+    updated_at: item.updated_at ?? null,
+    completed_at: item.completed_at ?? item.updated_at ?? null,
     metadata: {
       ...(item.metadata || {}),
       ...(params?.metadata || {}),
       attested_via: 'sunshade_tracker_bounty_gateway',
     },
+  };
+}
+
+export function buildMintAttestationTransportPayload(
+  payload: BountyAttestationPayload
+): Record<string, unknown> {
+  const metadata = payload.metadata || {};
+  const proofRef: Record<string, unknown> = {};
+  const artifactType = typeof payload.artifact_type === 'string' ? payload.artifact_type.trim() : '';
+  const artifactRef = typeof payload.artifact_ref === 'string' ? payload.artifact_ref.trim() : '';
+
+  if (artifactType && artifactRef) {
+    if (artifactType === 'commit_sha') {
+      proofRef.commit_sha = artifactRef;
+    } else if (artifactType === 'pr_url') {
+      if (/^\d+$/.test(artifactRef)) {
+        proofRef.pr_number = artifactRef;
+      } else {
+        proofRef.pr_url = artifactRef;
+      }
+    } else if (artifactType === 'zkp_attestation_id') {
+      proofRef.zkp_attestation_id = artifactRef;
+    }
+  }
+
+  if (artifactType === 'ai_usage_logs' && Array.isArray(metadata.ai_usage_logs)) {
+    proofRef.ai_usage_logs = metadata.ai_usage_logs;
+  }
+
+  const artifactRefId =
+    typeof metadata.artifact_ref_id === 'string' && metadata.artifact_ref_id.trim().length > 0
+      ? metadata.artifact_ref_id.trim()
+      : null;
+  const aiCostUsd = parseFiniteNumberOrNull(metadata.ai_cost_usd);
+
+  return {
+    work_item_id: payload.work_item_id,
+    tenant_id: payload.tenant_id,
+    project_id: payload.project_id,
+    ledger_mode: payload.project_ledger_mode || 'standard_workspace',
+    story_points: payload.story_points,
+    complexity: payload.complexity,
+    ...(payload.item_type ? { item_type: payload.item_type } : {}),
+    assignee: payload.assignee,
+    recipient_user_id: payload.recipient_user_id,
+    artifact_ref_id: artifactRefId,
+    ai_cost_usd: aiCostUsd ?? 0,
+    proof_ref: proofRef,
+    created_at: payload.created_at ?? null,
+    updated_at: payload.updated_at ?? null,
+    completed_at: payload.completed_at ?? null,
   };
 }
 
@@ -542,7 +596,7 @@ async function claimDueMintOutboxRow(
 }
 
 /**
- * Attests a completed work item through the Bounty Engine gateway (`POST /api/v1/bounties/attest`),
+ * Attests a completed work item through the Bounty Engine gateway (`POST /api/v1/mint/attest`),
  * backed by a durable retry outbox in `tracker.mint_attestation_outbox`.
  */
 export async function attestAndMintEfficiencyYield(
@@ -573,7 +627,6 @@ export async function attestAndMintEfficiencyYield(
       params?.bountyEngineUrl ||
       params?.serviceToken ||
       process.env.BOUNTY_ENGINE_URL ||
-      process.env.HUB_API_URL ||
       process.env.BOUNTY_ENGINE_SERVICE_TOKEN ||
       process.env.BOUNTY_ENGINE_API_KEY ||
       process.env.ENGINE_API_KEY ||
@@ -654,6 +707,7 @@ export async function attestAndMintEfficiencyYield(
     });
   }
 
+  const transportPayload = buildMintAttestationTransportPayload(payload);
   const timeoutMs = params?.timeoutMs ?? 10_000;
   const controller = new AbortController();
   const timeoutHandle = setTimeout(() => controller.abort(), timeoutMs);
@@ -661,7 +715,7 @@ export async function attestAndMintEfficiencyYield(
   let response: Response;
   let rawBodyText = '';
   try {
-    response = await fetchImpl(`${baseUrl}/api/v1/bounties/attest`, {
+    response = await fetchImpl(`${baseUrl}/api/v1/mint/attest`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -669,7 +723,7 @@ export async function attestAndMintEfficiencyYield(
         'Idempotency-Key': `complete:${payload.work_item_id}`,
         'X-Sunshade-Source': 'sunshade-tracker',
       },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(transportPayload),
       redirect: 'manual',
       signal: controller.signal,
     });
