@@ -295,7 +295,7 @@ describe('Dual-Recipient Efficiency Mint Bridge Service', () => {
       expect(res.attestation?.id).toBe('attestation-uuid-1');
     });
 
-    it('does not fall back to Hub URLs when BOUNTY_ENGINE_URL is unset', async () => {
+    it('skips (not fails) when BOUNTY_ENGINE_URL is unset, with no Hub fallback', async () => {
       const prevBountyUrl = process.env.BOUNTY_ENGINE_URL;
       const prevHubApiUrl = process.env.HUB_API_URL;
       const prevToken = process.env.BOUNTY_ENGINE_API_KEY;
@@ -313,9 +313,12 @@ describe('Dual-Recipient Efficiency Mint Bridge Service', () => {
           metadata: { commit_sha: 'commit-abcdef123456' },
         };
 
-        await expect(
-          attestAndMintEfficiencyYield({}, item, { fetchFn: mockFetch as any })
-        ).rejects.toThrow('Bounty Engine URL is not configured');
+        // An unconfigured optional gateway is a skip, not a failure: minting is
+        // opt-in per environment via BOUNTY_ENGINE_URL, and no outbox row or
+        // failed mint metadata should be produced when it is absent.
+        const res = await attestAndMintEfficiencyYield({}, item, { fetchFn: mockFetch as any });
+        expect(res.status).toBe('skipped');
+        expect(res.reason).toContain('BOUNTY_ENGINE_URL');
         expect(mockFetch).not.toHaveBeenCalled();
       } finally {
         if (prevBountyUrl === undefined) delete process.env.BOUNTY_ENGINE_URL;
