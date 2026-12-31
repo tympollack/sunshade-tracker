@@ -28,10 +28,12 @@ export interface ProvisionProjectResult {
  */
 export async function provisionProjectFromDiscovery(
   submissionId: string,
-  targetWorkspaceId: string
+  targetWorkspaceId: string,
+  provisionToken?: string
 ): Promise<ProvisionProjectResult> {
   const trimmedSubmissionId = typeof submissionId === 'string' ? submissionId.trim() : '';
   const trimmedWorkspaceId = typeof targetWorkspaceId === 'string' ? targetWorkspaceId.trim() : '';
+  const trimmedToken = typeof provisionToken === 'string' ? provisionToken.trim() : '';
 
   if (!trimmedSubmissionId || !trimmedWorkspaceId) {
     return {
@@ -44,12 +46,16 @@ export async function provisionProjectFromDiscovery(
     const forwardHeaders = new Headers({ 'Content-Type': 'application/json' });
     try {
       const incoming = await headers();
-      for (const name of ['cookie', 'authorization', 'x-api-key', 'x-tenant-slug']) {
+      for (const name of ['cookie', 'authorization', 'x-api-key', 'x-tenant-slug', 'x-discovery-token']) {
         const val = incoming.get(name);
         if (val) forwardHeaders.set(name, val);
       }
     } catch {
       // Safe outside active Next.js request context (e.g., unit tests)
+    }
+
+    if (trimmedToken) {
+      forwardHeaders.set('x-discovery-token', trimmedToken);
     }
 
     const req = new NextRequest('http://localhost/api/v1/discovery/provision', {
@@ -58,6 +64,7 @@ export async function provisionProjectFromDiscovery(
       body: JSON.stringify({
         submissionId: trimmedSubmissionId,
         targetWorkspaceId: trimmedWorkspaceId,
+        ...(trimmedToken ? { provisionToken: trimmedToken } : {}),
       }),
     });
 

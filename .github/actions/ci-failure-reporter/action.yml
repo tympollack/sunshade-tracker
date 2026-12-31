@@ -57,14 +57,36 @@ runs:
           let stackTrace = "No log file provided";
           if (logFile && fs.existsSync(logFile)) {
             const raw = fs.readFileSync(logFile, "utf8");
-            const lines = raw.split("\n");
-            // Preserve TypeScript compiler errors if present earlier in the log
-            const tsErrors = lines.filter(l => /error TS\d+:|Cannot find module|Type .* is not assignable/.test(l));
-            const tailLines = lines.slice(-50);
-            if (tsErrors.length > 0) {
-              stackTrace = [...tsErrors.slice(0, 20), "...", ...tailLines.slice(-30)].join("\n");
+            const sections = raw.split(/(?=^=== .+ ===$)/m).filter((s) => s.trim().length > 0);
+            if (sections.length > 1 || (sections.length === 1 && /^=== .+ ===$/.test(sections[0].split("\n")[0].trim()))) {
+              const MAX_LINES_PER_SECTION = 25;
+              const excerpts = sections.map((section) => {
+                const secLines = section.split("\n");
+                const header = secLines[0];
+                const body = secLines.slice(1).filter((l) => l.length > 0);
+                const errorLines = body.filter((l) =>
+                  /error TS\d+:|Cannot find module|Type .* is not assignable|\berror\b|✖ \d+ problem|FAIL |AssertionError/.test(l)
+                );
+                if (body.length <= MAX_LINES_PER_SECTION) {
+                  return [header, ...body].join("\n");
+                }
+                if (errorLines.length > 0) {
+                  const picked = errorLines.slice(0, 15);
+                  const tail = body.slice(-10);
+                  return [header, ...picked, "...", ...tail].join("\n");
+                }
+                return [header, ...body.slice(-MAX_LINES_PER_SECTION)].join("\n");
+              });
+              stackTrace = excerpts.join("\n\n");
             } else {
-              stackTrace = tailLines.join("\n");
+              const lines = raw.split("\n");
+              const tsErrors = lines.filter(l => /error TS\d+:|Cannot find module|Type .* is not assignable/.test(l));
+              const tailLines = lines.slice(-50);
+              if (tsErrors.length > 0) {
+                stackTrace = [...tsErrors.slice(0, 20), "...", ...tailLines.slice(-30)].join("\n");
+              } else {
+                stackTrace = tailLines.join("\n");
+              }
             }
           }
 

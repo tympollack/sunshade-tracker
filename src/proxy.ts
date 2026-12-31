@@ -94,7 +94,8 @@ export async function proxy(request: NextRequest) {
   if (
     !isDemoGuestRoute &&
     potentialSlug &&
-    !['login', 'auth', 'api', '_next', 'favicon', 'onboarding', 'docs', 'discovery'].includes(potentialSlug) &&
+    !['login', 'auth', 'api', '_next', 'favicon', 'onboarding', 'docs'].includes(potentialSlug) &&
+    pathname !== '/discovery' &&
     !pathname.includes('/settings') &&
     process.env.SUPABASE_SERVICE_ROLE_KEY &&
     process.env.NEXT_PUBLIC_SUPABASE_URL

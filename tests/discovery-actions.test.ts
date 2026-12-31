@@ -39,14 +39,16 @@ describe('provisionProjectFromDiscovery', () => {
       )
     );
 
-    const res = await provisionProjectFromDiscovery('sub-123', 'tenant-1');
+    const res = await provisionProjectFromDiscovery('sub-123', 'tenant-1', 'tok-abc');
 
     expect(mockProvisionPost).toHaveBeenCalledTimes(1);
     const forwardedReq = mockProvisionPost.mock.calls[0][0] as Request;
     expect(forwardedReq.headers.get('x-tenant-slug')).toBe('acme');
+    expect(forwardedReq.headers.get('x-discovery-token')).toBe('tok-abc');
     expect(await forwardedReq.json()).toEqual({
       submissionId: 'sub-123',
       targetWorkspaceId: 'tenant-1',
+      provisionToken: 'tok-abc',
     });
 
     expect(res.success).toBe(true);

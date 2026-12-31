@@ -3,6 +3,7 @@ import { supabaseAdmin } from '@/lib/db';
 import { discoverySubmissionSchema, computeAnnualLaborRecovery } from '@/lib/discovery-schema';
 import { matchArchetype } from '@/lib/services/archetypeMatcher';
 import { generateProposalBrief } from '@/lib/services/proposalBriefGenerator';
+import { signDiscoverySubmission } from '@/lib/discovery-auth';
 
 export async function POST(request: NextRequest) {
   let body: unknown;
@@ -53,10 +54,13 @@ export async function POST(request: NextRequest) {
     console.error('[discovery] persist unavailable:', err instanceof Error ? err.message : err);
   }
 
+  const provisionToken = submissionId ? signDiscoverySubmission(submissionId) : null;
+
   return NextResponse.json(
     {
       id: submissionId,
       persisted,
+      ...(provisionToken ? { provisionToken } : {}),
       annualLaborRecovery,
       archetype: blueprint.archetype,
       archetypeLabel: blueprint.label,
