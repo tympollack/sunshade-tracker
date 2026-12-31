@@ -85,7 +85,7 @@ Configure these only when you use the related integration.
 
 | Variable | Purpose |
 | --- | --- |
-| `CRON_SECRET` | Bearer secret for `POST /api/cron/burndown-rollup`. |
+| `CRON_SECRET` | Bearer secret for the `/api/cron/*` routes (`burndown-rollup`, `mint-outbox-retry`, `release-notes`). Required in every deployed environment: the mint-outbox drain is invoked by an external Cloudflare Workers cron scheduler that presents this secret, and Vercel crons send it automatically when set. Environment variable changes only take effect on the next deployment. |
 | `RESEND_API_KEY` | Enables transactional email delivery through Resend. Without it, email sending is skipped. |
 | `RESEND_FROM_EMAIL` | Overrides the default notification sender. |
 | `TRACKER_WEBHOOK_SECRET` | Signs outbound automation webhooks when the action does not provide its own secret. |
