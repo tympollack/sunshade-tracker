@@ -10,7 +10,7 @@ import * as authGuard from '@/lib/auth-guard';
 import { supabaseAdmin } from '@/lib/db';
 import { saveModalItem } from '@/lib/save-modal-item';
 import { ItemMutationError } from '@/lib/item-mutation-error';
-import { executeNonBlockingCompletionSideEffects } from '@/lib/service-refusal-server';
+import { executeNonBlockingCompletionSideEffects, retryWorkItemMintAttestation } from '@/lib/service-refusal-server';
 import {
   executeWorkspaceCascadeChildStatusUpdate,
   executeWorkspaceStatusChange,
@@ -221,7 +221,7 @@ describe('PR #195 review fixes: atomic moves, cascade override continuation, min
     expect(localItems.map((i) => i.id)).toEqual(['story-move-1', 'task-child-1']);
   });
 
-  it('BUG_0003: saveModalItem moving and completing an item runs completion minting once with destination settings and surfaces warnings', async () => {
+  it('BUG_0003: saveModalItem moving and completing an item enqueues completion minting once with destination settings', async () => {
     const rootItem: WorkItem = {
       id: 'task-move-complete',
       tenant_id: 'tenant-1',
@@ -237,6 +237,7 @@ describe('PR #195 review fixes: atomic moves, cascade override continuation, min
     };
 
     let persisted = { ...rootItem };
+    const outboxUpserts: any[] = [];
     const rpcSpy = vi.fn().mockResolvedValue({
       data: null,
       error: { message: 'Weekly mint ceiling reached' },
@@ -318,6 +319,28 @@ describe('PR #195 review fixes: atomic moves, cascade override continuation, min
           })),
         } as any;
       }
+      if (table === 'mint_attestation_outbox') {
+        return {
+          select: vi.fn(() => {
+            const chain: any = {
+              eq: vi.fn(() => chain),
+              maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }),
+            };
+            return chain;
+          }),
+          upsert: vi.fn((row: any) => {
+            outboxUpserts.push(row);
+            return {
+              select: vi.fn(() => ({
+                maybeSingle: vi.fn().mockResolvedValue({
+                  data: { id: 'outbox-1', created_at: new Date().toISOString(), ...row },
+                  error: null,
+                }),
+              })),
+            };
+          }),
+        } as any;
+      }
       return {
         select: vi.fn(() => ({ eq: vi.fn().mockResolvedValue({ data: [], error: null }) })),
       } as any;
@@ -328,12 +351,7 @@ describe('PR #195 review fixes: atomic moves, cascade override continuation, min
     process.env.BOUNTY_ENGINE_URL = 'https://bounty.sunshade.icu';
     process.env.BOUNTY_ENGINE_API_KEY = 'test-bounty-key';
 
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
-      new Response(JSON.stringify({ error: 'Weekly mint ceiling reached' }), {
-        status: 422,
-        headers: { 'Content-Type': 'application/json' },
-      })
-    );
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
 
     const onWarnings = vi.fn();
     try {
@@ -367,26 +385,24 @@ describe('PR #195 review fixes: atomic moves, cascade override continuation, min
         (call: any[]) => call[0] !== 'invalidate_efficiency_cache'
       );
       expect(nonCacheRpcCalls).toEqual([]);
-      expect(fetchSpy).toHaveBeenCalledTimes(1);
-      expect(fetchSpy).toHaveBeenCalledWith(
+      // Asynchronous pipeline: completion enqueues into the outbox with destination
+      // project settings and never contacts the engine synchronously.
+      expect(fetchSpy).not.toHaveBeenCalledWith(
         'https://bounty.sunshade.icu/api/v1/mint/attest',
-        expect.objectContaining({
-          method: 'POST',
-          headers: expect.objectContaining({
-            'Idempotency-Key': `complete:${rootItem.id}`,
-          }),
-        })
+        expect.anything()
       );
-      const sentBody = JSON.parse(fetchSpy.mock.calls[0][1]?.body as string);
-      expect(sentBody).toMatchObject({
+      expect(outboxUpserts).toHaveLength(1);
+      expect(outboxUpserts[0]).toMatchObject({
+        work_item_id: rootItem.id,
+        project_id: 'proj-b',
+        status: 'pending',
+      });
+      expect(outboxUpserts[0].payload).toMatchObject({
         work_item_id: rootItem.id,
         project_id: 'proj-b',
       });
-      expect(onWarnings).toHaveBeenCalledWith([
-        expect.objectContaining({
-          code: 'MINT_REFUSED',
-          mint_status: 'refused',
-        }),
+      expect(onWarnings).not.toHaveBeenCalledWith([
+        expect.objectContaining({ code: 'MINT_REFUSED' }),
       ]);
     } finally {
       fetchSpy.mockRestore();
@@ -661,18 +677,33 @@ describe('PR #195 review fixes: atomic moves, cascade override continuation, min
     process.env.BOUNTY_ENGINE_URL = 'https://bounty.sunshade.icu';
     process.env.BOUNTY_ENGINE_API_KEY = 'test-bounty-key';
 
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
-      new Response(JSON.stringify({ error: 'Weekly mint ceiling reached' }), {
-        status: 422,
-        headers: { 'Content-Type': 'application/json' },
-      })
-    );
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
 
     const updateSpy = vi.fn();
     const mockClient = {
       schema: vi.fn(() => mockClient),
       rpc: vi.fn(),
-      from: vi.fn(() => ({
+      from: vi.fn((table: string) => {
+        if (table === 'mint_attestation_outbox') {
+          return {
+            select: vi.fn(() => {
+              const chain: any = {
+                eq: vi.fn(() => chain),
+                maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }),
+              };
+              return chain;
+            }),
+            upsert: vi.fn((row: any) => ({
+              select: vi.fn(() => ({
+                maybeSingle: vi.fn().mockResolvedValue({
+                  data: { id: 'outbox-1', created_at: new Date().toISOString(), ...row },
+                  error: null,
+                }),
+              })),
+            })),
+          } as any;
+        }
+        return {
         select: vi.fn(() => {
           const chain: any = {
             eq: vi.fn(() => chain),
@@ -685,7 +716,8 @@ describe('PR #195 review fixes: atomic moves, cascade override continuation, min
           return chain;
         }),
         update: updateSpy,
-      })),
+        };
+      }),
     };
 
     try {
@@ -704,10 +736,12 @@ describe('PR #195 review fixes: atomic moves, cascade override continuation, min
         projectSettings: destProjectSettings,
       });
 
-      // Must not overwrite metadata when fresh read fails, while still returning warning
+      // Must not overwrite metadata when fresh read fails; enqueue itself succeeds
+      // and the pending path carries no warnings or engine contact.
       expect(mockClient.rpc).not.toHaveBeenCalled();
       expect(updateSpy).not.toHaveBeenCalled();
-      expect(res.warnings).toEqual([expect.objectContaining({ code: 'MINT_REFUSED' })]);
+      expect(res.warnings).toEqual([]);
+      expect(res.item.metadata.mint_status).not.toBe('pending');
     } finally {
       fetchSpy.mockRestore();
       if (prevBountyUrl === undefined) delete process.env.BOUNTY_ENGINE_URL;
@@ -759,6 +793,8 @@ describe('PR #195 review fixes: atomic moves, cascade override continuation, min
   });
 
   it('BUG_0005: clears stale mint failure fields on confirmed attestation success while preserving concurrent edits and keeping skipped distinct', async () => {
+    // Completion is enqueue-only in the asynchronous pipeline, so confirmed
+    // attestation success now arrives through the synchronous manual retry path.
     let persistedRow: any = {
       id: 'item-reopen-1',
       tenant_id: 'tenant-1',
@@ -789,7 +825,45 @@ describe('PR #195 review fixes: atomic moves, cascade override continuation, min
     const mockClient = {
       schema: vi.fn(() => mockClient),
       rpc: vi.fn(),
-      from: vi.fn(() => ({
+      from: vi.fn((table: string) => {
+        if (table === 'mint_attestation_outbox') {
+          const outboxRow: any = {
+            id: 'outbox-reopen-1',
+            work_item_id: 'item-reopen-1',
+            status: 'failed',
+            attempts: 1,
+          };
+          return {
+            select: vi.fn(() => {
+              const chain: any = {
+                eq: vi.fn(() => chain),
+                maybeSingle: vi.fn().mockImplementation(() =>
+                  Promise.resolve({ data: { ...outboxRow }, error: null })
+                ),
+              };
+              return chain;
+            }),
+            upsert: vi.fn((row: any) => {
+              Object.assign(outboxRow, row);
+              return {
+                select: vi.fn(() => ({
+                  maybeSingle: vi.fn().mockResolvedValue({ data: { ...outboxRow }, error: null }),
+                })),
+              };
+            }),
+            update: vi.fn((patch: any) => {
+              Object.assign(outboxRow, patch);
+              const chain: any = {
+                eq: vi.fn(() => chain),
+                select: vi.fn(() => ({
+                  maybeSingle: vi.fn().mockResolvedValue({ data: { ...outboxRow }, error: null }),
+                })),
+              };
+              return chain;
+            }),
+          } as any;
+        }
+        return {
         select: vi.fn(() => {
           const chain: any = {
             eq: vi.fn(() => chain),
@@ -809,25 +883,16 @@ describe('PR #195 review fixes: atomic moves, cascade override continuation, min
           };
           return chain;
         }),
-      })),
+        } as any;
+      }),
     };
 
     try {
-      const successRes = await executeNonBlockingCompletionSideEffects({
+      const successRes = await retryWorkItemMintAttestation({
         supabaseClient: mockClient,
         tenantId: 'tenant-1',
-        priorItem: { id: 'item-reopen-1', status: 'in_progress', metadata: {} },
-        updatedItem: {
-          id: 'item-reopen-1',
-          tenant_id: 'tenant-1',
-          project_id: 'proj-1',
-          status: 'complete',
-          metadata: {
-            pr_url: 'https://github.com/org/repo/pull/77',
-            mint_status: 'refused',
-            mint_error: 'Weekly mint ceiling reached',
-          },
-          updated_at: '2026-12-14T00:59:00Z',
+        item: {
+          ...persistedRow,
         },
         projectSettings: destProjectSettings,
       });
@@ -1570,18 +1635,37 @@ describe('PR #195 review fixes: atomic moves, cascade override continuation, min
       process.env.BOUNTY_ENGINE_URL = 'https://bounty.sunshade.icu';
       process.env.BOUNTY_ENGINE_API_KEY = 'test-bounty-key';
 
-      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-        new Response(JSON.stringify({ status: 'attested' }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        })
-      );
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
 
       const rpcSpy = vi.fn();
+      const outboxUpserts: any[] = [];
       const client = {
         schema: vi.fn(() => client),
         rpc: rpcSpy,
-        from: vi.fn(() => ({
+        from: vi.fn((table: string) => {
+          if (table === 'mint_attestation_outbox') {
+            return {
+              select: vi.fn(() => {
+                const chain: any = {
+                  eq: vi.fn(() => chain),
+                  maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }),
+                };
+                return chain;
+              }),
+              upsert: vi.fn((row: any) => {
+                outboxUpserts.push(row);
+                return {
+                  select: vi.fn(() => ({
+                    maybeSingle: vi.fn().mockResolvedValue({
+                      data: { id: 'outbox-lc-1', created_at: new Date().toISOString(), ...row },
+                      error: null,
+                    }),
+                  })),
+                };
+              }),
+            } as any;
+          }
+          return {
           select: vi.fn(() => {
             const chain: any = {
               eq: vi.fn(() => chain),
@@ -1606,7 +1690,8 @@ describe('PR #195 review fixes: atomic moves, cascade override continuation, min
             };
             return chain;
           }),
-        })),
+          } as any;
+        }),
       };
 
       try {
@@ -1629,7 +1714,10 @@ describe('PR #195 review fixes: atomic moves, cascade override continuation, min
         (call: any[]) => call[0] !== 'invalidate_efficiency_cache'
       );
       expect(nonCacheRpcCalls).toEqual([]);
-        expect(fetchSpy).toHaveBeenCalledTimes(1);
+        // Direction 1 must enqueue mint work asynchronously; completion never contacts the engine.
+        expect(fetchSpy).not.toHaveBeenCalled();
+        expect(outboxUpserts).toHaveLength(1);
+        expect(outboxUpserts[0]).toMatchObject({ work_item_id: 'item-lc-1', status: 'pending' });
 
         // Direction 2: terminal done in source -> active in_review in dest (where source had done completed) => MUST NOT mint
         fetchSpy.mockClear();
@@ -1648,6 +1736,7 @@ describe('PR #195 review fixes: atomic moves, cascade override continuation, min
           projectSettings: destSettings,
         });
         expect(fetchSpy).not.toHaveBeenCalled();
+        expect(outboxUpserts).toHaveLength(1);
       } finally {
         fetchSpy.mockRestore();
         if (prevBountyUrl === undefined) delete process.env.BOUNTY_ENGINE_URL;
