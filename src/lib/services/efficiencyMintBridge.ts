@@ -10,6 +10,15 @@ import type {
   MintAttestationOutboxRecord,
 } from '@/types/statements';
 
+
+// Supabase mock/query chains in this file are dynamically shaped by design:
+// the production client types are deeply generic and the runtime code is
+// deliberately defensive about chain shape. The escape hatch is consolidated
+// into this single documented alias instead of scattered annotations; proper
+// typing is tracked in STORY-TRK-LINT-BURNDOWN.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type DynamicSupabaseChain = any;
+
 export const TOKEN_PER_HOUR = 60000; // Calibrated: 20 hrs = 1,200,000 tokens (1,000 tokens/min)
 export const TRIAGE_UPKEEP_HOURS_PER_ITEM = 0.05; // 3 min
 export const AUTONOMOUS_BOUNTY_HOURS_PER_ITEM = 0.20; // 12 min
@@ -596,6 +605,129 @@ async function claimDueMintOutboxRow(
 }
 
 /**
+ * Enqueues a completed work item for asynchronous mint attestation by upserting a
+ * due row in `tracker.mint_attestation_outbox` — without contacting the Bounty Engine.
+ *
+ * This is the transactional-outbox enqueue half of the pipeline: callers only need
+ * INSERT access to the queue table, the drain half (`replayDueMintOutboxEntries`)
+ * holds the engine credential, and execution-time validation in the engine RPC stays
+ * authoritative. A missing gateway URL keeps the opt-in skip semantics (no row written).
+ */
+export async function enqueueMintAttestation(
+  supabaseClient: DynamicSupabaseChain,
+  item: WorkItemWithProjectMode,
+  params?: Partial<AttestMintParams>
+): Promise<{
+  status: string;
+  reason?: string;
+  error?: string;
+  outbox?: MintAttestationOutboxRecord | null;
+  payload?: BountyAttestationPayload;
+  yieldResult: DualStreamMintResult;
+}> {
+  const yieldResult = calculateItemEfficiencyYield(item, params?.projectSettings);
+
+  if (!yieldResult.isEligibleForUpkeep && !yieldResult.isEligibleForBounty) {
+    return {
+      status: 'skipped' as const,
+      reason: yieldResult.reason,
+      yieldResult,
+    };
+  }
+
+  const configuredEngineUrl = (params?.bountyEngineUrl ?? process.env.BOUNTY_ENGINE_URL ?? '').trim();
+  if (!configuredEngineUrl) {
+    return {
+      status: 'skipped' as const,
+      reason:
+        'Bounty Engine attestation gateway not configured (set BOUNTY_ENGINE_URL to enable mint attestation).',
+      yieldResult,
+    };
+  }
+
+  const payload = buildBountyAttestationPayload(item, params);
+
+  const trackerClient = getSchemaClient(supabaseClient, 'tracker');
+  const table = trackerClient?.from?.('mint_attestation_outbox');
+  if (!table || typeof table.upsert !== 'function') {
+    return {
+      status: 'failed' as const,
+      error: 'Mint attestation outbox is unavailable; cannot enqueue attestation.',
+      payload,
+      yieldResult,
+    };
+  }
+
+  const selectQuery: DynamicSupabaseChain = table.select('*');
+  const existingRes =
+    typeof selectQuery?.eq === 'function'
+      ? await selectQuery.eq('work_item_id', payload.work_item_id).maybeSingle()
+      : await selectQuery;
+  if (existingRes?.error && !isMissingOutboxTableError(existingRes.error)) {
+    throw new Error(`Failed to query mint_attestation_outbox: ${existingRes.error.message}`);
+  }
+  const existing: MintAttestationOutboxRecord | null = Array.isArray(existingRes?.data)
+    ? existingRes.data[0] || null
+    : existingRes?.data || null;
+
+  if (existing && existing.status === 'attested') {
+    return {
+      status: 'already_attested',
+      reason: 'Work item mint attestation already recorded in outbox.',
+      outbox: existing,
+      payload,
+      yieldResult,
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const upsertCall = table.upsert(
+    {
+      work_item_id: payload.work_item_id,
+      tenant_id: payload.tenant_id,
+      project_id: payload.project_id,
+      payload,
+      status: 'pending',
+      attempts: Number(existing?.attempts) || 0,
+      last_error: null,
+      next_retry_at: nowIso,
+      updated_at: nowIso,
+    },
+    { onConflict: 'work_item_id' }
+  );
+  const upsertQuery =
+    typeof upsertCall?.select === 'function' ? upsertCall.select('*') : upsertCall;
+  const upsertRes =
+    typeof upsertQuery?.maybeSingle === 'function'
+      ? await upsertQuery.maybeSingle()
+      : await upsertQuery;
+
+  if (upsertRes?.error) {
+    if (isMissingOutboxTableError(upsertRes.error)) {
+      return {
+        status: 'failed' as const,
+        error: 'Mint attestation outbox is unavailable; cannot enqueue attestation.',
+        payload,
+        yieldResult,
+      };
+    }
+    throw new Error(`Failed to upsert mint_attestation_outbox: ${upsertRes.error.message}`);
+  }
+
+  const savedRow: MintAttestationOutboxRecord | null = Array.isArray(upsertRes?.data)
+    ? upsertRes.data[0] || null
+    : upsertRes?.data || null;
+
+  return {
+    status: 'pending' as const,
+    reason: 'Mint attestation queued for asynchronous processing.',
+    outbox: savedRow,
+    payload,
+    yieldResult,
+  };
+}
+
+/**
  * Attests a completed work item through the Bounty Engine gateway (`POST /api/v1/mint/attest`),
  * backed by a durable retry outbox in `tracker.mint_attestation_outbox`.
  */
@@ -1116,6 +1248,86 @@ export async function replayDueMintOutboxEntries(
     failed,
     results,
   };
+}
+
+export interface SweepOrphanedPendingMintsResult {
+  scanned: number;
+  reenqueued: number;
+  results: Array<{ work_item_id: string; status: string; error?: string }>;
+}
+
+/**
+ * Reconciliation sweep for the asynchronous mint pipeline. Finds work items whose
+ * metadata says `mint_status = 'pending'` but which have no row in
+ * `tracker.mint_attestation_outbox` — the crash window between the completion
+ * metadata write and the outbox enqueue — and re-enqueues them as due.
+ *
+ * Deliberately narrow: items with no mint metadata at all (pre-minting-era history)
+ * are never backfilled by this sweep.
+ */
+export async function sweepOrphanedPendingMints(
+  supabaseClient: DynamicSupabaseChain,
+  options?: { limit?: number; bountyEngineUrl?: string }
+): Promise<SweepOrphanedPendingMintsResult> {
+  const trackerClient = getSchemaClient(supabaseClient, 'tracker');
+  const workItemsTable = trackerClient?.from?.('work_items');
+  const outboxTable = trackerClient?.from?.('mint_attestation_outbox');
+  if (!workItemsTable || !outboxTable) {
+    return { scanned: 0, reenqueued: 0, results: [] };
+  }
+
+  const limit = Math.min(200, Math.max(1, options?.limit ?? 100));
+  const query: DynamicSupabaseChain = workItemsTable
+    .select('id, tenant_id, project_id, status, metadata, deleted_at')
+    .eq('metadata->>mint_status', 'pending')
+    .is('deleted_at', null)
+    .limit(limit);
+  const { data: rows, error } = await query;
+  if (error) {
+    if (isMissingOutboxTableError(error)) return { scanned: 0, reenqueued: 0, results: [] };
+    throw new Error(`Failed to scan pending mint work items: ${error.message}`);
+  }
+
+  const items: DynamicSupabaseChain[] = Array.isArray(rows) ? rows : [];
+  const results: SweepOrphanedPendingMintsResult['results'] = [];
+  let reenqueued = 0;
+
+  for (const item of items) {
+    let existingQuery: DynamicSupabaseChain = outboxTable.select('work_item_id, status');
+    if (typeof existingQuery?.eq === 'function') existingQuery = existingQuery.eq('work_item_id', item.id);
+    const existingRes =
+      typeof existingQuery?.maybeSingle === 'function'
+        ? await existingQuery.maybeSingle()
+        : await existingQuery;
+    const existingRow = Array.isArray(existingRes?.data)
+      ? existingRes.data[0]
+      : existingRes?.data;
+    if (existingRow) continue;
+
+    try {
+      const enqueueResult = await enqueueMintAttestation(supabaseClient, item, {
+        bountyEngineUrl: options?.bountyEngineUrl,
+      });
+      if (enqueueResult.status === 'pending') {
+        reenqueued++;
+        results.push({ work_item_id: item.id, status: 'reenqueued' });
+      } else {
+        results.push({
+          work_item_id: item.id,
+          status: enqueueResult.status,
+          error: enqueueResult.error || enqueueResult.reason,
+        });
+      }
+    } catch (err: unknown) {
+      results.push({
+        work_item_id: item.id,
+        status: 'failed',
+        error: err instanceof Error ? err.message : 'Unknown sweep re-enqueue error',
+      });
+    }
+  }
+
+  return { scanned: items.length, reenqueued, results };
 }
 
 export interface AttributedPatronageParams {

@@ -7,6 +7,14 @@ import * as authGuard from '@/lib/auth-guard';
 import { supabaseAdmin } from '@/lib/db';
 import { recordAuditLog } from '@/lib/audit-log';
 
+
+// Supabase mock chains in these tests are loosely typed by design: the real
+// client is deeply generic and structural mock builders cannot satisfy it.
+// The escape hatch is consolidated in this alias; proper mock typing is
+// tracked in STORY-TRK-LINT-BURNDOWN.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type MockChain = any;
+
 vi.mock('@/lib/auth-guard', () => ({
   authenticate: vi.fn(),
 }));
@@ -78,6 +86,7 @@ describe('TASK-TRK-DECOUPLE-COMPLETION-AND-STANDARDIZE-REFUSALS', () => {
   function setupMocks(existingItem: any, options?: { projectSettings?: any; rpcImpl?: any }) {
     let persistedRow = { ...existingItem };
     const capturedUpdates: any[] = [];
+    const outboxUpserts: MockChain[] = [];
     const proj = options?.projectSettings
       ? { id: 'proj-1', settings: options.projectSettings }
       : projectRow;
@@ -136,6 +145,46 @@ describe('TASK-TRK-DECOUPLE-COMPLETION-AND-STANDARDIZE-REFUSALS', () => {
         } as any;
       }
 
+      if (table === 'mint_attestation_outbox') {
+        return {
+          select: vi.fn(() => {
+            const chain: MockChain = {
+              eq: vi.fn(() => chain),
+              in: vi.fn(() => chain),
+              lte: vi.fn(() => chain),
+              order: vi.fn(() => chain),
+              limit: vi.fn().mockResolvedValue({ data: [], error: null }),
+              maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }),
+              then: (resolve: MockChain) => resolve({ data: [], error: null }),
+            };
+            return chain;
+          }),
+          upsert: vi.fn((row: MockChain) => {
+            outboxUpserts.push(row);
+            return {
+              select: vi.fn(() => ({
+                maybeSingle: vi.fn().mockResolvedValue({
+                  data: { id: 'outbox-1', created_at: new Date().toISOString(), ...row },
+                  error: null,
+                }),
+              })),
+            };
+          }),
+          update: vi.fn(() => ({
+            eq: vi.fn(() => ({
+              eq: vi.fn(() => ({
+                select: vi.fn(() => ({
+                  maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }),
+                })),
+              })),
+              select: vi.fn(() => ({
+                maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }),
+              })),
+            })),
+          })),
+        } as MockChain;
+      }
+
       return {
         select: vi.fn(() => ({
           eq: vi.fn().mockResolvedValue({ data: [], error: null }),
@@ -143,7 +192,7 @@ describe('TASK-TRK-DECOUPLE-COMPLETION-AND-STANDARDIZE-REFUSALS', () => {
       } as any;
     });
 
-    return { capturedUpdates, getPersistedRow: () => persistedRow };
+    return { capturedUpdates, getPersistedRow: () => persistedRow, outboxUpserts };
   }
 
   beforeEach(() => {
@@ -381,7 +430,7 @@ describe('TASK-TRK-DECOUPLE-COMPLETION-AND-STANDARDIZE-REFUSALS', () => {
     ]);
   });
 
-  it('persists operational complete status and returns structured warnings when Bounty Engine attestation refuses or fails', async () => {
+  it('enqueues mint attestation on completion without contacting the engine and preserves operational complete status', async () => {
     const item = makeExistingItem({
       metadata: { pr_url: 'https://github.com/org/repo/pull/42' },
     });
@@ -394,14 +443,8 @@ describe('TASK-TRK-DECOUPLE-COMPLETION-AND-STANDARDIZE-REFUSALS', () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch');
 
     try {
-      // Case 1: Weekly mint ceiling / refusal error from Bounty Engine
-      const { capturedUpdates } = setupMocks(item);
-      fetchSpy.mockResolvedValueOnce(
-        new Response(JSON.stringify({ error: 'Weekly mint ceiling reached for tenant' }), {
-          status: 422,
-          headers: { 'Content-Type': 'application/json' },
-        })
-      );
+      // Case 1: single-item completion enqueues into the outbox and stamps mint_status pending
+      const { capturedUpdates, outboxUpserts } = setupMocks(item);
 
       vi.mocked(authGuard.authenticate).mockResolvedValue({
         errorResponse: null,
@@ -413,7 +456,7 @@ describe('TASK-TRK-DECOUPLE-COMPLETION-AND-STANDARDIZE-REFUSALS', () => {
         } as any,
       });
 
-      const resRefused = await itemsPATCH(
+      const resCompleted = await itemsPATCH(
         new NextRequest('http://localhost:3000/api/v1/items', {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
@@ -421,35 +464,31 @@ describe('TASK-TRK-DECOUPLE-COMPLETION-AND-STANDARDIZE-REFUSALS', () => {
         })
       );
 
-      expect(resRefused.status).toBe(200);
-      const jsonRefused = await resRefused.json();
-      expect(jsonRefused.success).toBe(true);
-      expect(jsonRefused.item.status).toBe('complete');
-      expect(jsonRefused.item.metadata.mint_status).toBe('refused');
-      expect(jsonRefused.item.metadata.mint_error).toContain('Weekly mint ceiling reached');
-      expect(jsonRefused.warnings).toEqual([
-        expect.objectContaining({
-          code: 'MINT_REFUSED',
-          mint_status: 'refused',
-        }),
-      ]);
-      expect(fetchSpy).toHaveBeenCalledWith(
+      expect(resCompleted.status).toBe(200);
+      const jsonCompleted = await resCompleted.json();
+      expect(jsonCompleted.success).toBe(true);
+      expect(jsonCompleted.item.status).toBe('complete');
+      expect(jsonCompleted.item.metadata.mint_status).toBe('pending');
+      expect(jsonCompleted.item.metadata.mint_queued_at).toBeTruthy();
+      expect(jsonCompleted.item.metadata.mint_error).toBeUndefined();
+      // Asynchronous pipeline: completion never contacts the engine and produces no warnings
+      expect(jsonCompleted.warnings ?? []).toEqual([]);
+      expect(fetchSpy).not.toHaveBeenCalledWith(
         'https://bounty.sunshade.icu/api/v1/mint/attest',
-        expect.objectContaining({
-          method: 'POST',
-          headers: expect.objectContaining({
-            Authorization: 'Bearer test-bounty-key',
-            'Idempotency-Key': 'complete:item-1',
-          }),
-        })
+        expect.anything()
       );
+      // Outbox row upserted as due work for the scheduled drain
+      expect(outboxUpserts).toHaveLength(1);
+      expect(outboxUpserts[0]).toMatchObject({
+        work_item_id: 'item-1',
+        status: 'pending',
+      });
       // Persisted status: complete first, then metadata annotation
       expect(capturedUpdates[0].status).toBe('complete');
-      expect(capturedUpdates[1].metadata.mint_status).toBe('refused');
+      expect(capturedUpdates[1].metadata.mint_status).toBe('pending');
 
-      // Case 2: Downstream Bounty Engine 503 / timeout -> deferred warning, operational complete preserved in bulk route too
-      setupMocks(item);
-      fetchSpy.mockRejectedValueOnce(new Error('Hub gateway 503 timeout'));
+      // Case 2: bulk completion follows the same enqueue-only contract
+      const bulkMocks = setupMocks(item);
 
       const bulkRes = await bulkPATCH(
         new NextRequest('http://localhost:3000/api/v1/items/bulk', {
@@ -465,13 +504,9 @@ describe('TASK-TRK-DECOUPLE-COMPLETION-AND-STANDARDIZE-REFUSALS', () => {
       const bulkJson = await bulkRes.json();
       expect(bulkJson.success).toBe(true);
       expect(bulkJson.items[0].status).toBe('complete');
-      expect(bulkJson.items[0].metadata.mint_status).toBe('deferred');
-      expect(bulkJson.warnings).toEqual([
-        expect.objectContaining({
-          code: 'MINT_DEFERRED',
-          mint_status: 'deferred',
-        }),
-      ]);
+      expect(bulkJson.items[0].metadata.mint_status).toBe('pending');
+      expect(bulkJson.warnings ?? []).toEqual([]);
+      expect(bulkMocks.outboxUpserts.length).toBeGreaterThan(0);
     } finally {
       fetchSpy.mockRestore();
       if (prevBountyUrl === undefined) delete process.env.BOUNTY_ENGINE_URL;
@@ -509,19 +544,14 @@ describe('TASK-TRK-DECOUPLE-COMPLETION-AND-STANDARDIZE-REFUSALS', () => {
     expect(json.error).toContain('"override_guard" must be a boolean');
   });
 
-  it('routes completion minting through Bounty Engine HTTP gateway without direct RPCs, preserves concurrent metadata edits, and honors custom terminal statuses', async () => {
+  it('enqueues completion minting without direct RPCs or engine contact, preserves concurrent metadata edits, and honors custom terminal statuses', async () => {
     const publicRpcSpy = vi.fn();
     const prevBountyUrl = process.env.BOUNTY_ENGINE_URL;
     const prevBountyKey = process.env.BOUNTY_ENGINE_API_KEY;
     process.env.BOUNTY_ENGINE_URL = 'https://bounty.sunshade.icu';
     process.env.BOUNTY_ENGINE_API_KEY = 'test-bounty-key';
 
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
-      new Response(JSON.stringify({ error: 'Weekly mint ceiling reached' }), {
-        status: 422,
-        headers: { 'Content-Type': 'application/json' },
-      })
-    );
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
 
     let selectCount = 0;
     const item = makeExistingItem({
@@ -599,6 +629,25 @@ describe('TASK-TRK-DECOUPLE-COMPLETION-AND-STANDARDIZE-REFUSALS', () => {
           })),
         } as any;
       }
+      if (table === 'mint_attestation_outbox') {
+        return {
+          select: vi.fn(() => {
+            const chain: MockChain = {
+              eq: vi.fn(() => chain),
+              maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }),
+            };
+            return chain;
+          }),
+          upsert: vi.fn((row: MockChain) => ({
+            select: vi.fn(() => ({
+              maybeSingle: vi.fn().mockResolvedValue({
+                data: { id: 'outbox-1', created_at: new Date().toISOString(), ...row },
+                error: null,
+              }),
+            })),
+          })),
+        } as MockChain;
+      }
       return {
         select: vi.fn(() => ({
           eq: vi.fn().mockResolvedValue({ data: [], error: null }),
@@ -633,18 +682,14 @@ describe('TASK-TRK-DECOUPLE-COMPLETION-AND-STANDARDIZE-REFUSALS', () => {
         (call: any[]) => call[0] !== 'invalidate_efficiency_cache'
       );
       expect(nonCacheRpcCalls).toEqual([]);
-      expect(fetchSpy).toHaveBeenCalledWith(
+      expect(fetchSpy).not.toHaveBeenCalledWith(
         'https://bounty.sunshade.icu/api/v1/mint/attest',
-        expect.objectContaining({
-          method: 'POST',
-          headers: expect.objectContaining({
-            'Idempotency-Key': 'complete:item-1',
-          }),
-        })
+        expect.anything()
       );
       expect(json.item.metadata.concurrent_review_note).toBe('Approved by QA during mint');
-      expect(json.item.metadata.mint_status).toBe('refused');
-      expect(json.warnings).toEqual([expect.objectContaining({ code: 'MINT_REFUSED' })]);
+      expect(json.item.metadata.mint_status).toBe('pending');
+      expect(json.item.metadata.mint_queued_at).toBeTruthy();
+      expect(json.warnings ?? []).toEqual([]);
     } finally {
       fetchSpy.mockRestore();
       if (prevBountyUrl === undefined) delete process.env.BOUNTY_ENGINE_URL;
