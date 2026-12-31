@@ -295,7 +295,7 @@ describe('Dual-Recipient Efficiency Mint Bridge Service', () => {
       expect(res.attestation?.id).toBe('attestation-uuid-1');
     });
 
-    it('falls back to HUB_API_URL when BOUNTY_ENGINE_URL is unset', async () => {
+    it('does not fall back to Hub URLs when BOUNTY_ENGINE_URL is unset', async () => {
       const prevBountyUrl = process.env.BOUNTY_ENGINE_URL;
       const prevHubApiUrl = process.env.HUB_API_URL;
       const prevToken = process.env.BOUNTY_ENGINE_API_KEY;
@@ -304,11 +304,7 @@ describe('Dual-Recipient Efficiency Mint Bridge Service', () => {
       process.env.BOUNTY_ENGINE_API_KEY = 'hub-bootstrap-token';
 
       try {
-        const mockFetch = vi.fn().mockResolvedValue(
-          new Response(JSON.stringify({ status: 'attested', attestation: { id: 'att-hub' } }), {
-            status: 200,
-          })
-        );
+        const mockFetch = vi.fn();
         const item: WorkItemWithProjectMode = {
           id: 'item-hub-fallback',
           tenant_id: 't-1',
@@ -317,10 +313,10 @@ describe('Dual-Recipient Efficiency Mint Bridge Service', () => {
           metadata: { commit_sha: 'commit-abcdef123456' },
         };
 
-        const res = await attestAndMintEfficiencyYield({}, item, { fetchFn: mockFetch as any });
-        expect(res.status).toBe('attested');
-        expect(mockFetch.mock.calls[0][0]).toBe('https://hub-stag.sunshade.icu/api/v1/mint/attest');
-        expect(mockFetch.mock.calls[0][1].headers.Authorization).toBe('Bearer hub-bootstrap-token');
+        await expect(
+          attestAndMintEfficiencyYield({}, item, { fetchFn: mockFetch as any })
+        ).rejects.toThrow('Bounty Engine URL is not configured');
+        expect(mockFetch).not.toHaveBeenCalled();
       } finally {
         if (prevBountyUrl === undefined) delete process.env.BOUNTY_ENGINE_URL;
         else process.env.BOUNTY_ENGINE_URL = prevBountyUrl;

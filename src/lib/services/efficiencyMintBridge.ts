@@ -1,6 +1,5 @@
 import { hasVerifiableArtifactProof } from '@/lib/services/valueLedgerService';
 import { isItemCompletedInSettings } from '@/lib/sprint-utils';
-import { getHubBaseUrl } from '@/lib/env';
 import type { ProjectSettings } from '@/types/tracker';
 import type {
   WorkItemWithProjectMode,
@@ -185,15 +184,16 @@ function isLoopbackHost(hostname: string): boolean {
 }
 
 export function resolveBountyEngineBaseUrl(overrideUrl?: string): string {
-  const raw = (
-    overrideUrl ||
-    process.env.BOUNTY_ENGINE_URL ||
-    process.env.HUB_API_URL ||
-    process.env.NEXT_PUBLIC_HUB_API_URL ||
-    getHubBaseUrl()
-  )
+  const raw = (overrideUrl || process.env.BOUNTY_ENGINE_URL || '')
     .trim()
     .replace(/\/+$/, '');
+
+  if (!raw) {
+    throw new BountyAttestationError(
+      'Bounty Engine URL is not configured (set BOUNTY_ENGINE_URL).',
+      { status: 'failed' }
+    );
+  }
 
   let parsed: URL;
   try {
@@ -627,7 +627,6 @@ export async function attestAndMintEfficiencyYield(
       params?.bountyEngineUrl ||
       params?.serviceToken ||
       process.env.BOUNTY_ENGINE_URL ||
-      process.env.HUB_API_URL ||
       process.env.BOUNTY_ENGINE_SERVICE_TOKEN ||
       process.env.BOUNTY_ENGINE_API_KEY ||
       process.env.ENGINE_API_KEY ||
