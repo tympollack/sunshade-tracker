@@ -1,4 +1,4 @@
-import { attestAndMintEfficiencyYield } from '@/lib/services/efficiencyMintBridge';
+import { attestAndMintEfficiencyYield, enqueueMintAttestation } from '@/lib/services/efficiencyMintBridge';
 import { isItemCompletedInSettings } from '@/lib/sprint-utils';
 import { classifyMintFailure, type MutationWarning } from '@/lib/service-refusal';
 import type { ProjectSettings } from '@/types/tracker';
@@ -44,7 +44,10 @@ export async function executeNonBlockingCompletionSideEffects(params: {
   const warnings: MutationWarning[] = [];
 
   try {
-    const mintResult: any = await attestAndMintEfficiencyYield(
+    // Asynchronous pipeline: completion enqueues into tracker.mint_attestation_outbox
+    // and returns immediately. The scheduled drain (cron replay) contacts the engine;
+    // execution-time re-validation there and in the engine RPC stays authoritative.
+    const mintResult = await enqueueMintAttestation(
       supabaseClient,
       {
         ...updatedItem,
@@ -56,6 +59,23 @@ export async function executeNonBlockingCompletionSideEffects(params: {
 
     const nowIso = new Date().toISOString();
     const status = String(mintResult?.status || '');
+
+    if (status === 'pending') {
+      const patchedItem = await persistMintMetadataBestEffort(
+        supabaseClient,
+        tenantId,
+        updatedItem,
+        {
+          mint_authorized: true,
+          mint_authorized_at: nowIso,
+          mint_status: 'pending',
+          mint_queued_at: nowIso,
+        },
+        ['mint_error']
+      );
+      return { item: patchedItem, warnings };
+    }
+
     if (status === 'refused' || status === 'deferred' || status === 'failed') {
       const classified = classifyMintFailure(mintResult);
       const mintFields = {

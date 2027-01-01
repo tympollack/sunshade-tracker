@@ -5,8 +5,10 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import {
   attestAndMintEfficiencyYield,
   computeNextRetryAt,
+  enqueueMintAttestation,
   replayDueMintOutboxEntries,
   resolveBountyEngineBaseUrl,
+  sweepOrphanedPendingMints,
 } from '@/lib/services/efficiencyMintBridge';
 import {
   executeNonBlockingCompletionSideEffects,
@@ -21,6 +23,14 @@ import * as authGuard from '@/lib/auth-guard';
 import { supabaseAdmin } from '@/lib/db';
 import type { WorkItemWithProjectMode } from '@/types/statements';
 import type { WorkItem, ProjectSettings } from '@/types/tracker';
+
+
+// Supabase mock chains in these tests are loosely typed by design: the real
+// client is deeply generic and structural mock builders cannot satisfy it.
+// The escape hatch is consolidated in this alias; proper mock typing is
+// tracked in STORY-TRK-LINT-BURNDOWN.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type MockChain = any;
 
 vi.mock('@/lib/auth-guard', () => ({
   authenticate: vi.fn(),
@@ -142,12 +152,17 @@ function makeInMemorySupabase(initialState?: {
     }
 
     if (table === 'work_items') {
+      const resolveCol = (row: MockChain, col: string) => {
+        const arrow = col.match(/^([A-Za-z0-9_]+)->>([A-Za-z0-9_]+)$/);
+        if (arrow) return row?.[arrow[1]]?.[arrow[2]];
+        return row?.[col];
+      };
       return {
         select: vi.fn(() => {
           const filters: Array<(row: any) => boolean> = [];
           const chain: any = {
             eq: vi.fn((col: string, val: any) => {
-              filters.push((r) => r[col] === val);
+              filters.push((r) => resolveCol(r, col) === val);
               return chain;
             }),
             or: vi.fn((expr: string) => {
@@ -172,6 +187,12 @@ function makeInMemorySupabase(initialState?: {
               const found = workItems.find((r) => filters.every((f) => f(r))) || null;
               return Promise.resolve({ data: found, error: null });
             }),
+            limit: vi.fn((n: number) => {
+              const matched = workItems.filter((r) => filters.every((f) => f(r))).slice(0, n);
+              return Promise.resolve({ data: matched, error: null });
+            }),
+            then: (resolve: MockChain) =>
+              resolve({ data: workItems.filter((r) => filters.every((f) => f(r))), error: null }),
           };
           return chain;
         }),
@@ -274,7 +295,7 @@ describe('TASK-TRK-MINT-OUTBOX-RETRY-QUEUE: Durable Outbox & Retry Attestation',
     expect(computeNextRetryAt(20, base)).toBe('2026-12-16T00:00:00.000Z');
   });
 
-  it('persists outbox row on completion, marks failed on 503 while preserving complete status, and replays idempotently', async () => {
+  it('enqueues outbox row on completion without contacting engine, drains failures with backoff, and replays idempotently', async () => {
     const item: WorkItemWithProjectMode = {
       id: 'item-outbox-1',
       tenant_id: 'tenant-1',
@@ -302,14 +323,8 @@ describe('TASK-TRK-MINT-OUTBOX-RETRY-QUEUE: Durable Outbox & Retry Attestation',
       projects: [{ id: 'proj-1', settings: projectSettings }],
     });
 
-    // 1. First completion attempt fails with 503 -> outbox row persisted as failed, item stays complete
-    const fetchSpy = vi
-      .spyOn(globalThis, 'fetch')
-      .mockResolvedValueOnce(
-        new Response(JSON.stringify({ error: 'Bounty Engine temporarily overloaded' }), {
-          status: 503,
-        })
-      );
+    // 1. Completion enqueues asynchronously: no outbound HTTP, item stamped pending, row due immediately
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
 
     const sideEffectRes = await executeNonBlockingCompletionSideEffects({
       supabaseClient: client,
@@ -320,23 +335,35 @@ describe('TASK-TRK-MINT-OUTBOX-RETRY-QUEUE: Durable Outbox & Retry Attestation',
     });
 
     expect(sideEffectRes.item.status).toBe('complete');
-    expect(sideEffectRes.item.metadata.mint_status).toBe('deferred');
-    expect(sideEffectRes.warnings).toEqual([
-      expect.objectContaining({
-        code: 'MINT_DEFERRED',
-        mint_status: 'deferred',
-        details: expect.objectContaining({ work_item_id: 'item-outbox-1' }),
-      }),
-    ]);
+    expect(sideEffectRes.item.metadata.mint_status).toBe('pending');
+    expect(sideEffectRes.item.metadata.mint_queued_at).toBeTruthy();
+    expect(sideEffectRes.item.metadata.mint_error).toBeUndefined();
+    expect(sideEffectRes.warnings).toEqual([]);
+    expect(fetchSpy).not.toHaveBeenCalled();
 
     expect(outbox).toHaveLength(1);
     expect(outbox[0].work_item_id).toBe('item-outbox-1');
+    expect(outbox[0].status).toBe('pending');
+    expect(outbox[0].attempts).toBe(0);
+    expect(outbox[0].next_retry_at).toBeTruthy();
+
+    // 2. Drain attempt fails with 503 -> row marked failed with backoff, item stays complete
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: 'Bounty Engine temporarily overloaded' }), {
+        status: 503,
+      })
+    );
+
+    const failedReplay = await replayDueMintOutboxEntries(client);
+    expect(failedReplay.processed).toBe(1);
+    expect(failedReplay.attested).toBe(0);
+    expect(failedReplay.failed).toBe(1);
     expect(outbox[0].status).toBe('failed');
     expect(outbox[0].attempts).toBe(1);
     expect(outbox[0].last_error).toContain('HTTP 503');
-    expect(outbox[0].next_retry_at).toBeTruthy();
+    expect(workItems[0].status).toBe('complete');
 
-    // 2. Make outbox entry due and replay via cron helper -> succeeds with Idempotency-Key and marks attested
+    // 3. Make outbox entry due again and replay via cron helper -> succeeds and marks attested
     outbox[0].next_retry_at = new Date(Date.now() - 60_000).toISOString();
     fetchSpy.mockResolvedValueOnce(
       new Response(JSON.stringify({ status: 'attested', attestation: { id: 'att-replayed' } }), {
@@ -584,11 +611,18 @@ describe('TASK-TRK-MINT-OUTBOX-RETRY-QUEUE: Durable Outbox & Retry Attestation',
     (supabaseAdmin as any).schema = mem.client.schema;
     vi.mocked(supabaseAdmin.from).mockImplementation(mem.client.from);
 
-    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
-      new Response(JSON.stringify({ status: 'attested', attestation: { id: 'att-cron' } }), {
-        status: 200,
-      })
-    );
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: MockChain) => {
+      const u = String(url);
+      if (u.endsWith('/api/v1/mint/health')) {
+        return new Response(JSON.stringify({ status: 'ok' }), { status: 200 });
+      }
+      if (u.endsWith('/api/v1/mint/attest')) {
+        return new Response(JSON.stringify({ status: 'attested', attestation: { id: 'att-cron' } }), {
+          status: 200,
+        });
+      }
+      return new Response(JSON.stringify({ error: 'unexpected' }), { status: 404 });
+    });
 
     const res200 = await cronRetryPOST(
       new NextRequest('http://localhost:3000/api/cron/mint-outbox-retry', {
@@ -604,6 +638,102 @@ describe('TASK-TRK-MINT-OUTBOX-RETRY-QUEUE: Durable Outbox & Retry Attestation',
       attested: 1,
       failed: 0,
     });
+    expect(body.warmup).toMatchObject({ warmed: true });
+    expect(fetchSpy).toHaveBeenCalledWith(
+      'https://bounty.sunshade.icu/api/v1/mint/health',
+      expect.objectContaining({ redirect: 'manual' })
+    );
+  });
+
+  it('sweepOrphanedPendingMints re-enqueues pending items missing outbox rows and skips covered ones', async () => {
+    const orphanItem = {
+      id: 'item-orphan-1',
+      tenant_id: 'tenant-1',
+      project_id: 'proj-1',
+      status: 'complete',
+      metadata: { commit_sha: 'commit-aaaa1111', mint_status: 'pending' },
+      updated_at: '2026-12-15T00:00:00.000Z',
+    };
+    const coveredItem = {
+      id: 'item-covered-1',
+      tenant_id: 'tenant-1',
+      project_id: 'proj-1',
+      status: 'complete',
+      metadata: { commit_sha: 'commit-bbbb2222', mint_status: 'pending' },
+      updated_at: '2026-12-15T00:00:00.000Z',
+    };
+    const terminalItem = {
+      id: 'item-terminal-1',
+      tenant_id: 'tenant-1',
+      project_id: 'proj-1',
+      status: 'complete',
+      metadata: { commit_sha: 'commit-cccc3333', mint_status: 'skipped' },
+      updated_at: '2026-12-15T00:00:00.000Z',
+    };
+
+    const { client, outbox } = makeInMemorySupabase({
+      workItems: [orphanItem, coveredItem, terminalItem],
+      outbox: [
+        {
+          id: 'outbox-covered',
+          work_item_id: 'item-covered-1',
+          tenant_id: 'tenant-1',
+          project_id: 'proj-1',
+          payload: {},
+          status: 'pending',
+          attempts: 0,
+          next_retry_at: new Date().toISOString(),
+        },
+      ],
+    });
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const sweep = await sweepOrphanedPendingMints(client);
+
+    // Only the orphaned pending item is re-enqueued; terminal states and covered rows untouched
+    expect(sweep.scanned).toBe(2);
+    expect(sweep.reenqueued).toBe(1);
+    expect(sweep.results).toEqual([{ work_item_id: 'item-orphan-1', status: 'reenqueued' }]);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    const orphanRow = outbox.find((r) => r.work_item_id === 'item-orphan-1');
+    expect(orphanRow).toBeTruthy();
+    expect(orphanRow.status).toBe('pending');
+    expect(orphanRow.attempts).toBe(0);
+    expect(new Date(orphanRow.next_retry_at).getTime()).toBeLessThanOrEqual(Date.now());
+
+    // Pre-existing row for the covered item is untouched (no duplicate upsert side effects)
+    const coveredRows = outbox.filter((r) => r.work_item_id === 'item-covered-1');
+    expect(coveredRows).toHaveLength(1);
+    expect(outbox.find((r) => r.work_item_id === 'item-terminal-1')).toBeUndefined();
+  });
+
+  it('enqueueMintAttestation upserts a due pending row without consuming attempts or contacting the engine', async () => {
+    const item: WorkItemWithProjectMode = {
+      id: 'item-enqueue-1',
+      tenant_id: 'tenant-1',
+      project_id: 'proj-1',
+      item_type: 'task',
+      status: 'complete',
+      assignee: 'tympollack',
+      project_ledger_mode: 'standard_workspace',
+      metadata: { story_points: 2, commit_sha: 'commit-dddd4444' },
+      updated_at: '2026-12-15T00:00:00.000Z',
+    };
+    const { client, outbox } = makeInMemorySupabase({ workItems: [item] });
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const res = await enqueueMintAttestation(client, item);
+    expect(res.status).toBe('pending');
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(outbox).toHaveLength(1);
+    expect(outbox[0]).toMatchObject({ work_item_id: 'item-enqueue-1', status: 'pending', attempts: 0 });
+
+    // Re-enqueue is idempotent-ish: same row key, still no attempts consumed
+    const resAgain = await enqueueMintAttestation(client, item);
+    expect(resAgain.status).toBe('pending');
+    expect(outbox).toHaveLength(1);
+    expect(outbox[0].attempts).toBe(0);
   });
 
   it('renders Retry Mint button in WorkItemInspectorDrawer for failed mints and hides it in read-only mode', async () => {
