@@ -350,6 +350,19 @@ export function computeNextRetryAt(attempts: number, now: Date = new Date()): st
   return new Date(now.getTime() + delayMs).toISOString();
 }
 
+/**
+ * Attempts cap for mint outbox retries. Under the exponential backoff above,
+ * 12 attempts span roughly two to three days of retrying. Beyond the cap the
+ * row transitions to terminal failure (`failed` with null next_retry_at, the
+ * same representation used for parked rows) and is never picked up by the
+ * drain again; manual retry remains the resurrection path.
+ */
+export const MINT_OUTBOX_MAX_ATTEMPTS = 12;
+
+export function isMintOutboxTerminal(attempts: number): boolean {
+  return attempts >= MINT_OUTBOX_MAX_ATTEMPTS;
+}
+
 function isMissingOutboxTableError(err: any): boolean {
   if (!err) return false;
   const code = String(err.code || '');
@@ -508,11 +521,14 @@ async function finalizeMintOutboxFailure(
   if (!table || typeof table.update !== 'function') return null;
 
   const now = new Date();
+  const terminal = isMintOutboxTerminal(attempts);
   let updateQuery: any = table.update({
     status: 'failed',
-    last_error: errorMessage,
+    last_error: terminal
+      ? `Terminal after ${attempts} attempts: ${errorMessage}`
+      : errorMessage,
     attempts,
-    next_retry_at: computeNextRetryAt(attempts, now),
+    next_retry_at: terminal ? null : computeNextRetryAt(attempts, now),
     updated_at: now.toISOString(),
   });
   if (typeof updateQuery?.eq === 'function') {

@@ -28,6 +28,7 @@
   },
   "dependencies": {
     "@digitalcanopy/analytics": "^0.3.0",
+    "@digitalcanopy/email": "^0.2.0",
     "@digitalcanopy/health": "^0.2.1",
     "@digitalcanopy/security": "^0.2.0",
     "@digitalcanopy/supabase": "^0.3.0",

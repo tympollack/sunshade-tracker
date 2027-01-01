@@ -190,6 +190,31 @@ export async function retryWorkItemMintAttestation(params: {
   }
 
   try {
+    // Manual retry re-arms the automatic retry budget: a human intervening
+    // restarts the attempts counter, so rows that hit the terminal cap can
+    // resurrect instead of re-terminalizing on their next failure.
+    try {
+      const trackerClient =
+        typeof supabaseClient?.schema === 'function'
+          ? supabaseClient.schema('tracker') || supabaseClient
+          : supabaseClient;
+      const outboxTable: any = trackerClient?.from?.('mint_attestation_outbox');
+      if (outboxTable && typeof outboxTable.update === 'function') {
+        const nowIso = new Date().toISOString();
+        let resetQuery: any = outboxTable.update({
+          attempts: 0,
+          next_retry_at: nowIso,
+          updated_at: nowIso,
+        });
+        if (typeof resetQuery?.eq === 'function') {
+          resetQuery = resetQuery.eq('work_item_id', item.id);
+        }
+        await resetQuery;
+      }
+    } catch {
+      // A missing outbox row or reset failure must not block the retry.
+    }
+
     const mintResult: any = await attestAndMintEfficiencyYield(
       supabaseClient,
       {
