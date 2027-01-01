@@ -390,6 +390,73 @@ describe('TASK-TRK-MINT-OUTBOX-RETRY-QUEUE: Durable Outbox & Retry Attestation',
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
+  it('terminalizes rows that reach the attempts cap with next_retry_at null and no further retries', async () => {
+    const item: WorkItemWithProjectMode = {
+      id: 'item-cap-1',
+      tenant_id: 'tenant-1',
+      project_id: 'proj-1',
+      item_type: 'task',
+      status: 'complete',
+      assignee: 'tympollack',
+      project_ledger_mode: 'standard_workspace',
+      metadata: { story_points: 1, complexity: 1, commit_sha: 'commit-capped01', mint_status: 'failed', mint_error: 'HTTP 503' },
+      updated_at: '2026-12-15T00:00:00.000Z',
+    };
+
+    const { client, outbox } = makeInMemorySupabase({
+      workItems: [item],
+      projects: [
+        {
+          id: 'proj-1',
+          settings: {
+            statuses: [{ id: 'complete', label: 'Complete', color: '#22c55e', order: 4, is_completed: true }],
+          },
+        },
+      ],
+      outbox: [
+        {
+          id: 'outbox-cap',
+          work_item_id: 'item-cap-1',
+          tenant_id: 'tenant-1',
+          project_id: 'proj-1',
+          payload: {
+            work_item_id: 'item-cap-1',
+            tenant_id: 'tenant-1',
+            project_id: 'proj-1',
+            artifact_type: 'commit_sha',
+            artifact_ref: 'commit-capped01',
+          },
+          status: 'failed',
+          attempts: 11,
+          next_retry_at: new Date(Date.now() - 10_000).toISOString(),
+          last_error: 'HTTP 503',
+        },
+      ],
+    });
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: 'still down' }), { status: 503 })
+    );
+
+    const replay = await replayDueMintOutboxEntries(client);
+    expect(replay.processed).toBe(1);
+    expect(replay.failed).toBe(1);
+
+    // The twelfth failure is terminal: attempts stop consuming the automatic
+    // retry budget and the row no longer becomes due.
+    expect(outbox[0].attempts).toBe(12);
+    expect(outbox[0].next_retry_at).toBeNull();
+    expect(outbox[0].last_error).toContain('Terminal after 12 attempts');
+    expect(outbox[0].status).toBe('failed');
+
+    // A terminal row is never leased again even when nothing else is in flight.
+    fetchSpy.mockClear();
+    const secondReplay = await replayDueMintOutboxEntries(client);
+    expect(secondReplay.processed).toBe(0);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
   it('skips soft-deleted work items during outbox replay', async () => {
     const { client, outbox } = makeInMemorySupabase({
       outbox: [

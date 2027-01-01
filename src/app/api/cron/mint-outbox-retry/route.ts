@@ -1,9 +1,10 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest, NextResponse, after } from 'next/server';
 import { supabaseAdmin } from '@/lib/db';
 import {
   replayDueMintOutboxEntries,
   sweepOrphanedPendingMints,
 } from '@/lib/services/efficiencyMintBridge';
+import { sendMintOutcomeNotifications } from '@/lib/services/mintOutcomeNotifications';
 
 // Asynchronous batch drain: warm-up budget + per-item attestation must fit the
 // serverless execution window. Rows not processed in one invocation stay due
@@ -83,6 +84,18 @@ export async function POST(req: NextRequest) {
       limit,
       timeoutMs: CRON_ATTEST_TIMEOUT_MS,
     });
+
+    // Outcome emails ride the trailing invocation window rather than the
+    // response path: large batches already run near the execution budget,
+    // and delivery problems must never surface as drain failures. after()
+    // throws outside the Next.js request lifecycle (unit tests invoke the
+    // handler directly), so fall back to a detached promise there.
+    const notificationWork = sendMintOutcomeNotifications(supabaseAdmin, summary.results);
+    try {
+      after(notificationWork);
+    } catch {
+      void notificationWork;
+    }
 
     return NextResponse.json({
       success: true,
