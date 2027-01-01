@@ -1,5 +1,10 @@
 import { createHash } from 'crypto';
 import { createEmailClient, type EmailClient } from '@digitalcanopy/email';
+import {
+  getTenantMemberRecipients,
+  type RecipientResolutionClient,
+  type TenantRecipientResolver,
+} from '@/lib/notifications';
 
 /**
  * Mint outcome email notifications.
@@ -29,13 +34,29 @@ export interface MintOutcomeNotificationSummary {
   skippedReason?: string;
 }
 
-// The real Supabase client is deeply generic and structural typing cannot
-// satisfy its chained query builder; the escape hatch is consolidated in
-// these aliases. Proper typing is tracked in STORY-TRK-LINT-BURNDOWN.
-/* eslint-disable @typescript-eslint/no-explicit-any */
-type SupabaseClientLike = any;
-type QueryRow = any;
-/* eslint-enable @typescript-eslint/no-explicit-any */
+/* --------------------------------------------------------------------------
+ * Narrow structural typing of the Supabase surface this module consumes.
+ * The real client is deeply generic; rather than weakening this module with
+ * `any`, the exact query shapes are declared here and the untyped boundary
+ * is adapted once in `asOutcomeClient`.
+ * ------------------------------------------------------------------------ */
+
+interface QueryError {
+  message: string;
+}
+
+interface QueryResult<T> {
+  data: T[] | null;
+  error: QueryError | null;
+}
+
+interface FilteredQuery<T> extends PromiseLike<QueryResult<T>> {
+  in(column: string, values: string[]): FilteredQuery<T>;
+}
+
+interface TableQuery<T> {
+  select(columns: string): FilteredQuery<T>;
+}
 
 interface OutboxRowState {
   work_item_id: string;
@@ -44,21 +65,60 @@ interface OutboxRowState {
   next_retry_at: string | null;
 }
 
+interface WorkItemRow {
+  id: string;
+  title: string | null;
+  external_ref_id: string | null;
+  assignee: string | null;
+  project_id: string | null;
+  tenant_id: string | null;
+}
+
+interface SlugRow {
+  id: string;
+  slug: string | null;
+}
+
+interface LedgerAmountRow {
+  amount: number | null;
+  metadata: { work_item_id?: string } | null;
+}
+
+interface TrackerTables {
+  mint_attestation_outbox: OutboxRowState;
+  work_items: WorkItemRow;
+  projects: SlugRow;
+  tenants: SlugRow;
+}
+
+interface PublicTables {
+  hub_tokens_ledger: LedgerAmountRow;
+}
+
+interface SchemaQuerier<Tables> {
+  from<K extends keyof Tables & string>(table: K): TableQuery<Tables[K]>;
+}
+
+/** The minimal client shape the notification pass depends on. */
+export interface MintOutcomeClient extends RecipientResolutionClient {
+  schema(schema: 'tracker'): SchemaQuerier<TrackerTables>;
+  schema(schema: 'public'): SchemaQuerier<PublicTables>;
+}
+
+/**
+ * Adapts the fully-generic Supabase service client to the narrow structural
+ * shape above. This is the single untyped boundary in the module: the runtime
+ * query chains genuinely conform to these shapes, but the client's generics
+ * cannot express per-table row types without generated database types.
+ */
+export function asOutcomeClient(client: unknown): MintOutcomeClient {
+  return client as MintOutcomeClient;
+}
+
 interface NotifiableOutcome {
   workItemId: string;
   kind: 'success' | 'first_failure';
   attempts: number;
-}
-
-function getSchemaClient(supabaseClient: SupabaseClientLike, schema: 'public' | 'tracker'): SupabaseClientLike {
-  if (typeof supabaseClient?.schema === 'function') {
-    try {
-      return supabaseClient.schema(schema) || supabaseClient;
-    } catch {
-      return supabaseClient;
-    }
-  }
-  return supabaseClient;
 }
 
 function resolveEmailClient(): EmailClient | null {
@@ -72,6 +132,205 @@ function resolveEmailClient(): EmailClient | null {
       'SunShade Tracker <notifications@sunshade.icu>',
   });
 }
+
+/**
+ * Inspects the outbox rows a drain batch just processed, classifies the
+ * notification-worthy outcomes, and sends per-recipient rollup emails.
+ * Designed to be fire-and-forget: never throws, never blocks the drain
+ * response on email delivery problems.
+ */
+export async function sendMintOutcomeNotifications(
+  supabaseClient: MintOutcomeClient,
+  results: MintOutcomeDrainEntry[],
+  deps?: {
+    emailClient?: EmailClient | null;
+    resolverFactory?: (
+      tenantId: string,
+      client: MintOutcomeClient
+    ) => Promise<TenantRecipientResolver>;
+  }
+): Promise<MintOutcomeNotificationSummary> {
+  const summary: MintOutcomeNotificationSummary = {
+    candidates: 0,
+    recipients: 0,
+    sent: 0,
+    failures: 0,
+  };
+  try {
+    if (!Array.isArray(results) || results.length === 0) return summary;
+
+    const emailClient = deps?.emailClient !== undefined ? deps.emailClient : resolveEmailClient();
+    if (!emailClient) {
+      summary.skippedReason = 'email_not_configured';
+      return summary;
+    }
+
+    const candidateIds = results
+      .filter((r) => r && typeof r.work_item_id === 'string' && r.status !== 'skipped')
+      .map((r) => r.work_item_id);
+    if (candidateIds.length === 0) return summary;
+
+    const trackerClient = supabaseClient.schema('tracker');
+
+    // Current outbox state is the single source of truth for classification:
+    // attempts carries both the first-failure signal (=== 1) and the recovery
+    // signal (> 1 at attestation).
+    const { data: outboxRows } = await trackerClient
+      .from('mint_attestation_outbox')
+      .select('work_item_id, status, attempts, next_retry_at')
+      .in('work_item_id', candidateIds);
+    const rowByItem = new Map<string, OutboxRowState>(
+      (outboxRows || []).map((r) => [r.work_item_id, r])
+    );
+
+    const outcomes: NotifiableOutcome[] = [];
+    for (const entry of results) {
+      const row = rowByItem.get(entry.work_item_id);
+      if (!row) continue;
+      const attempts = Number(row.attempts) || 0;
+      if (entry.status === 'attested') {
+        outcomes.push({ workItemId: entry.work_item_id, kind: 'success', attempts });
+      } else if (
+        entry.status !== 'already_attested' &&
+        entry.status !== 'skipped' &&
+        row.status === 'failed' &&
+        attempts === 1
+      ) {
+        outcomes.push({ workItemId: entry.work_item_id, kind: 'first_failure', attempts });
+      }
+    }
+    summary.candidates = outcomes.length;
+    if (outcomes.length === 0) return summary;
+
+    const { data: items } = await trackerClient
+      .from('work_items')
+      .select('id, title, external_ref_id, assignee, project_id, tenant_id')
+      .in('id', outcomes.map((o) => o.workItemId));
+    const itemById = new Map<string, WorkItemRow>((items || []).map((i) => [i.id, i]));
+
+    // Amounts are enhancement, not substance: ledger lookup failure degrades
+    // to count-only emails rather than blocking notification.
+    const amountByItem = new Map<string, number>();
+    const successIds = outcomes.filter((o) => o.kind === 'success').map((o) => o.workItemId);
+    if (successIds.length > 0) {
+      try {
+        const { data: ledgerRows } = await supabaseClient
+          .schema('public')
+          .from('hub_tokens_ledger')
+          .select('amount, metadata')
+          .in('metadata->>work_item_id', successIds);
+        for (const row of ledgerRows || []) {
+          const itemId = row.metadata?.work_item_id;
+          const amount = Number(row.amount);
+          if (itemId && Number.isFinite(amount)) {
+            amountByItem.set(itemId, (amountByItem.get(itemId) || 0) + amount);
+          }
+        }
+      } catch {
+        // Amount enrichment is best-effort.
+      }
+    }
+
+    // Project/tenant slugs for deep links, batch-loaded once.
+    const projectIds = [
+      ...new Set(
+        [...itemById.values()].map((i) => i.project_id).filter((v): v is string => Boolean(v))
+      ),
+    ];
+    const tenantIds = [
+      ...new Set(
+        [...itemById.values()].map((i) => i.tenant_id).filter((v): v is string => Boolean(v))
+      ),
+    ];
+    const projectSlugById = new Map<string, string>();
+    const tenantSlugById = new Map<string, string>();
+    try {
+      if (projectIds.length > 0) {
+        const { data: projects } = await trackerClient
+          .from('projects')
+          .select('id, slug')
+          .in('id', projectIds);
+        for (const p of projects || []) {
+          if (p.id && p.slug) projectSlugById.set(p.id, p.slug);
+        }
+      }
+      if (tenantIds.length > 0) {
+        const { data: tenants } = await trackerClient
+          .from('tenants')
+          .select('id, slug')
+          .in('id', tenantIds);
+        for (const t of tenants || []) {
+          if (t.id && t.slug) tenantSlugById.set(t.id, t.slug);
+        }
+      }
+    } catch {
+      // Deep links degrade to the app root.
+    }
+
+    const appBase = (process.env.NEXT_PUBLIC_APP_URL || 'https://track.sunshade.icu').replace(/\/+$/, '');
+    const linkFor = (item: WorkItemRow | undefined): string => {
+      const tSlug = item?.tenant_id ? tenantSlugById.get(item.tenant_id!) : undefined;
+      const pSlug = item?.project_id ? projectSlugById.get(item.project_id!) : undefined;
+      return tSlug && pSlug ? `${appBase}/${tSlug}/${pSlug}` : appBase;
+    };
+
+    // Recipient resolution through the tenant member roster — the same
+    // mechanism assignment notifications use — which carries emails and
+    // suppresses ambiguous matches. One roster load per tenant per batch.
+    const factory =
+      deps?.resolverFactory ||
+      ((tenantId: string) => getTenantMemberRecipients(tenantId, supabaseClient));
+    const resolverByTenant = new Map<string, TenantRecipientResolver>();
+    const outcomeTenants = [
+      ...new Set(
+        outcomes
+          .map((o) => itemById.get(o.workItemId)?.tenant_id)
+          .filter((v): v is string => typeof v === 'string' && v.length > 0)
+      ),
+    ];
+    for (const tenantId of outcomeTenants) {
+      try {
+        resolverByTenant.set(tenantId, await factory(tenantId, supabaseClient));
+      } catch {
+        // A tenant whose roster fails to load drops its outcomes silently.
+      }
+    }
+
+    const recipientByWorkItem = new Map<string, { userId: string; email: string }>();
+    for (const outcome of outcomes) {
+      const item = itemById.get(outcome.workItemId);
+      if (!item?.tenant_id) continue;
+      const resolver = resolverByTenant.get(item.tenant_id);
+      if (!resolver) continue;
+      // NOTE: work_items has no durable assignee_id column yet — the identity
+      // is the display-name assignee, resolved through the tenant roster.
+      // When the durable-identity migration lands, prefer it here.
+      const identity =
+        typeof item.assignee === 'string' && item.assignee.length > 0 ? item.assignee : null;
+      if (!identity) continue;
+      const resolved = resolver.resolve(identity);
+      if (resolved?.email) {
+        recipientByWorkItem.set(outcome.workItemId, { userId: resolved.id, email: resolved.email });
+      }
+    }
+    summary.recipients = new Set([...recipientByWorkItem.values()].map((r) => r.userId)).size;
+    if (recipientByWorkItem.size === 0) return summary;
+
+    // Group per recipient, split by outcome kind: at most one success rollup
+    // and one first-failure rollup per user per batch.
+    const grouped = new Map<
+      string,
+      { success: NotifiableOutcome[]; first_failure: NotifiableOutcome[] }
+    >();
+    const emailByUser = new Map<string, string>();
+    for (const outcome of outcomes) {
+      const recipient = recipientByWorkItem.get(outcome.workItemId);
+      if (!recipient) continue;
+      emailByUser.set(recipient.userId, recipient.email);
+      if (!grouped.has(recipient.userId))
+        grouped.set(recipient.userId, { success: [], first_failure: [] });
+      grouped.get(recipient.userId)![outcome.kind].push(outcome);
+    }
 
 function escapeHtml(str: string): string {
   return String(str ?? '')
@@ -108,173 +367,6 @@ function buildEmailShell(title: string, bodyHtml: string): string {
 </html>`;
 }
 
-async function resolveRecipientEmails(
-  supabaseClient: SupabaseClientLike,
-  userIds: string[]
-): Promise<Map<string, string>> {
-  const resolved = new Map<string, string>();
-  const admin = supabaseClient?.auth?.admin;
-  if (!admin || typeof admin.getUserById !== 'function') return resolved;
-  for (const userId of userIds) {
-    try {
-      const { data, error } = await admin.getUserById(userId);
-      const email = data?.user?.email;
-      if (!error && typeof email === 'string' && email.includes('@')) {
-        resolved.set(userId, email);
-      }
-    } catch {
-      // Unresolvable recipients are dropped from the batch silently.
-    }
-  }
-  return resolved;
-}
-
-/**
- * Inspects the outbox rows a drain batch just processed, classifies the
- * notification-worthy outcomes, and sends per-recipient rollup emails.
- * Designed to be fire-and-forget: never throws, never blocks the drain
- * response on email delivery problems.
- */
-export async function sendMintOutcomeNotifications(
-  supabaseClient: SupabaseClientLike,
-  results: MintOutcomeDrainEntry[],
-  deps?: { emailClient?: EmailClient | null }
-): Promise<MintOutcomeNotificationSummary> {
-  const summary: MintOutcomeNotificationSummary = {
-    candidates: 0,
-    recipients: 0,
-    sent: 0,
-    failures: 0,
-  };
-  try {
-    if (!Array.isArray(results) || results.length === 0) return summary;
-
-    const emailClient = deps?.emailClient !== undefined ? deps.emailClient : resolveEmailClient();
-    if (!emailClient) {
-      summary.skippedReason = 'email_not_configured';
-      return summary;
-    }
-
-    const candidateIds = results
-      .filter((r) => r && typeof r.work_item_id === 'string' && r.status !== 'skipped')
-      .map((r) => r.work_item_id);
-    if (candidateIds.length === 0) return summary;
-
-    const trackerClient = getSchemaClient(supabaseClient, 'tracker');
-    const outboxTable = trackerClient?.from?.('mint_attestation_outbox');
-    const workItemsTable = trackerClient?.from?.('work_items');
-    if (!outboxTable?.select || !workItemsTable?.select) return summary;
-
-    // Current outbox state is the single source of truth for classification:
-    // attempts carries both the first-failure signal (=== 1) and the recovery
-    // signal (> 1 at attestation).
-    const { data: outboxRows } = await outboxTable
-      .select('work_item_id, status, attempts, next_retry_at')
-      .in('work_item_id', candidateIds);
-    const rowByItem = new Map<string, OutboxRowState>(
-      (Array.isArray(outboxRows) ? outboxRows : []).map((r: QueryRow) => [r.work_item_id, r])
-    );
-
-    const outcomes: NotifiableOutcome[] = [];
-    for (const entry of results) {
-      const row = rowByItem.get(entry.work_item_id);
-      if (!row) continue;
-      const attempts = Number(row.attempts) || 0;
-      if (entry.status === 'attested') {
-        outcomes.push({ workItemId: entry.work_item_id, kind: 'success', attempts });
-      } else if (
-        entry.status !== 'already_attested' &&
-        entry.status !== 'skipped' &&
-        row.status === 'failed' &&
-        attempts === 1
-      ) {
-        outcomes.push({ workItemId: entry.work_item_id, kind: 'first_failure', attempts });
-      }
-    }
-    summary.candidates = outcomes.length;
-    if (outcomes.length === 0) return summary;
-
-    const { data: items } = await workItemsTable
-      .select('id, title, external_ref_id, assignee_id, project_id, tenant_id')
-      .in('id', outcomes.map((o) => o.workItemId));
-    const itemById = new Map<string, QueryRow>((Array.isArray(items) ? items : []).map((i: QueryRow) => [i.id, i]));
-
-    // Amounts are enhancement, not substance: ledger lookup failure degrades
-    // to count-only emails rather than blocking notification.
-    const amountByItem = new Map<string, number>();
-    const successIds = outcomes.filter((o) => o.kind === 'success').map((o) => o.workItemId);
-    if (successIds.length > 0) {
-      try {
-        const publicClient = getSchemaClient(supabaseClient, 'public');
-        const ledgerTable = publicClient?.from?.('hub_tokens_ledger');
-        if (ledgerTable?.select) {
-          const { data: ledgerRows } = await ledgerTable
-            .select('amount, metadata')
-            .in('metadata->>work_item_id', successIds);
-          for (const row of Array.isArray(ledgerRows) ? ledgerRows : []) {
-            const itemId = (row as QueryRow)?.metadata?.work_item_id;
-            const amount = Number((row as QueryRow)?.amount);
-            if (itemId && Number.isFinite(amount)) {
-              amountByItem.set(itemId, (amountByItem.get(itemId) || 0) + amount);
-            }
-          }
-        }
-      } catch {
-        // Amount enrichment is best-effort.
-      }
-    }
-
-    // Project/tenant slugs for deep links, batch-loaded once.
-    const projectIds = [...new Set([...itemById.values()].map((i) => i.project_id).filter(Boolean))];
-    const tenantIds = [...new Set([...itemById.values()].map((i) => i.tenant_id).filter(Boolean))];
-    const projectSlugById = new Map<string, string>();
-    const tenantSlugById = new Map<string, string>();
-    try {
-      const projectsTable = trackerClient?.from?.('projects');
-      if (projectsTable?.select && projectIds.length > 0) {
-        const { data: projects } = await projectsTable.select('id, slug').in('id', projectIds);
-        for (const p of Array.isArray(projects) ? projects : []) {
-          if (p?.id && p?.slug) projectSlugById.set(p.id, p.slug);
-        }
-      }
-      const tenantsTable = trackerClient?.from?.('tenants');
-      if (tenantsTable?.select && tenantIds.length > 0) {
-        const { data: tenants } = await tenantsTable.select('id, slug').in('id', tenantIds);
-        for (const t of Array.isArray(tenants) ? tenants : []) {
-          if (t?.id && t?.slug) tenantSlugById.set(t.id, t.slug);
-        }
-      }
-    } catch {
-      // Deep links degrade to the app root.
-    }
-
-    const appBase = (process.env.NEXT_PUBLIC_APP_URL || 'https://track.sunshade.icu').replace(/\/+$/, '');
-    const linkFor = (item: QueryRow): string => {
-      const tSlug = tenantSlugById.get(item?.tenant_id);
-      const pSlug = projectSlugById.get(item?.project_id);
-      return tSlug && pSlug ? `${appBase}/${tSlug}/${pSlug}` : appBase;
-    };
-
-    // Group per recipient, split by outcome kind: at most one success rollup
-    // and one first-failure rollup per user per batch.
-    const userIds = [...new Set(
-      outcomes
-        .map((o) => itemById.get(o.workItemId)?.assignee_id)
-        .filter((v): v is string => typeof v === 'string' && v.length > 0)
-    )];
-    const emailByUser = await resolveRecipientEmails(supabaseClient, userIds);
-    summary.recipients = emailByUser.size;
-    if (emailByUser.size === 0) return summary;
-
-    const grouped = new Map<string, { success: NotifiableOutcome[]; first_failure: NotifiableOutcome[] }>();
-    for (const outcome of outcomes) {
-      const item = itemById.get(outcome.workItemId);
-      const assignee = item?.assignee_id;
-      if (!assignee || !emailByUser.has(assignee)) continue;
-      if (!grouped.has(assignee)) grouped.set(assignee, { success: [], first_failure: [] });
-      grouped.get(assignee)![outcome.kind].push(outcome);
-    }
-
     for (const [userId, group] of grouped) {
       const email = emailByUser.get(userId)!;
       for (const kind of ['success', 'first_failure'] as const) {
@@ -282,9 +374,9 @@ export async function sendMintOutcomeNotifications(
         if (list.length === 0) continue;
         try {
           const lines = list.map((outcome) => {
-            const item = itemById.get(outcome.workItemId) || {};
-            const title = item.title || 'Untitled work item';
-            const ref = item.external_ref_id ? ` [${item.external_ref_id}]` : '';
+            const item = itemById.get(outcome.workItemId);
+            const title = item?.title || 'Untitled work item';
+            const ref = item?.external_ref_id ? ` [${item.external_ref_id}]` : '';
             const amount = kind === 'success' ? formatSht(amountByItem.get(outcome.workItemId)) : '';
             const recovered = kind === 'success' && outcome.attempts > 1;
             return { title, ref, amount, recovered, link: linkFor(item) };
