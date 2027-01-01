@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import type { EmailClient } from '@digitalcanopy/email';
 import { sendMintOutcomeNotifications } from '@/lib/services/mintOutcomeNotifications';
 
 // Supabase mock chains in these tests are loosely typed by design: the real
@@ -15,13 +16,25 @@ interface FixtureItem {
   tenant_id?: string;
 }
 
+interface FixtureOutboxRow {
+  work_item_id: string;
+  status: string;
+  attempts: number;
+  next_retry_at: string | null;
+}
+
+interface FixtureLedgerRow {
+  amount: number;
+  metadata: { work_item_id: string };
+}
+
 function buildSupabaseMock(options: {
-  outboxRows: any[];
+  outboxRows: FixtureOutboxRow[];
   items: FixtureItem[];
-  ledgerRows?: any[];
+  ledgerRows?: FixtureLedgerRow[];
   userEmails?: Record<string, string>;
 }) {
-  const tableData: Record<string, any[]> = {
+  const tableData: Record<string, unknown[]> = {
     mint_attestation_outbox: options.outboxRows,
     work_items: options.items,
     hub_tokens_ledger: options.ledgerRows || [],
@@ -77,7 +90,7 @@ describe('sendMintOutcomeNotifications', () => {
     const summary = await sendMintOutcomeNotifications(
       supabase,
       [{ work_item_id: 'w1', status: 'attested' }],
-      { emailClient: emailClient as any }
+      { emailClient: emailClient as unknown as EmailClient }
     );
 
     expect(summary.sent).toBe(1);
@@ -100,7 +113,7 @@ describe('sendMintOutcomeNotifications', () => {
     const emailClient = buildEmailClient();
 
     await sendMintOutcomeNotifications(supabase, [{ work_item_id: 'w1', status: 'attested' }], {
-      emailClient: emailClient as any,
+      emailClient: emailClient as unknown as EmailClient,
     });
 
     const call = emailClient.sendTransactional.mock.calls[0][0];
@@ -132,7 +145,7 @@ describe('sendMintOutcomeNotifications', () => {
         { work_item_id: 'w1', status: 'attested' },
         { work_item_id: 'w2', status: 'attested' },
       ],
-      { emailClient: emailClient as any }
+      { emailClient: emailClient as unknown as EmailClient }
     );
 
     expect(emailClient.sendTransactional).toHaveBeenCalledTimes(1);
@@ -152,7 +165,7 @@ describe('sendMintOutcomeNotifications', () => {
     const emailClient = buildEmailClient();
 
     await sendMintOutcomeNotifications(supabase, [{ work_item_id: 'w1', status: 'failed' }], {
-      emailClient: emailClient as any,
+      emailClient: emailClient as unknown as EmailClient,
     });
 
     expect(emailClient.sendTransactional).toHaveBeenCalledTimes(1);
@@ -173,7 +186,7 @@ describe('sendMintOutcomeNotifications', () => {
     const summary = await sendMintOutcomeNotifications(
       supabase,
       [{ work_item_id: 'w1', status: 'failed' }],
-      { emailClient: emailClient as any }
+      { emailClient: emailClient as unknown as EmailClient }
     );
 
     expect(emailClient.sendTransactional).not.toHaveBeenCalled();
@@ -189,7 +202,7 @@ describe('sendMintOutcomeNotifications', () => {
     const emailClient = buildEmailClient();
 
     await sendMintOutcomeNotifications(supabase, [{ work_item_id: 'w1', status: 'failed' }], {
-      emailClient: emailClient as any,
+      emailClient: emailClient as unknown as EmailClient,
     });
 
     expect(emailClient.sendTransactional).not.toHaveBeenCalled();
@@ -215,7 +228,7 @@ describe('sendMintOutcomeNotifications', () => {
         { work_item_id: 'w1', status: 'attested' },
         { work_item_id: 'w2', status: 'attested' },
       ],
-      { emailClient: emailClient as any }
+      { emailClient: emailClient as unknown as EmailClient }
     );
 
     expect(emailClient.sendTransactional).not.toHaveBeenCalled();
@@ -252,7 +265,7 @@ describe('sendMintOutcomeNotifications', () => {
     const summary = await sendMintOutcomeNotifications(
       broken,
       [{ work_item_id: 'w1', status: 'attested' }],
-      { emailClient: emailClient as any }
+      { emailClient: emailClient as unknown as EmailClient }
     );
 
     expect(summary.sent).toBe(0);
@@ -267,7 +280,7 @@ describe('sendMintOutcomeNotifications', () => {
     const emailClient = buildEmailClient();
 
     await sendMintOutcomeNotifications(supabase, [{ work_item_id: 'w1', status: 'attested' }], {
-      emailClient: emailClient as any,
+      emailClient: emailClient as unknown as EmailClient,
     });
 
     const call = emailClient.sendTransactional.mock.calls[0][0];

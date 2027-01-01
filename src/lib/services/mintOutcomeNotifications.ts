@@ -29,6 +29,14 @@ export interface MintOutcomeNotificationSummary {
   skippedReason?: string;
 }
 
+// The real Supabase client is deeply generic and structural typing cannot
+// satisfy its chained query builder; the escape hatch is consolidated in
+// these aliases. Proper typing is tracked in STORY-TRK-LINT-BURNDOWN.
+/* eslint-disable @typescript-eslint/no-explicit-any */
+type SupabaseClientLike = any;
+type QueryRow = any;
+/* eslint-enable @typescript-eslint/no-explicit-any */
+
 interface OutboxRowState {
   work_item_id: string;
   status: string | null;
@@ -42,7 +50,7 @@ interface NotifiableOutcome {
   attempts: number;
 }
 
-function getSchemaClient(supabaseClient: any, schema: 'public' | 'tracker'): any {
+function getSchemaClient(supabaseClient: SupabaseClientLike, schema: 'public' | 'tracker'): SupabaseClientLike {
   if (typeof supabaseClient?.schema === 'function') {
     try {
       return supabaseClient.schema(schema) || supabaseClient;
@@ -101,7 +109,7 @@ function buildEmailShell(title: string, bodyHtml: string): string {
 }
 
 async function resolveRecipientEmails(
-  supabaseClient: any,
+  supabaseClient: SupabaseClientLike,
   userIds: string[]
 ): Promise<Map<string, string>> {
   const resolved = new Map<string, string>();
@@ -128,7 +136,7 @@ async function resolveRecipientEmails(
  * response on email delivery problems.
  */
 export async function sendMintOutcomeNotifications(
-  supabaseClient: any,
+  supabaseClient: SupabaseClientLike,
   results: MintOutcomeDrainEntry[],
   deps?: { emailClient?: EmailClient | null }
 ): Promise<MintOutcomeNotificationSummary> {
@@ -164,7 +172,7 @@ export async function sendMintOutcomeNotifications(
       .select('work_item_id, status, attempts, next_retry_at')
       .in('work_item_id', candidateIds);
     const rowByItem = new Map<string, OutboxRowState>(
-      (Array.isArray(outboxRows) ? outboxRows : []).map((r: any) => [r.work_item_id, r])
+      (Array.isArray(outboxRows) ? outboxRows : []).map((r: QueryRow) => [r.work_item_id, r])
     );
 
     const outcomes: NotifiableOutcome[] = [];
@@ -189,7 +197,7 @@ export async function sendMintOutcomeNotifications(
     const { data: items } = await workItemsTable
       .select('id, title, external_ref_id, assignee_id, project_id, tenant_id')
       .in('id', outcomes.map((o) => o.workItemId));
-    const itemById = new Map<string, any>((Array.isArray(items) ? items : []).map((i: any) => [i.id, i]));
+    const itemById = new Map<string, QueryRow>((Array.isArray(items) ? items : []).map((i: QueryRow) => [i.id, i]));
 
     // Amounts are enhancement, not substance: ledger lookup failure degrades
     // to count-only emails rather than blocking notification.
@@ -204,8 +212,8 @@ export async function sendMintOutcomeNotifications(
             .select('amount, metadata')
             .in('metadata->>work_item_id', successIds);
           for (const row of Array.isArray(ledgerRows) ? ledgerRows : []) {
-            const itemId = (row as any)?.metadata?.work_item_id;
-            const amount = Number((row as any)?.amount);
+            const itemId = (row as QueryRow)?.metadata?.work_item_id;
+            const amount = Number((row as QueryRow)?.amount);
             if (itemId && Number.isFinite(amount)) {
               amountByItem.set(itemId, (amountByItem.get(itemId) || 0) + amount);
             }
@@ -241,7 +249,7 @@ export async function sendMintOutcomeNotifications(
     }
 
     const appBase = (process.env.NEXT_PUBLIC_APP_URL || 'https://track.sunshade.icu').replace(/\/+$/, '');
-    const linkFor = (item: any): string => {
+    const linkFor = (item: QueryRow): string => {
       const tSlug = tenantSlugById.get(item?.tenant_id);
       const pSlug = projectSlugById.get(item?.project_id);
       return tSlug && pSlug ? `${appBase}/${tSlug}/${pSlug}` : appBase;
@@ -352,7 +360,7 @@ export async function sendMintOutcomeNotifications(
           } else {
             summary.failures++;
           }
-        } catch (err: any) {
+        } catch (err: unknown) {
           summary.failures++;
           console.warn(
             '[mint-notifications] dispatch failed for recipient:',
@@ -362,7 +370,7 @@ export async function sendMintOutcomeNotifications(
       }
     }
     return summary;
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.warn(
       '[mint-notifications] notification pass failed:',
       err instanceof Error ? err.message : err
