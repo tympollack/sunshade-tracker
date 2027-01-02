@@ -1,0 +1,344 @@
+name: Ecosystem Health Sweep
+
+on:
+  schedule:
+    # Sundays at 18:00 UTC
+    - cron: '0 18 * * 0'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build ingest payloads without POSTing to SunShade Tracker'
+        required: false
+        type: boolean
+        default: false
+      target_branch:
+        description: 'Branch to check out across ecosystem repositories'
+        required: false
+        type: string
+        default: 'staging'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ecosystem-health-sweep
+  cancel-in-progress: false
+
+jobs:
+  node-ts-sweep:
+    name: Sweep (${{ matrix.repo }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        repo:
+          - sunshade-tracker
+          - sunshade-hub-ui
+          - hub-admin-gateway
+          - sunshade-links
+          - sunshade-syndication
+          - sunshade-maps
+          - cozy
+          - valerie
+          - patchwork
+          - makerverse
+          - sunshade-packages
+    steps:
+      - name: Checkout ${{ matrix.repo }}
+        uses: actions/checkout@v7
+        with:
+          repository: tympollack/${{ matrix.repo }}
+          ref: ${{ inputs.target_branch || 'staging' }}
+          token: ${{ secrets.ECOSYSTEM_REPO_PAT || github.token }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Run Health Checks
+        id: checks
+        shell: bash
+        env:
+          REPO_NAME: ${{ matrix.repo }}
+        run: |
+          set +e
+          REPORT_FILE="${RUNNER_TEMP}/health-${REPO_NAME}.log"
+          : > "$REPORT_FILE"
+          FAILED_CHECKS=""
+
+          echo "=== npm ci --dry-run ===" >> "$REPORT_FILE"
+          if [ -f package-lock.json ]; then
+            npm ci --dry-run >> "$REPORT_FILE" 2>&1
+            if [ $? -ne 0 ]; then
+              FAILED_CHECKS="${FAILED_CHECKS}npm-ci-dry-run,"
+            fi
+          else
+            echo "No package-lock.json present; skipped." >> "$REPORT_FILE"
+          fi
+
+          echo "" >> "$REPORT_FILE"
+          echo "=== npm audit --audit-level=high ===" >> "$REPORT_FILE"
+          if [ -f package-lock.json ]; then
+            npm audit --audit-level=high >> "$REPORT_FILE" 2>&1
+            if [ $? -ne 0 ]; then
+              FAILED_CHECKS="${FAILED_CHECKS}npm-audit,"
+            fi
+          else
+            echo "No package-lock.json present; skipped." >> "$REPORT_FILE"
+          fi
+
+          echo "" >> "$REPORT_FILE"
+          echo "=== npx knip ===" >> "$REPORT_FILE"
+          if [ -f package.json ]; then
+            npx --yes knip --no-progress >> "$REPORT_FILE" 2>&1
+            if [ $? -ne 0 ]; then
+              FAILED_CHECKS="${FAILED_CHECKS}knip,"
+            fi
+          else
+            echo "No package.json present; skipped." >> "$REPORT_FILE"
+          fi
+
+          echo "" >> "$REPORT_FILE"
+          echo "=== npx tsc --noEmit ===" >> "$REPORT_FILE"
+          if [ -f tsconfig.json ]; then
+            if [ -f package-lock.json ]; then
+              npm ci --ignore-scripts >> "$REPORT_FILE" 2>&1
+            fi
+            npx tsc --noEmit >> "$REPORT_FILE" 2>&1
+            if [ $? -ne 0 ]; then
+              FAILED_CHECKS="${FAILED_CHECKS}tsc,"
+            fi
+          else
+            echo "No tsconfig.json present; skipped." >> "$REPORT_FILE"
+          fi
+
+          FAILED_CHECKS="${FAILED_CHECKS%,}"
+          echo "failed_checks=${FAILED_CHECKS}" >> "$GITHUB_OUTPUT"
+          echo "report_file=${REPORT_FILE}" >> "$GITHUB_OUTPUT"
+          if [ -n "$FAILED_CHECKS" ]; then
+            echo "has_failures=true" >> "$GITHUB_OUTPUT"
+            echo "Detected failing checks for ${REPO_NAME}: ${FAILED_CHECKS}"
+          else
+            echo "has_failures=false" >> "$GITHUB_OUTPUT"
+            echo "All checks passed for ${REPO_NAME}."
+          fi
+          exit 0
+
+      - name: Build and Ingest Maintenance Card
+        if: steps.checks.outputs.has_failures == 'true'
+        shell: bash
+        env:
+          REPO_NAME: ${{ matrix.repo }}
+          FAILED_CHECKS: ${{ steps.checks.outputs.failed_checks }}
+          REPORT_FILE: ${{ steps.checks.outputs.report_file }}
+          SUNSHADE_TRACKER_TOKEN: ${{ secrets.SUNSHADE_TRACKER_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+        run: |
+          PAYLOAD_FILE="${RUNNER_TEMP}/maint-${REPO_NAME}.json"
+          export PAYLOAD_FILE
+          node -e '
+            const fs = require("fs");
+            const repo = process.env.REPO_NAME;
+            const failed = (process.env.FAILED_CHECKS || "health-sweep").split(",").filter(Boolean);
+            const rawLog = process.env.REPORT_FILE && fs.existsSync(process.env.REPORT_FILE)
+              ? fs.readFileSync(process.env.REPORT_FILE, "utf8")
+              : "No report log available.";
+
+            const token = process.env.SUNSHADE_TRACKER_TOKEN || "";
+            const redact = (input) => {
+              let s = input;
+              if (token.length >= 6) s = s.split(token).join("[REDACTED_TRACKER_TOKEN]");
+              return s
+                .replace(/(?:ghp_[A-Za-z0-9_]{30,}|github_pat_[A-Za-z0-9_]{30,})/g, "[REDACTED_GITHUB_TOKEN]")
+                .replace(/(?:tk_live_[a-z0-9_]{16,}|tk_test_[a-z0-9_]{16,})/g, "[REDACTED_TRACKER_KEY]")
+                .replace(/(?:Bearer\s+)[A-Za-z0-9_.-]{16,}/gi, "Bearer [REDACTED]")
+                .replace(/(?:password|secret|token|api_key|apikey|private_key)["\s:=]+(?!(?:\[REDACTED))[^\s",;}\]]{6,}/gi, (m) => {
+                  return m.split(/["\s:=]+/)[0] + ": \"[REDACTED]\"";
+                })
+                .replace(/[^\x09\x0A\x0D\x20-\x7E]/g, "?");
+            };
+
+            const now = new Date();
+            const utc = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+            const dayNum = utc.getUTCDay() || 7;
+            utc.setUTCDate(utc.getUTCDate() + 4 - dayNum);
+            const yearStart = new Date(Date.UTC(utc.getUTCFullYear(), 0, 1));
+            const weekNo = Math.ceil((((utc - yearStart) / 86400000) + 1) / 7);
+            const weekTag = String(utc.getUTCFullYear()) + "-" + String(weekNo).padStart(2, "0");
+            const safeRepo = repo.toUpperCase().replace(/[^A-Z0-9]+/g, "-");
+            const refId = "MAINT-" + safeRepo + "-" + weekTag;
+
+            const excerpt = redact(rawLog).split("\n").slice(-80).join("\n");
+            const payload = {
+              project_slug: "sunshade-tracker",
+              items: [
+                {
+                  external_ref_id: refId,
+                  item_type: "task",
+                  status: "not_started",
+                  title: "Weekly Health Sweep Failures in " + repo + " (" + weekTag + ")",
+                  description: "Automated weekly health sweep detected failing checks: " + failed.join(", ") + ".\n\n```\n" + excerpt + "\n```",
+                  metadata: {
+                    priority: failed.includes("tsc") || failed.includes("npm-audit") ? "High" : "Medium",
+                    complexity: 2,
+                    story_points: 2,
+                    target_repo: repo,
+                    failed_checks: failed,
+                    sweep_week: weekTag,
+                    auto_generated: true,
+                    visibility: "internal"
+                  }
+                }
+              ]
+            };
+            fs.writeFileSync(process.env.PAYLOAD_FILE, JSON.stringify(payload, null, 2));
+          '
+
+          if [ "$DRY_RUN" = "true" ] || [ -z "$SUNSHADE_TRACKER_TOKEN" ]; then
+            echo "Dry-run mode or missing SUNSHADE_TRACKER_TOKEN; printing payload only."
+            cat "$PAYLOAD_FILE"
+            exit 0
+          fi
+
+          curl --fail-with-body -s -X POST "https://track.sunshade.icu/api/v1/items/ingest" \
+            -H "Authorization: Bearer ${SUNSHADE_TRACKER_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d @"$PAYLOAD_FILE"
+
+  db-platform-sweep:
+    name: Sweep (sunshade-db-platform)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout sunshade-db-platform
+        uses: actions/checkout@v7
+        with:
+          repository: tympollack/sunshade-db-platform
+          ref: ${{ inputs.target_branch || 'staging' }}
+          token: ${{ secrets.ECOSYSTEM_REPO_PAT || github.token }}
+
+      - name: Audit SQL Migrations for RLS and Plaintext Secrets
+        id: sql_audit
+        shell: bash
+        run: |
+          REPORT_FILE="${RUNNER_TEMP}/health-sunshade-db-platform.log"
+          export REPORT_FILE
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const dir = path.join(process.cwd(), "supabase", "migrations");
+            const findings = [];
+            if (fs.existsSync(dir)) {
+              const files = fs.readdirSync(dir).filter((f) => f.endsWith(".sql")).sort();
+              const secretPatterns = [
+                { label: "github_token", re: /\b(?:ghp_[A-Za-z0-9_]{30,}|github_pat_[A-Za-z0-9_]{30,})\b/ },
+                { label: "tracker_key", re: /\b(?:tk_live_[a-z0-9_]{16,}|tk_test_[a-z0-9_]{16,})\b/ },
+                { label: "jwt_literal", re: /\beyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}\b/ },
+                { label: "stripe_live_key", re: /\bsk_live_[A-Za-z0-9]{16,}\b/ },
+                { label: "aws_access_key", re: /\bAKIA[0-9A-Z]{16}\b/ }
+              ];
+              const rlsEnabled = new Set();
+              const createdTables = [];
+              for (const file of files) {
+                const raw = fs.readFileSync(path.join(dir, file), "utf8");
+                const lines = raw.split(/\r?\n/);
+                for (let i = 0; i < lines.length; i++) {
+                  const line = lines[i];
+                  if (/^\s*--/.test(line)) continue;
+                  for (const p of secretPatterns) {
+                    if (p.re.test(line)) {
+                      findings.push("SECRET(" + p.label + ") in " + file + ":" + (i + 1));
+                    }
+                  }
+                }
+                const cleaned = raw.replace(/--.*$/gm, "");
+                for (const m of cleaned.matchAll(/ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?([a-zA-Z0-9_."]+)\s+ENABLE\s+ROW\s+LEVEL\s+SECURITY/gi)) {
+                  rlsEnabled.add(m[1].replace(/"/g, "").toLowerCase());
+                }
+                for (const m of cleaned.matchAll(/CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-zA-Z0-9_."]+)/gi)) {
+                  const name = m[1].replace(/"/g, "").toLowerCase();
+                  if (!name.startsWith("pg_temp.")) {
+                    createdTables.push({ file, table: name });
+                  }
+                }
+              }
+              for (const entry of createdTables) {
+                const shortName = entry.table.includes(".") ? entry.table.split(".").pop() : entry.table;
+                if (!rlsEnabled.has(entry.table) && !rlsEnabled.has(shortName) && !rlsEnabled.has("public." + shortName)) {
+                  findings.push("MISSING_RLS for " + entry.table + " (created in " + entry.file + ")");
+                }
+              }
+            }
+            const report = findings.length > 0 ? findings.join("\n") : "No RLS or secret issues detected.";
+            fs.writeFileSync(process.env.REPORT_FILE, report);
+            const outPath = process.env.GITHUB_OUTPUT;
+            if (outPath) {
+              fs.appendFileSync(outPath, "has_failures=" + (findings.length > 0 ? "true" : "false") + "\n");
+              fs.appendFileSync(outPath, "finding_count=" + findings.length + "\n");
+              fs.appendFileSync(outPath, "report_file=" + process.env.REPORT_FILE + "\n");
+            }
+            console.log(report);
+          '
+
+      - name: Build and Ingest DB Maintenance Card
+        if: steps.sql_audit.outputs.has_failures == 'true'
+        shell: bash
+        env:
+          REPORT_FILE: ${{ steps.sql_audit.outputs.report_file }}
+          FINDING_COUNT: ${{ steps.sql_audit.outputs.finding_count }}
+          SUNSHADE_TRACKER_TOKEN: ${{ secrets.SUNSHADE_TRACKER_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+        run: |
+          PAYLOAD_FILE="${RUNNER_TEMP}/maint-sunshade-db-platform.json"
+          export PAYLOAD_FILE
+          node -e '
+            const fs = require("fs");
+            const rawReport = process.env.REPORT_FILE && fs.existsSync(process.env.REPORT_FILE)
+              ? fs.readFileSync(process.env.REPORT_FILE, "utf8")
+              : "No findings report available.";
+            const excerpt = rawReport.replace(/[^\x09\x0A\x0D\x20-\x7E]/g, "?").split("\n").slice(0, 80).join("\n");
+            const now = new Date();
+            const utc = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+            const dayNum = utc.getUTCDay() || 7;
+            utc.setUTCDate(utc.getUTCDate() + 4 - dayNum);
+            const yearStart = new Date(Date.UTC(utc.getUTCFullYear(), 0, 1));
+            const weekNo = Math.ceil((((utc - yearStart) / 86400000) + 1) / 7);
+            const weekTag = String(utc.getUTCFullYear()) + "-" + String(weekNo).padStart(2, "0");
+            const refId = "MAINT-SUNSHADE-DB-PLATFORM-" + weekTag;
+            const payload = {
+              project_slug: "sunshade-tracker",
+              items: [
+                {
+                  external_ref_id: refId,
+                  item_type: "task",
+                  status: "not_started",
+                  title: "Weekly DB Migration RLS & Secret Audit Findings (" + weekTag + ")",
+                  description: "Detected " + (process.env.FINDING_COUNT || "0") + " SQL migration audit findings.\n\n```\n" + excerpt + "\n```",
+                  metadata: {
+                    priority: "Critical",
+                    complexity: 2,
+                    story_points: 2,
+                    target_repo: "sunshade-db-platform",
+                    failed_checks: ["sql-rls-secret-audit"],
+                    sweep_week: weekTag,
+                    auto_generated: true,
+                    visibility: "internal"
+                  }
+                }
+              ]
+            };
+            fs.writeFileSync(process.env.PAYLOAD_FILE, JSON.stringify(payload, null, 2));
+          '
+
+          if [ "$DRY_RUN" = "true" ] || [ -z "$SUNSHADE_TRACKER_TOKEN" ]; then
+            echo "Dry-run mode or missing SUNSHADE_TRACKER_TOKEN; printing payload only."
+            cat "$PAYLOAD_FILE"
+            exit 0
+          fi
+
+          curl --fail-with-body -s -X POST "https://track.sunshade.icu/api/v1/items/ingest" \
+            -H "Authorization: Bearer ${SUNSHADE_TRACKER_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d @"$PAYLOAD_FILE"
