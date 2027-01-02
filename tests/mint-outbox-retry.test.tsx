@@ -56,10 +56,14 @@ function makeInMemorySupabase(initialState?: {
   outbox?: any[];
   workItems?: any[];
   projects?: any[];
+  tenantMembers?: Array<{ user_id: string; tenant_id: string }>;
+  authUsers?: Record<string, { email?: string; fullName?: string }>;
 }) {
   const outbox = [...(initialState?.outbox || [])];
   const workItems = [...(initialState?.workItems || [])];
   const projects = [...(initialState?.projects || [])];
+  const tenantMembers = [...(initialState?.tenantMembers || [])];
+  const authUsers = initialState?.authUsers || {};
 
   const makeTable = (table: string) => {
     if (table === 'mint_attestation_outbox') {
@@ -254,6 +258,23 @@ function makeInMemorySupabase(initialState?: {
       };
     }
 
+    if (table === 'tenant_members') {
+      return {
+        select: vi.fn(() => {
+          const filters: Array<(row: MockChain) => boolean> = [];
+          const chain: MockChain = {
+            eq: vi.fn((col: string, val: MockChain) => {
+              filters.push((r) => r[col] === val);
+              return chain;
+            }),
+            then: (resolve: MockChain) =>
+              resolve({ data: tenantMembers.filter((r) => filters.every((f) => f(r))), error: null }),
+          };
+          return chain;
+        }),
+      };
+    }
+
     return {};
   };
 
@@ -261,6 +282,24 @@ function makeInMemorySupabase(initialState?: {
     schema: vi.fn(() => client),
     from: vi.fn(makeTable),
     rpc: vi.fn(),
+    auth: {
+      admin: {
+        getUserById: vi.fn(async (userId: string) => {
+          const user = authUsers[userId];
+          if (!user) return { data: { user: null }, error: { message: 'not found' } };
+          return {
+            data: {
+              user: {
+                id: userId,
+                email: user.email,
+                user_metadata: { full_name: user.fullName, name: user.fullName },
+              },
+            },
+            error: null,
+          };
+        }),
+      },
+    },
   };
 
   return { client, outbox, workItems, projects };
@@ -455,6 +494,96 @@ describe('TASK-TRK-MINT-OUTBOX-RETRY-QUEUE: Durable Outbox & Retry Attestation',
     const secondReplay = await replayDueMintOutboxEntries(client);
     expect(secondReplay.processed).toBe(0);
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('resolves the display assignee to recipient_user_id through the tenant roster', async () => {
+    const item: WorkItemWithProjectMode = {
+      id: 'item-resolution-1',
+      // unique tenant id: the resolution cache is module-scoped, so this test
+      // must not share a tenant key with tests that resolve against empty rosters
+      tenant_id: 'tenant-resolution-pos',
+      project_id: 'proj-1',
+      item_type: 'task',
+      status: 'complete',
+      assignee: 'tympollack',
+      project_ledger_mode: 'standard_workspace',
+      metadata: {
+        story_points: 3,
+        complexity: 2,
+        commit_sha: 'commit-12345678',
+      },
+      updated_at: '2026-12-15T00:00:00.000Z',
+    };
+    const projectSettings: ProjectSettings = {
+      schema_version: '1.0',
+      custom_fields: [],
+      statuses: [{ id: 'complete', label: 'Complete', color: '#22c55e', order: 4, is_completed: true }],
+      hierarchy: [{ type: 'task', label: 'Task', color: '#34d399', level: 1, allowed_parents: [] }],
+    };
+
+    const { client, outbox } = makeInMemorySupabase({
+      workItems: [item],
+      projects: [{ id: 'proj-1', settings: projectSettings }],
+      tenantMembers: [{ user_id: 'u-tympollack', tenant_id: 'tenant-resolution-pos' }],
+      authUsers: {
+        'u-tympollack': { email: 'tympollack@example.com', fullName: 'Tym Pollack' },
+      },
+    });
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({ status: 'attested', attestation: { id: 'att-1' } }), { status: 200 })
+    );
+
+    const result = await attestAndMintEfficiencyYield(client, item, { projectSettings });
+
+    expect(result.status).toBe('attested');
+    expect(result.payload?.recipient_user_id).toBe('u-tympollack');
+    expect(outbox[0]?.payload?.recipient_user_id).toBe('u-tympollack');
+  });
+
+  it('mints to the ecosystem pool when the assignee matches no tenant member', async () => {
+    const item: WorkItemWithProjectMode = {
+      id: 'item-resolution-neg',
+      tenant_id: 'tenant-resolution-neg',
+      project_id: 'proj-1',
+      item_type: 'task',
+      status: 'complete',
+      assignee: 'unknown-person',
+      project_ledger_mode: 'standard_workspace',
+      metadata: {
+        story_points: 3,
+        complexity: 2,
+        commit_sha: 'commit-12345678',
+      },
+      updated_at: '2026-12-15T00:00:00.000Z',
+    };
+    const projectSettings: ProjectSettings = {
+      schema_version: '1.0',
+      custom_fields: [],
+      statuses: [{ id: 'complete', label: 'Complete', color: '#22c55e', order: 4, is_completed: true }],
+      hierarchy: [{ type: 'task', label: 'Task', color: '#34d399', level: 1, allowed_parents: [] }],
+    };
+
+    const { client } = makeInMemorySupabase({
+      workItems: [item],
+      projects: [{ id: 'proj-1', settings: projectSettings }],
+      tenantMembers: [{ user_id: 'u-tympollack', tenant_id: 'tenant-resolution-neg' }],
+      authUsers: {
+        'u-tympollack': { email: 'tympollack@example.com', fullName: 'Tym Pollack' },
+      },
+    });
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({ status: 'attested', attestation: { id: 'att-2' } }), { status: 200 })
+    );
+
+    const result = await attestAndMintEfficiencyYield(client, item, { projectSettings });
+
+    // resolution failing must not fail the mint — the fallback is the ecosystem pool
+    expect(result.status).toBe('attested');
+    expect(result.payload?.recipient_user_id).toBeNull();
   });
 
   it('skips soft-deleted work items during outbox replay', async () => {

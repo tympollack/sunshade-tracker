@@ -1,4 +1,5 @@
 import { hasVerifiableArtifactProof } from '@/lib/services/valueLedgerService';
+import { getTenantMemberRecipients } from '@/lib/notifications';
 import { isItemCompletedInSettings } from '@/lib/sprint-utils';
 import type { ProjectSettings } from '@/types/tracker';
 import type {
@@ -661,7 +662,10 @@ export async function enqueueMintAttestation(
     };
   }
 
-  const payload = buildBountyAttestationPayload(item, params);
+  const payload = buildBountyAttestationPayload(
+    await withResolvedMintRecipient(supabaseClient, item),
+    params
+  );
 
   const trackerClient = getSchemaClient(supabaseClient, 'tracker');
   const table = trackerClient?.from?.('mint_attestation_outbox');
@@ -747,6 +751,67 @@ export async function enqueueMintAttestation(
  * Attests a completed work item through the Bounty Engine gateway (`POST /api/v1/mint/attest`),
  * backed by a durable retry outbox in `tracker.mint_attestation_outbox`.
  */
+/**
+ * Recipient resolution for mint crediting. The display-name `assignee` is the
+ * only assignee identity that exists on work items today; resolution through
+ * the tenant member roster maps it to the durable member user id so rewards
+ * credit the person rather than silently falling back to the ecosystem pool.
+ *
+ * Rosters are cached per tenant for a few minutes: drain batches process many
+ * rows for the same tenant in one invocation, and warm serverless reuse stays
+ * within an acceptable staleness window for membership changes.
+ */
+const recipientResolverCache = new Map<
+  string,
+  { resolve: (identity: string | null | undefined) => { id: string } | null; expiresAt: number }
+>();
+const RECIPIENT_RESOLVER_TTL_MS = 5 * 60 * 1000;
+
+async function resolveMintRecipientUserId(
+  supabaseClient: Parameters<typeof getTenantMemberRecipients>[1],
+  tenantId: string | null | undefined,
+  assignee: string | null | undefined
+): Promise<string | null> {
+  if (!tenantId || !assignee) return null;
+  try {
+    const now = Date.now();
+    let cached = recipientResolverCache.get(tenantId);
+    if (!cached || cached.expiresAt < now) {
+      const recipients = await getTenantMemberRecipients(tenantId, supabaseClient);
+      if (recipients.loadComplete === false) {
+        // A partial roster must not be pinned: the next mint retries the load
+        // rather than misrouting rewards to the ecosystem pool for minutes.
+        const member = recipients.resolve(assignee);
+        return member ? member.id : null;
+      }
+      cached = { resolve: recipients.resolve, expiresAt: now + RECIPIENT_RESOLVER_TTL_MS };
+      recipientResolverCache.set(tenantId, cached);
+    }
+    const member = cached.resolve(assignee);
+    return member ? member.id : null;
+  } catch (err) {
+    console.warn('mint recipient resolution failed; falling back to ecosystem pool:', err);
+    return null;
+  }
+}
+
+/**
+ * Returns the item with a resolved durable recipient injected into
+ * `assignee_id` (the field the attestation payload binds to). Resolution can
+ * only improve crediting: when it fails or finds no match the item passes
+ * through untouched and the mint falls back to the ecosystem pool exactly as
+ * before.
+ */
+async function withResolvedMintRecipient(
+  supabaseClient: Parameters<typeof getTenantMemberRecipients>[1],
+  item: WorkItemWithProjectMode
+): Promise<WorkItemWithProjectMode> {
+  if (item.assignee_id) return item;
+  const recipientId = await resolveMintRecipientUserId(supabaseClient, item.tenant_id, item.assignee);
+  if (!recipientId) return item;
+  return { ...item, assignee_id: recipientId };
+}
+
 export async function attestAndMintEfficiencyYield(
   supabaseClient: any,
   item: WorkItemWithProjectMode,
@@ -786,7 +851,10 @@ export async function attestAndMintEfficiencyYield(
     };
   }
 
-  const payload = buildBountyAttestationPayload(item, params);
+  const payload = buildBountyAttestationPayload(
+    await withResolvedMintRecipient(supabaseClient, item),
+    params
+  );
   const outboxState = await prepareMintOutboxAttempt(supabaseClient, payload);
 
   if (outboxState.alreadyAttested) {

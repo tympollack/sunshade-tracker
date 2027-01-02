@@ -390,6 +390,49 @@ export interface ResolvedRecipient {
 
 export interface TenantRecipientResolver {
   resolve: (assignee: string | null | undefined) => ResolvedRecipient | null;
+  /**
+   * False when the tenant-membership query itself failed, meaning candidates
+   * may be incomplete. Callers that cache resolvers must not pin a partial
+   * roster — a later load may succeed.
+   */
+  loadComplete: boolean;
+}
+
+/**
+ * Minimal structural client surface tenant-member resolution depends on.
+ * Declared precisely so callers with narrower or differently-typed clients
+ * can use the resolver without `any` adaptation.
+ */
+export interface RecipientResolutionClient {
+  from(table: 'tenant_members'): {
+    select(columns: 'user_id'): {
+      eq(
+        column: 'tenant_id',
+        tenantId: string
+      ): PromiseLike<{
+        data: Array<{ user_id: string }> | null;
+        error: { message: string } | null;
+      }>;
+    };
+  };
+  auth?: {
+    admin?: {
+      getUserById(userId: string): Promise<{
+        data: {
+          user: {
+            id: string;
+            email?: string;
+            user_metadata?: {
+              full_name?: string;
+              name?: string;
+              notification_preferences?: Partial<NotificationPreferences>;
+            };
+          } | null;
+        };
+        error: { message: string } | null;
+      }>;
+    };
+  };
 }
 
 /**
@@ -397,8 +440,17 @@ export interface TenantRecipientResolver {
  * an in-memory resolver. Useful for bulk mutations to avoid per-item database trips.
  */
 export async function getTenantMemberRecipients(
-  tenantId: string
+  tenantId: string,
+  client?: RecipientResolutionClient
 ): Promise<TenantRecipientResolver> {
+  // supabaseAdmin genuinely satisfies the resolution surface, but its type is
+  // the fully-generic Supabase client: structurally comparing it against the
+  // narrow interface explodes type-instantiation depth (TS2589). This is a
+  // documented width adaptation at the client boundary, not a type hole —
+  // every member used below is declared in RecipientResolutionClient.
+  const dbClient: RecipientResolutionClient =
+    client || (supabaseAdmin as unknown as RecipientResolutionClient);
+  let loadComplete = true;
   const candidates: Array<{
     id: string;
     email?: string;
@@ -408,18 +460,20 @@ export async function getTenantMemberRecipients(
   }> = [];
 
   try {
-    const membersTable: any = supabaseAdmin.from('tenant_members');
+    const membersTable = dbClient.from('tenant_members');
     if (membersTable && typeof membersTable.select === 'function') {
-      const { data: members } = await membersTable
+      const { data: members, error: membersError } = await membersTable
         .select('user_id')
         .eq('tenant_id', tenantId);
+
+      if (membersError) loadComplete = false;
 
       if (Array.isArray(members) && members.length > 0) {
         for (const m of members) {
           if (!m?.user_id) continue;
           try {
-            if (typeof (supabaseAdmin as any).auth?.admin?.getUserById === 'function') {
-              const { data } = await (supabaseAdmin as any).auth.admin.getUserById(m.user_id);
+            if (typeof dbClient.auth?.admin?.getUserById === 'function') {
+              const { data } = await dbClient.auth.admin.getUserById(m.user_id);
               if (data?.user) {
                 const u = data.user;
                 const userMeta = u.user_metadata || {};
@@ -449,13 +503,18 @@ export async function getTenantMemberRecipients(
         }
       }
     }
-  } catch (err: any) {
-    console.warn('[tracker:notifications] Failed to fetch tenant members for recipient resolution:', err?.message || err);
+  } catch (err: unknown) {
+    loadComplete = false;
+    console.warn(
+      '[tracker:notifications] Failed to fetch tenant members for recipient resolution:',
+      err instanceof Error ? err.message : err
+    );
   }
 
   const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
   return {
+    loadComplete,
     resolve: (assignee: string | null | undefined): ResolvedRecipient | null => {
       if (!assignee || typeof assignee !== 'string') return null;
       const clean = assignee.trim();
@@ -490,7 +549,35 @@ export async function getTenantMemberRecipients(
         };
       }
 
-      // 3. Exact full_name or name match
+      // 3. Canonical display match — the value the workspace roster publishes
+      // (and the assignee picker saves): fullName, else name, else email
+      // prefix. This tier precedes alias matching so a hidden alias on one
+      // member can never redirect an identity that canonically belongs to
+      // another. Duplicate canonical matches suppress delivery rather than
+      // guessing.
+      const canonicalOf = (c: {
+        fullName?: string;
+        name?: string;
+        email?: string;
+      }): string | null =>
+        (c.fullName || c.name || (c.email ? c.email.split('@')[0] : '') || '').toLowerCase() || null;
+      const matchingCanonical = candidates.filter((c) => canonicalOf(c) === cleanLower);
+      if (matchingCanonical.length === 1) {
+        const c = matchingCanonical[0];
+        return {
+          id: c.id,
+          email: c.email,
+          notification_preferences: c.notification_preferences,
+        };
+      }
+      if (matchingCanonical.length > 1) {
+        console.warn(
+          `[tracker:notifications] Ambiguous canonical display match for "${clean}" (${matchingCanonical.length} candidates). Suppressing delivery to avoid misdirected notifications.`
+        );
+        return null;
+      }
+
+      // 4. Alias tiers — exact full_name or name match on non-canonical fields
       const matchingByName = candidates.filter(
         (c) =>
           (c.fullName && c.fullName.toLowerCase() === cleanLower) ||
@@ -510,7 +597,7 @@ export async function getTenantMemberRecipients(
         return null;
       }
 
-      // 4. "Me (...)" inner name/handle match
+      // 5. "Me (...)" inner name/handle match
       if (innerMe) {
         const innerLower = innerMe.toLowerCase();
         const byInner = candidates.find(
@@ -529,7 +616,7 @@ export async function getTenantMemberRecipients(
         }
       }
 
-      // 5. Email prefix match (e.g. "tym" for "tym@example.com")
+      // 6. Email prefix match (e.g. "tym" for "tym@example.com")
       const matchingByPrefix = candidates.filter(
         (c) => c.email && c.email.split('@')[0].toLowerCase() === cleanLower
       );
@@ -547,7 +634,7 @@ export async function getTenantMemberRecipients(
         return null;
       }
 
-      // 6. Fallback if assignee is already a valid UUID
+      // 7. Fallback if assignee is already a valid UUID
       if (UUID_REGEX.test(clean)) {
         return {
           id: clean,
