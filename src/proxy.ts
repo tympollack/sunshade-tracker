@@ -128,6 +128,9 @@ export async function proxy(request: NextRequest) {
 
   // Allow unauthenticated access strictly to the public bounties board route: /:tenantSlug/bounties
   const isBountiesRoute = /^\/[^/]+\/bounties\/?$/.test(pathname);
+  // Allow unauthenticated access strictly to token-less public transparency routes:
+  // /public/:tenantSlug/:projectSlug and /public/:tenantSlug/efficiency
+  const isPublicTransparencyRoute = /^\/public\/[^/]+\/[^/]+\/?$/.test(pathname);
 
   const isPublicRoute =
     pathname === '/' ||
@@ -136,6 +139,7 @@ export async function proxy(request: NextRequest) {
     pathname.startsWith('/docs/') ||
     isDemoGuestRoute ||
     isBountiesRoute ||
+    isPublicTransparencyRoute ||
     pathname.startsWith('/login') ||
     pathname.startsWith('/auth/') ||
     pathname.startsWith('/api/') || // All API routes handle their own auth (dual: session or API key)
