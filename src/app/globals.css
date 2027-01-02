@@ -173,3 +173,18 @@ body {
   }
 }
 
+/* ==========================================================================
+   Print / PDF Single-Page Statement Styling (TASK-TRK-CIVIC-DIVIDEND-STATEMENT)
+   ========================================================================== */
+@media print {
+  @page {
+    margin: 0.5in;
+  }
+  html,
+  body {
+    height: auto !important;
+    background: #ffffff !important;
+    color: #0f172a !important;
+  }
+}
+
