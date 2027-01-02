@@ -19,6 +19,23 @@ export interface SprintRecord {
   id: string;
   name: string;
   status?: string;
+  is_active?: boolean;
+  is_current?: boolean;
+}
+
+export interface ProjectStatusDef {
+  id?: string;
+  label?: string;
+  is_completed?: boolean;
+  lifecycle_category?: string;
+}
+
+export interface ProjectSettingsLite {
+  statuses?: ProjectStatusDef[];
+  completed_statuses?: string[];
+  sprint_metrics?: {
+    completed_statuses?: string[];
+  };
 }
 
 export interface PullSprintOptions {
@@ -28,17 +45,24 @@ export interface PullSprintOptions {
   capacity?: number;
   dryRun?: boolean;
   strict?: boolean;
+  allowMidSprint?: boolean;
   projectSlug?: string;
+  projectSettings?: ProjectSettingsLite;
 }
 
 export interface PullSprintPlan {
   fromSprint: string;
+  sourceSprintId: string | null;
   toSprint: string;
   targetSprintId: string | null;
+  targetSprintStatus: string | null;
   storyRefs: string[];
   itemsToMove: TrackerWorkItem[];
   skippedCompleteItems: TrackerWorkItem[];
   missingRefs: string[];
+  outOfSourceRefs: string[];
+  blockedActiveIntakeRefs: string[];
+  validationErrors: string[];
   totalLeafPoints: number;
   executionPoints: number;
   managementPoints: number;
@@ -56,7 +80,7 @@ export interface PullSprintPlan {
   };
 }
 
-const COMPLETED_STATUSES = new Set([
+const DEFAULT_COMPLETED_STATUSES = new Set([
   'done',
   'closed',
   'complete',
@@ -72,19 +96,107 @@ const COMPLETED_STATUSES = new Set([
   'live',
 ]);
 
-function isCompletedStatus(status?: string | null): boolean {
+/**
+ * Project-aware completion check matching `src/lib/sprint-utils.ts:isItemCompletedInSettings`.
+ */
+export function isCompletedInSettings(
+  status?: string | null,
+  settings?: ProjectSettingsLite
+): boolean {
   if (!status) return false;
-  return COMPLETED_STATUSES.has(String(status).toLowerCase().trim());
+  const normalized = String(status).toLowerCase().trim();
+  if (!normalized) return false;
+
+  if (Array.isArray(settings?.statuses) && settings.statuses.length > 0) {
+    const matched = settings.statuses.find(
+      (s) => s && typeof s.id === 'string' && s.id.toLowerCase().trim() === normalized
+    );
+    if (matched) {
+      if (matched.is_completed === false) return false;
+      if (matched.is_completed === true) return true;
+      if (typeof matched.lifecycle_category === 'string' && matched.lifecycle_category.trim()) {
+        return matched.lifecycle_category.toLowerCase().trim() === 'terminal';
+      }
+    }
+  }
+
+  const completedBuckets = [
+    ...(Array.isArray(settings?.completed_statuses) ? settings.completed_statuses : []),
+    ...(Array.isArray(settings?.sprint_metrics?.completed_statuses)
+      ? settings.sprint_metrics.completed_statuses
+      : []),
+  ];
+  if (
+    completedBuckets.some(
+      (s) => typeof s === 'string' && s.toLowerCase().trim() === normalized
+    )
+  ) {
+    return true;
+  }
+
+  const set = new Set(DEFAULT_COMPLETED_STATUSES);
+  if (Array.isArray(settings?.statuses)) {
+    for (const s of settings.statuses) {
+      const id = String(s.id || '').toLowerCase().trim();
+      const label = String(s.label || '').toLowerCase().trim();
+      const category = typeof s.lifecycle_category === 'string'
+        ? s.lifecycle_category.toLowerCase().trim()
+        : '';
+      if (s.is_completed === false || (s.is_completed === undefined && Boolean(category) && category !== 'terminal')) {
+        if (id) set.delete(id);
+        if (label) set.delete(label);
+      } else if (s.is_completed === true || category === 'terminal') {
+        if (id) set.add(id);
+        if (label) set.add(label);
+      }
+    }
+  }
+  return set.has(normalized);
+}
+
+/**
+ * Canonical sprint membership check matching `SprintRelationalService.buildHistoricalSummaryFromRows`:
+ * metadata sprint/sprint_id wins over stale relational sprint_id.
+ */
+export function isItemInSprint(
+  item: TrackerWorkItem,
+  sprint: { id?: string | null; name: string }
+): boolean {
+  const meta = item.metadata as Record<string, unknown> | null | undefined;
+  const metaSprint = typeof meta?.sprint === 'string' ? meta.sprint.trim() : '';
+  const metaSprintId = typeof meta?.sprint_id === 'string' ? meta.sprint_id.trim() : '';
+
+  if (metaSprint || metaSprintId) {
+    if (metaSprint && metaSprint.toLowerCase() === sprint.name.toLowerCase()) return true;
+    if (sprint.id && metaSprintId && metaSprintId === sprint.id) return true;
+    return false;
+  }
+
+  // Explicitly cleared metadata sprint keys mean backlog — never match stale sprint_id.
+  if (meta && ('sprint' in meta || 'sprint_id' in meta)) {
+    return false;
+  }
+
+  return Boolean(sprint.id && item.sprint_id && item.sprint_id === sprint.id);
 }
 
 function getStoryPoints(item: TrackerWorkItem): number {
-  const raw = item.metadata?.story_points;
+  const raw = item.metadata?.story_points ?? item.metadata?.points;
   if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
   if (typeof raw === 'string') {
     const parsed = Number(raw);
     if (Number.isFinite(parsed)) return parsed;
   }
   return 0;
+}
+
+function isSprintActive(sprint?: SprintRecord): boolean {
+  if (!sprint) return false;
+  return (
+    String(sprint.status || '').toLowerCase() === 'active' ||
+    Boolean(sprint.is_active) ||
+    Boolean(sprint.is_current)
+  );
 }
 
 function isManagementItem(item: TrackerWorkItem, parentMap: Map<string, TrackerWorkItem>): boolean {
@@ -110,8 +222,9 @@ function isManagementItem(item: TrackerWorkItem, parentMap: Map<string, TrackerW
 }
 
 /**
- * Pure planner that expands story refs into non-complete child tasks and computes
- * net leaf story points split across 80% execution vs. 20% management reserve.
+ * Pure planner that validates source/destination sprint membership, respects project-aware
+ * completion status, checks active-sprint intake constraints, expands stories to open
+ * descendants, and splits leaf story points between execution and management reserve.
  */
 export function buildPullSprintPlan(
   allItems: TrackerWorkItem[],
@@ -132,20 +245,38 @@ export function buildPullSprintPlan(
     }
   }
 
-  const targetSprint = sprints.find(
+  const sourceSprintRecord = sprints.find(
+    (s) => s.name.toLowerCase() === options.from.toLowerCase() || s.id === options.from
+  );
+  const targetSprintRecord = sprints.find(
     (s) => s.name.toLowerCase() === options.to.toLowerCase() || s.id === options.to
   );
-  const targetSprintId = targetSprint?.id ?? null;
+
+  const validationErrors: string[] = [];
+  if (!sourceSprintRecord) {
+    validationErrors.push(`Source sprint "${options.from}" could not be resolved from project sprint records.`);
+  }
+  if (!targetSprintRecord) {
+    validationErrors.push(`Destination sprint "${options.to}" could not be resolved from project sprint records.`);
+  }
+
+  const canonicalFrom = sourceSprintRecord?.name || options.from;
+  const canonicalTo = targetSprintRecord?.name || options.to;
+  const targetSprintId = targetSprintRecord?.id ?? null;
+  const sourceSprintId = sourceSprintRecord?.id ?? null;
+  const targetIsActive = isSprintActive(targetSprintRecord);
 
   const selectedIds = new Set<string>();
   const itemsToMove: TrackerWorkItem[] = [];
   const skippedCompleteItems: TrackerWorkItem[] = [];
   const missingRefs: string[] = [];
+  const outOfSourceRefs: string[] = [];
+  const blockedActiveIntakeRefs: string[] = [];
 
   const addItem = (item: TrackerWorkItem) => {
     if (selectedIds.has(item.id)) return;
     selectedIds.add(item.id);
-    if (isCompletedStatus(item.status)) {
+    if (isCompletedInSettings(item.status, options.projectSettings)) {
       skippedCompleteItems.push(item);
       return;
     }
@@ -161,7 +292,12 @@ export function buildPullSprintPlan(
       continue;
     }
 
-    // BFS expand descendants so stories pull all non-complete child tasks/subtasks.
+    if (sourceSprintRecord && !isItemInSprint(root, sourceSprintRecord)) {
+      outOfSourceRefs.push(ref);
+      continue;
+    }
+
+    // BFS expand descendants so eligible stories pull all non-complete child tasks/subtasks.
     const queue: TrackerWorkItem[] = [root];
     const seenSubtree = new Set<string>();
     while (queue.length > 0) {
@@ -173,6 +309,27 @@ export function buildPullSprintPlan(
       for (const child of children) {
         queue.push(child);
       }
+    }
+  }
+
+  if (outOfSourceRefs.length > 0) {
+    validationErrors.push(
+      `Requested reference(s) do not belong to source sprint "${canonicalFrom}": ${outOfSourceRefs.join(', ')}.`
+    );
+  }
+
+  if (targetIsActive) {
+    for (const item of itemsToMove) {
+      const hasPoints = getStoryPoints(item) > 0;
+      const alreadyMidSprint = Boolean(item.metadata?.added_mid_sprint);
+      if (hasPoints && !alreadyMidSprint && !options.allowMidSprint) {
+        blockedActiveIntakeRefs.push(item.external_ref_id || item.id);
+      }
+    }
+    if (blockedActiveIntakeRefs.length > 0) {
+      validationErrors.push(
+        `Active sprint "${canonicalTo}" locks estimated intake without added_mid_sprint flag (pass --allow-mid-sprint to opt in): ${blockedActiveIntakeRefs.join(', ')}.`
+      );
     }
   }
 
@@ -214,21 +371,29 @@ export function buildPullSprintPlan(
       sprint_id: targetSprintId,
       metadata: {
         ...(item.metadata || {}),
-        sprint: options.to,
+        sprint: canonicalTo,
         ...(targetSprintId ? { sprint_id: targetSprintId } : {}),
-        pulled_from_sprint: options.from,
+        pulled_from_sprint: canonicalFrom,
+        ...(targetIsActive && options.allowMidSprint && getStoryPoints(item) > 0
+          ? { added_mid_sprint: true }
+          : {}),
       },
     })),
   };
 
   return {
-    fromSprint: options.from,
-    toSprint: options.to,
+    fromSprint: canonicalFrom,
+    sourceSprintId,
+    toSprint: canonicalTo,
     targetSprintId,
+    targetSprintStatus: targetSprintRecord?.status ?? null,
     storyRefs: options.refs.map((r) => r.trim()).filter(Boolean),
     itemsToMove,
     skippedCompleteItems,
     missingRefs,
+    outOfSourceRefs,
+    blockedActiveIntakeRefs,
+    validationErrors,
     totalLeafPoints,
     executionPoints,
     managementPoints,
@@ -259,6 +424,9 @@ export function formatPullSprintSummary(plan: PullSprintPlan, dryRun: boolean): 
   if (plan.missingRefs.length > 0) {
     lines.push(`WARNING: Missing references not found: ${plan.missingRefs.join(', ')}`);
   }
+  for (const err of plan.validationErrors) {
+    lines.push(`ERROR: ${err}`);
+  }
 
   for (const item of plan.itemsToMove) {
     const label = item.external_ref_id || item.id;
@@ -277,15 +445,27 @@ export async function executePullSprint(
     ? `&tenant_slug=${encodeURIComponent(api.config.tenantSlug)}`
     : '';
 
-  const [itemsRes, sprintsRes] = await Promise.all([
+  const [itemsRes, sprintsRes, projectsRes] = await Promise.all([
     api.request(`/api/v1/items?project_slug=${encodeURIComponent(slug)}${tenantParam}&include_cold_archive=true`),
     api.request(`/api/v1/sprints?project_slug=${encodeURIComponent(slug)}${tenantParam}`),
+    api.request(`/api/v1/projects?${tenantParam.replace(/^&/, '')}`).catch(() => null),
   ]);
 
   const items: TrackerWorkItem[] = Array.isArray(itemsRes?.items) ? itemsRes.items : [];
   const sprints: SprintRecord[] = Array.isArray(sprintsRes?.sprints) ? sprintsRes.sprints : [];
+  const projectList = Array.isArray(projectsRes?.projects) ? projectsRes.projects : [];
+  const matchedProject = projectList.find((p: { slug?: string }) => p.slug === slug);
+  const projectSettings: ProjectSettingsLite | undefined =
+    options.projectSettings || matchedProject?.settings;
 
-  const plan = buildPullSprintPlan(items, sprints, options);
+  const plan = buildPullSprintPlan(items, sprints, {
+    ...options,
+    projectSettings,
+  });
+
+  if (plan.validationErrors.length > 0) {
+    throw new Error(plan.validationErrors.join(' '));
+  }
 
   if (options.strict && plan.exceedsCapacity) {
     throw new Error(
@@ -328,6 +508,7 @@ export function buildTrackerCliProgram(apiOverride?: SunshadeCliApi): Command {
     .option('--capacity <points>', 'Target sprint capacity in story points', (v) => Number(v))
     .option('--dry-run', 'Preview changes without mutating Tracker items', false)
     .option('--strict', 'Exit non-zero if pulled points exceed --capacity', false)
+    .option('--allow-mid-sprint', 'Mark estimated items entering an active sprint with added_mid_sprint', false)
     .option('--json', 'Output structured JSON')
     .action(async (cmdOpts) => {
       try {
@@ -353,6 +534,7 @@ export function buildTrackerCliProgram(apiOverride?: SunshadeCliApi): Command {
           capacity: cmdOpts.capacity,
           dryRun: Boolean(cmdOpts.dryRun),
           strict: Boolean(cmdOpts.strict),
+          allowMidSprint: Boolean(cmdOpts.allowMidSprint),
           projectSlug: globalOpts.project,
         });
 

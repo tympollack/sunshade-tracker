@@ -33,6 +33,7 @@ export interface HorizonWorkItem {
   sprint_id?: string | null;
   metadata?: {
     sprint?: string;
+    sprint_id?: string;
     priority?: string;
     wave?: string;
     story_points?: number | string;
@@ -105,6 +106,32 @@ function getWaveRank(wave?: string): number {
 }
 
 /**
+ * Canonical sprint membership resolver matching `SprintRelationalService`:
+ * when metadata carries a sprint name or ID, it is authoritative over a stale
+ * relational `sprint_id`. Explicitly cleared metadata keys indicate backlog.
+ */
+export function isItemInCanonicalSprint(
+  item: HorizonWorkItem,
+  sprint: { id?: string | null; name: string }
+): boolean {
+  const meta = item.metadata;
+  const metaSprint = typeof meta?.sprint === 'string' ? meta.sprint.trim() : '';
+  const metaSprintId = typeof meta?.sprint_id === 'string' ? meta.sprint_id.trim() : '';
+
+  if (metaSprint || metaSprintId) {
+    if (metaSprint && metaSprint.toLowerCase() === sprint.name.toLowerCase()) return true;
+    if (sprint.id && metaSprintId && metaSprintId === sprint.id) return true;
+    return false;
+  }
+
+  if (meta && ('sprint' in meta || 'sprint_id' in meta)) {
+    return false;
+  }
+
+  return Boolean(sprint.id && item.sprint_id && item.sprint_id === sprint.id);
+}
+
+/**
  * Determine whether a sprint is a quarterly holding / horizon pool rather than
  * a fixed-cadence execution sprint.
  */
@@ -118,17 +145,13 @@ export function isHorizonSprint(sprint: HorizonSprint): boolean {
   if (explicitType === 'execution') {
     return false;
   }
-  // Heuristic: "Sprint 2027-Q1" or "2027-Q1" without an "-S<n>" execution sprint suffix.
   const name = sprint.name.trim();
-  if (/^(?:sprint\s+)?\d{4}-Q[1-4]$/i.test(name)) {
-    return true;
-  }
-  return false;
+  return /^(?:sprint\s+)?\d{4}-Q[1-4]$/i.test(name);
 }
 
 /**
  * Compute trailing velocity strictly from completed execution sprints, excluding
- * horizon/quarterly holding pools.
+ * horizon/quarterly holding pools. Uses canonical sprint membership for fallback.
  */
 export function computeTrailingVelocity(
   sprints: HorizonSprint[],
@@ -160,7 +183,7 @@ export function computeTrailingVelocity(
 
     const completedPoints = items
       .filter((it) => {
-        const matchesSprint = it.sprint_id === sprint.id || it.metadata?.sprint === sprint.name;
+        const matchesSprint = isItemInCanonicalSprint(it, sprint);
         const isDone = COMPLETED_STATUSES.has(String(it.status || '').toLowerCase());
         const isLeaf = !parentIds.has(it.id);
         return matchesSprint && isDone && isLeaf;
@@ -179,9 +202,26 @@ export function computeTrailingVelocity(
   return { trailingSprintsUsed, trailingVelocity };
 }
 
+function compareHorizonItems(a: HorizonWorkItem, b: HorizonWorkItem): number {
+  const pA = PRIORITY_WEIGHTS[String(a.metadata?.priority || '').toLowerCase()] || 0;
+  const pB = PRIORITY_WEIGHTS[String(b.metadata?.priority || '').toLowerCase()] || 0;
+  if (pA !== pB) return pB - pA;
+
+  const wA = getWaveRank(a.metadata?.wave);
+  const wB = getWaveRank(b.metadata?.wave);
+  if (wA !== wB) return wA - wB;
+
+  const oA = typeof a.order_index === 'number' ? a.order_index : 999999;
+  const oB = typeof b.order_index === 'number' ? b.order_index : 999999;
+  if (oA !== oB) return oA - oB;
+
+  return String(a.external_ref_id || a.id).localeCompare(String(b.external_ref_id || b.id));
+}
+
 /**
- * Partition remaining `not_started` items in the source holding sprint into a
- * final-sprint pull list fitting within trailing velocity and a Q2 slide list.
+ * Partition remaining `not_started` items in the source holding sprint by movable
+ * root unit (keeping each story together with its open descendants so budget and
+ * scope match `buildPullSprintPlan` exactly) using leaf points per unit.
  */
 export function buildHorizonGateReport(
   sprints: HorizonSprint[],
@@ -203,48 +243,66 @@ export function buildHorizonGateReport(
   );
 
   const sourceRecord = sprints.find(
-    (s) => s.name.toLowerCase() === sourceSprint.toLowerCase()
+    (s) => s.name.toLowerCase() === sourceSprint.toLowerCase() || s.id === sourceSprint
   );
+  const canonicalSource = sourceRecord || { id: null, name: sourceSprint };
 
-  const remaining = items
-    .filter((it) => {
-      const inSource =
-        (sourceRecord && it.sprint_id === sourceRecord.id) ||
-        it.metadata?.sprint === sourceSprint;
-      const isNotStarted = String(it.status || '').toLowerCase() === 'not_started';
-      return inSource && isNotStarted;
-    })
-    .sort((a, b) => {
-      const pA = PRIORITY_WEIGHTS[String(a.metadata?.priority || '').toLowerCase()] || 0;
-      const pB = PRIORITY_WEIGHTS[String(b.metadata?.priority || '').toLowerCase()] || 0;
-      if (pA !== pB) return pB - pA;
+  const remainingItems = items.filter(
+    (it) =>
+      isItemInCanonicalSprint(it, canonicalSource) &&
+      String(it.status || '').toLowerCase() === 'not_started'
+  );
+  const remainingById = new Map(remainingItems.map((it) => [it.id, it]));
+  const childrenByParent = new Map<string, HorizonWorkItem[]>();
 
-      const wA = getWaveRank(a.metadata?.wave);
-      const wB = getWaveRank(b.metadata?.wave);
-      if (wA !== wB) return wA - wB;
+  for (const it of remainingItems) {
+    if (it.parent_id && remainingById.has(it.parent_id)) {
+      const list = childrenByParent.get(it.parent_id) || [];
+      list.push(it);
+      childrenByParent.set(it.parent_id, list);
+    }
+  }
 
-      const oA = typeof a.order_index === 'number' ? a.order_index : 999999;
-      const oB = typeof b.order_index === 'number' ? b.order_index : 999999;
-      if (oA !== oB) return oA - oB;
-
-      return String(a.external_ref_id || a.id).localeCompare(String(b.external_ref_id || b.id));
+  // Top-level movable units inside the remaining pool (items whose parent is not in remaining).
+  const rootUnits = remainingItems
+    .filter((it) => !it.parent_id || !remainingById.has(it.parent_id))
+    .sort(compareHorizonItems)
+    .map((root) => {
+      const members: HorizonWorkItem[] = [];
+      const queue: HorizonWorkItem[] = [root];
+      const seen = new Set<string>();
+      while (queue.length > 0) {
+        const cur = queue.shift()!;
+        if (seen.has(cur.id)) continue;
+        seen.add(cur.id);
+        members.push(cur);
+        for (const child of childrenByParent.get(cur.id) || []) {
+          queue.push(child);
+        }
+      }
+      const memberIds = new Set(members.map((m) => m.id));
+      const leafPoints = members.reduce((sum, m) => {
+        const hasMemberChild = (childrenByParent.get(m.id) || []).some((c) => memberIds.has(c.id));
+        return hasMemberChild ? sum : sum + getStoryPoints(m);
+      }, 0);
+      return { root, members, leafPoints };
     });
 
   const recommendedPull: HorizonWorkItem[] = [];
   const recommendedSlide: HorizonWorkItem[] = [];
   let pullPoints = 0;
+  let slidePoints = 0;
 
-  for (const item of remaining) {
-    const pts = getStoryPoints(item);
-    if (trailingVelocity > 0 && pullPoints + pts <= trailingVelocity) {
-      recommendedPull.push(item);
-      pullPoints += pts;
+  for (const unit of rootUnits) {
+    if (trailingVelocity > 0 && pullPoints + unit.leafPoints <= trailingVelocity) {
+      recommendedPull.push(...unit.members);
+      pullPoints += unit.leafPoints;
     } else {
-      recommendedSlide.push(item);
+      recommendedSlide.push(...unit.members);
+      slidePoints += unit.leafPoints;
     }
   }
 
-  const slidePoints = recommendedSlide.reduce((sum, it) => sum + getStoryPoints(it), 0);
   const totalRemaining = pullPoints + slidePoints;
 
   const q2_slide_patch = {
@@ -267,7 +325,7 @@ export function buildHorizonGateReport(
     `- **Source Pool:** ${sourceSprint}`,
     `- **Slide Target:** ${targetSprint}`,
     `- **Trailing Execution Velocity (${trailingSprintsUsed.length}-sprint avg):** ${trailingVelocity}pt`,
-    `- **Remaining Not-Started Scope:** ${totalRemaining}pt (${remaining.length} items)`,
+    `- **Remaining Not-Started Scope:** ${totalRemaining}pt (${remainingItems.length} items across ${rootUnits.length} unit(s))`,
     ``,
     `## Trailing Completed Execution Sprints`,
     trailingSprintsUsed.length > 0
@@ -312,8 +370,8 @@ export async function runHorizonGateCli(argv = process.argv.slice(2)): Promise<v
     }
   }
 
-  let sprints: HorizonSprint[] = [];
-  let items: HorizonWorkItem[] = [];
+  let sprints: HorizonSprint[];
+  let items: HorizonWorkItem[];
 
   const inputFile = typeof args.get('input') === 'string' ? (args.get('input') as string) : null;
   if (inputFile) {
