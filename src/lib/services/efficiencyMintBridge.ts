@@ -778,6 +778,12 @@ async function resolveMintRecipientUserId(
     let cached = recipientResolverCache.get(tenantId);
     if (!cached || cached.expiresAt < now) {
       const recipients = await getTenantMemberRecipients(tenantId, supabaseClient);
+      if (recipients.loadComplete === false) {
+        // A partial roster must not be pinned: the next mint retries the load
+        // rather than misrouting rewards to the ecosystem pool for minutes.
+        const member = recipients.resolve(assignee);
+        return member ? member.id : null;
+      }
       cached = { resolve: recipients.resolve, expiresAt: now + RECIPIENT_RESOLVER_TTL_MS };
       recipientResolverCache.set(tenantId, cached);
     }

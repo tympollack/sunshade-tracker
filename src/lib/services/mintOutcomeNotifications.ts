@@ -81,6 +81,7 @@ interface SlugRow {
 
 interface LedgerAmountRow {
   amount: number | null;
+  user_id: string | null;
   metadata: { work_item_id?: string } | null;
 }
 
@@ -217,13 +218,16 @@ export async function sendMintOutcomeNotifications(
         const { data: ledgerRows } = await supabaseClient
           .schema('public')
           .from('hub_tokens_ledger')
-          .select('amount, metadata')
+          .select('amount, user_id, metadata')
           .in('metadata->>work_item_id', successIds);
         for (const row of ledgerRows || []) {
           const itemId = row.metadata?.work_item_id;
           const amount = Number(row.amount);
           if (itemId && Number.isFinite(amount)) {
-            amountByItem.set(itemId, (amountByItem.get(itemId) || 0) + amount);
+            // Keyed by recipient wallet + item: the ecosystem-pool share of a
+            // mint must never be quoted as a personal credit.
+            const key = `${row.user_id || ''}:${itemId}`;
+            amountByItem.set(key, (amountByItem.get(key) || 0) + amount);
           }
         }
       } catch {
@@ -309,7 +313,9 @@ export async function sendMintOutcomeNotifications(
         typeof item.assignee === 'string' && item.assignee.length > 0 ? item.assignee : null;
       if (!identity) continue;
       const resolved = resolver.resolve(identity);
-      if (resolved?.email) {
+      // Respect the master email opt-out: members who disabled email
+      // notifications must not receive outcome mail regardless of resolvability.
+      if (resolved?.email && resolved.notification_preferences?.notify_email !== false) {
         recipientByWorkItem.set(outcome.workItemId, { userId: resolved.id, email: resolved.email });
       }
     }
@@ -377,14 +383,14 @@ function buildEmailShell(title: string, bodyHtml: string): string {
             const item = itemById.get(outcome.workItemId);
             const title = item?.title || 'Untitled work item';
             const ref = item?.external_ref_id ? ` [${item.external_ref_id}]` : '';
-            const amount = kind === 'success' ? formatSht(amountByItem.get(outcome.workItemId)) : '';
+            const amount = kind === 'success' ? formatSht(amountByItem.get(`${userId}:${outcome.workItemId}`)) : '';
             const recovered = kind === 'success' && outcome.attempts > 1;
             return { title, ref, amount, recovered, link: linkFor(item) };
           });
 
           const totalSht = lines.reduce((sum, l) => {
             const item = list[lines.indexOf(l)];
-            return sum + (amountByItem.get(item.workItemId) || 0);
+            return sum + (amountByItem.get(`${userId}:${item.workItemId}`) || 0);
           }, 0);
 
           let subject: string;
@@ -413,7 +419,7 @@ function buildEmailShell(title: string, bodyHtml: string): string {
               .join('');
             bodyHtml = `
               <h2 style="margin:0 0 8px;font-size:18px;color:#f1f5f9;">${lines.length === 1 ? 'Your mint has completed' : `${lines.length} mints have completed`}</h2>
-              <p style="margin:0 0 18px;color:#94a3b8;font-size:14px;">Tokens have been attested and credited to your wallet.</p>
+              <p style="margin:0 0 18px;color:#94a3b8;font-size:14px;">Mint attestation has completed for the work below.${totalSht ? " Amounts shown were credited to your wallet; any upkeep share of these mints goes to the ecosystem pool by design." : ""}</p>
               <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0">${rowsHtml}</table>
               ${lines.some((l) => l.recovered) ? '<p style="margin:16px 0 0;color:#94a3b8;font-size:13px;">Mints marked as recovered hit a delay on earlier passes and have now cleared.</p>' : ''}
               <p style="margin:20px 0 0;"><a href="${escapeHtml(lines[0].link)}" style="color:#38bdf8;text-decoration:none;font-size:14px;">View in tracker &rarr;</a></p>`;

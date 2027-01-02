@@ -16,6 +16,7 @@ import {
   buildNotificationEmailHtml,
   dispatchItemNotifications,
   resolveRecipient,
+  getTenantMemberRecipients,
   escapeHtml,
 } from '@/lib/notifications';
 import { GET as auditLogsGetHandler } from '@/app/api/v1/audit-logs/route';
@@ -588,6 +589,82 @@ describe('Audit Logging Engine & Notifications System', () => {
 
       const resByPrefix = await resolveRecipient('tenant-123', 'tym');
       expect(resByPrefix?.id).toBe('user-uuid-999');
+    });
+
+    /**
+     * Typed member-roster mock surface. The real client is deeply generic;
+     * rather than `as any` assertions, the mock is built structurally and the
+     * supabaseAdmin surface is patched through vi.mocked with the narrow
+     * shapes these tests control.
+     */
+    function mockMemberRoster(
+      members: Array<{ user_id: string }>,
+      users: Record<string, { email?: string; fullName?: string; name?: string }>,
+      membersError?: { message: string }
+    ) {
+      const fromMock = vi.fn().mockReturnValue({
+        select: vi.fn().mockReturnValue({
+          eq: vi.fn().mockResolvedValue({
+            data: membersError ? null : members,
+            error: membersError || null,
+          }),
+        }),
+      });
+      (supabaseAdmin as unknown as { from: typeof fromMock }).from = fromMock;
+      (supabaseAdmin as unknown as { auth: unknown }).auth = {
+        admin: {
+          getUserById: vi.fn().mockImplementation(async (userId: string) => {
+            const user = users[userId];
+            if (!user) return { data: { user: null }, error: { message: 'not found' } };
+            return {
+              data: {
+                user: {
+                  id: userId,
+                  email: user.email,
+                  user_metadata: { full_name: user.fullName, name: user.name },
+                },
+              },
+              error: null,
+            };
+          }),
+        },
+      };
+    }
+
+    it('resolves canonical display names before hidden aliases so rewards cannot be redirected', async () => {
+      // Regression: the assignee picker saves the roster display value
+      // (full_name || name || email prefix). Member A below canonically
+      // displays as "sam" (no profile names). Member B has full_name
+      // "Samantha Jones" and a hidden alias name "Sam". Selecting "sam" must
+      // resolve to A — B's alias must never redirect the identity.
+      mockMemberRoster(
+        [{ user_id: 'user-sam-a' }, { user_id: 'user-samantha-b' }],
+        {
+          'user-sam-a': { email: 'sam@example.com' },
+          'user-samantha-b': { email: 'samantha@example.com', fullName: 'Samantha Jones', name: 'Sam' },
+        }
+      );
+
+      const resolved = await resolveRecipient('tenant-123', 'sam');
+      expect(resolved?.id).toBe('user-sam-a');
+
+      // the hidden alias still resolves when no canonical display collides
+      const aliasResolved = await resolveRecipient('tenant-123', 'Samantha Jones');
+      expect(aliasResolved?.id).toBe('user-samantha-b');
+    });
+
+    it('reports incomplete roster loads so downstream caches cannot pin partial data', async () => {
+      mockMemberRoster([], {}, { message: 'connection reset' });
+
+      const resolver = await getTenantMemberRecipients('tenant-123');
+      expect(resolver.loadComplete).toBe(false);
+    });
+
+    it('reports complete roster loads as cacheable', async () => {
+      mockMemberRoster([{ user_id: 'user-ok' }], { 'user-ok': { email: 'ok@example.com' } });
+
+      const resolver = await getTenantMemberRecipients('tenant-123');
+      expect(resolver.loadComplete).toBe(true);
     });
 
     it('suppresses notification delivery when multiple members match by name or prefix', async () => {

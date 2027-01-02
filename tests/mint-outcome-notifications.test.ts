@@ -30,6 +30,7 @@ interface FixtureItem {
 
 interface FixtureLedgerRow {
   amount: number;
+  user_id?: string;
   metadata: { work_item_id: string };
 }
 
@@ -85,6 +86,7 @@ function buildEmailClient() {
  */
 function buildResolverFactory(mapping: Record<string, string>) {
   return async () => ({
+    loadComplete: true,
     resolve: (identity: string | null | undefined) => {
       if (!identity) return null;
       const email = mapping[identity];
@@ -124,7 +126,7 @@ describe('sendMintOutcomeNotifications', () => {
           tenant_id: 'tenant-1',
         },
       ],
-      ledgerRows: [{ amount: 3000, metadata: { work_item_id: 'w1' } }],
+      ledgerRows: [{ amount: 3000, user_id: 'resolved-tympollack', metadata: { work_item_id: 'w1' } }],
     });
     const emailClient = buildEmailClient();
 
@@ -156,7 +158,7 @@ describe('sendMintOutcomeNotifications', () => {
           tenant_id: 'tenant-1',
         },
       ],
-      ledgerRows: [{ amount: 1000, metadata: { work_item_id: 'w1' } }],
+      ledgerRows: [{ amount: 1000, user_id: 'resolved-tympollack', metadata: { work_item_id: 'w1' } }],
     });
     const emailClient = buildEmailClient();
 
@@ -171,7 +173,7 @@ describe('sendMintOutcomeNotifications', () => {
       items: [
         { id: 'w1', title: 'Stubborn mint', assignee: 'tympollack', project_id: 'proj-1', tenant_id: 'tenant-1' },
       ],
-      ledgerRows: [{ amount: 1500, metadata: { work_item_id: 'w1' } }],
+      ledgerRows: [{ amount: 1500, user_id: 'resolved-tympollack', metadata: { work_item_id: 'w1' } }],
     });
     const emailClient = buildEmailClient();
 
@@ -193,8 +195,8 @@ describe('sendMintOutcomeNotifications', () => {
         { id: 'w2', title: 'Second', assignee: 'tympollack', project_id: 'proj-1', tenant_id: 'tenant-1' },
       ],
       ledgerRows: [
-        { amount: 1000, metadata: { work_item_id: 'w1' } },
-        { amount: 2000, metadata: { work_item_id: 'w2' } },
+        { amount: 1000, user_id: 'resolved-tympollack', metadata: { work_item_id: 'w1' } },
+        { amount: 2000, user_id: 'resolved-tympollack', metadata: { work_item_id: 'w2' } },
       ],
     });
     const emailClient = buildEmailClient();
@@ -263,6 +265,59 @@ describe('sendMintOutcomeNotifications', () => {
     const emailClient = buildEmailClient();
 
     await sendMintOutcomeNotifications(supabase, [{ work_item_id: 'w1', status: 'failed' }], depsFor(emailClient));
+
+    expect(emailClient.sendTransactional).not.toHaveBeenCalled();
+  });
+
+  it('never quotes ecosystem-pool ledger rows as personal credit', async () => {
+    const supabase = buildSupabaseMock({
+      outboxRows: [{ work_item_id: 'w1', status: 'attested', attempts: 1, next_retry_at: null }],
+      items: [
+        {
+          id: 'w1',
+          title: 'Upkeep-only mint',
+          assignee: 'tympollack',
+          project_id: 'proj-1',
+          tenant_id: 'tenant-1',
+        },
+      ],
+      // the only ledger rows for this item belong to the ecosystem pool wallet
+      ledgerRows: [{ amount: 2000, user_id: 'ecosystem-pool-wallet', metadata: { work_item_id: 'w1' } }],
+    });
+    const emailClient = buildEmailClient();
+
+    await sendMintOutcomeNotifications(supabase, [{ work_item_id: 'w1', status: 'attested' }], depsFor(emailClient));
+
+    const call = emailClient.sendTransactional.mock.calls[0][0];
+    expect(call.subject).not.toContain('2,000 SHT');
+    expect(call.subject).toContain('Upkeep-only mint');
+    expect(call.html).not.toContain('credited to your wallet');
+  });
+
+  it('respects the recipient email opt-out preference', async () => {
+    const supabase = buildSupabaseMock({
+      outboxRows: [{ work_item_id: 'w1', status: 'attested', attempts: 1, next_retry_at: null }],
+      items: [{ id: 'w1', title: 'Opted out mint', assignee: 'tympollack', tenant_id: 'tenant-1' }],
+    });
+    const emailClient = buildEmailClient();
+    const optOutFactory = async () => ({
+      loadComplete: true,
+      resolve: () => ({
+        id: 'u-optout',
+        email: 'optout@example.com',
+        notification_preferences: {
+          notify_in_app: true,
+          notify_email: false,
+          notify_on_assignment: true,
+          notify_on_status_change: true,
+        },
+      }),
+    });
+
+    await sendMintOutcomeNotifications(supabase, [{ work_item_id: 'w1', status: 'attested' }], {
+      emailClient: emailClient as unknown as EmailClient,
+      resolverFactory: optOutFactory,
+    });
 
     expect(emailClient.sendTransactional).not.toHaveBeenCalled();
   });
